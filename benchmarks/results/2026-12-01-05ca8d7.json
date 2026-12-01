@@ -1,0 +1,1010 @@
+{
+  "name": "2026-12-01-05ca8d7",
+  "settings": {
+    "mode": "quick",
+    "targets": [
+      "atli",
+      "gotenberg"
+    ],
+    "fixtures": [
+      "invoice",
+      "long-table",
+      "chart",
+      "assets"
+    ],
+    "concurrency": [
+      1,
+      16
+    ],
+    "warmupSeconds": 3,
+    "durationSeconds": 10,
+    "requestTimeoutSeconds": 30,
+    "keepGoing": false,
+    "cpus": "2",
+    "memory": "2g",
+    "images": {
+      "atli": "atli-reports-server:bench",
+      "gotenberg": "gotenberg/gotenberg:9.11.1-chromium@sha256:1e9d71eb14af0c6911dba2d1ba5e3032108535b09d07c4f8cd90477f34a91125"
+    },
+    "note": "Unrelated container names are anonymized.",
+    "targetConfiguration": {
+      "atli": {
+        "environment": [
+          "ReportsServer__Limits__MaxConcurrentRequestsPerCaller=128",
+          "ASPNETCORE_ENVIRONMENT=Production",
+          "ReportsServer__Authentication__Mode=None",
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          "APP_UID=1654",
+          "ASPNETCORE_HTTP_PORTS=8080",
+          "DOTNET_RUNNING_IN_CONTAINER=true",
+          "ReportsEngine__Browser__ExecutablePath=/opt/chrome-headless-shell/chrome-headless-shell"
+        ],
+        "command": [
+          "/usr/bin/tini",
+          "--",
+          "./Atli.Reports.Server"
+        ],
+        "browserVersion": "Google Chrome for Testing 158.0.8127.91"
+      },
+      "gotenberg": {
+        "environment": [
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          "TZ=UTC",
+          "LANG=C.UTF-8",
+          "LC_ALL=C.UTF-8",
+          "GOTENBERG_VERSIONS_DIR_PATH=/opt/gotenberg/versions",
+          "OTEL_TRACES_EXPORTER=none",
+          "OTEL_METRICS_EXPORTER=none",
+          "OTEL_LOGS_EXPORTER=none",
+          "CHROMIUM_BIN_PATH=/usr/bin/chromium",
+          "CHROMIUM_HYPHEN_DATA_DIR_PATH=/opt/gotenberg/chromium-hyphen-data"
+        ],
+        "command": [
+          "/usr/bin/tini",
+          "--",
+          "gotenberg"
+        ],
+        "browserVersion": "Chromium 156.0.8078.114 built on Debian GNU/Linux 13 (trixie)"
+      }
+    }
+  },
+  "environment": {
+    "startedAt": "2026-12-01T20:41:56.392521+00:00",
+    "finishedAt": "2026-12-01T20:46:26.817637+00:00",
+    "gitCommit": "05ca8d7",
+    "gitBranch": "t3/dotnet11-benchmark-baseline",
+    "gitDirty": false,
+    "engineCommit": "05ca8d7 Align Aspire package dependencies and update Chrome for Testing (#225)",
+    "hostOs": "macOS 26.6.2 (Arm64)",
+    "hostCpu": "Apple M1 Max",
+    "hostLogicalCores": 10,
+    "hostMemory": "64 GiB RAM",
+    "hostLoadStart": "7.99 11.66 24.58",
+    "hostLoadEnd": "10.70 11.62 21.09",
+    "dotnetRuntime": ".NET 11.0.0",
+    "dockerServer": "29.8.2 on OrbStack (aarch64, kernel 7.2.12-orbstack-00394-gbecdd6130068, cgroup v2), 10 CPUs and 15.7 GiB available to containers",
+    "dockerCompose": "5.5.0",
+    "otherContainers": [
+      "other-01",
+      "other-02",
+      "other-03",
+      "other-04"
+    ],
+    "imageIds": {
+      "atli": "sha256:34a7d173222c6408168640c221d899669c15afb326899beb823a7af0009bcaef",
+      "gotenberg": "sha256:1a6567c7ed0981aa6237b1ebf971265ffadd6539cbb60dd8fd389e178bd8d5b3"
+    }
+  },
+  "fixtures": [
+    {
+      "name": "invoice",
+      "description": "One-page invoice: embedded CSS, inline SVG logo, line-item table.",
+      "htmlBytes": 8408,
+      "waitsForSignal": false
+    },
+    {
+      "name": "long-table",
+      "description": "Ledger report: a 2,400-row table that paginates to ~50 A4 pages.",
+      "htmlBytes": 445949,
+      "waitsForSignal": false
+    },
+    {
+      "name": "chart",
+      "description": "Dashboard drawn by JavaScript after an async data load; signals when ready.",
+      "htmlBytes": 11912,
+      "waitsForSignal": true
+    },
+    {
+      "name": "assets",
+      "description": "Inspection report with 11 PNG images (~1.2 MB) inlined as base64 data URIs.",
+      "htmlBytes": 1564036,
+      "waitsForSignal": false
+    }
+  ],
+  "cells": [
+    {
+      "target": "atli",
+      "fixture": "invoice",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:41:56.781725+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.01,
+      "warmupConcurrency": 1,
+      "warmupRequests": 116,
+      "warmupFailures": 0,
+      "requests": 380,
+      "succeeded": 380,
+      "docsPerSecond": 37.961,
+      "drainSeconds": 0.01,
+      "latency": {
+        "count": 380,
+        "min": 16.2,
+        "mean": 26.3,
+        "p50": 20.1,
+        "p90": 43.6,
+        "p95": 46.5,
+        "p99": 62.2,
+        "max": 183.7
+      },
+      "latencyAll": {
+        "count": 380,
+        "min": 16.2,
+        "mean": 26.3,
+        "p50": 20.1,
+        "p90": 43.6,
+        "p95": 46.5,
+        "p99": 62.2,
+        "max": 183.7
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 380
+      },
+      "medianPdfBytes": 69600,
+      "cpuCoresAverage": 1.97,
+      "cpuSecondsPerDoc": 0.052,
+      "cpuPercentPeakSampled": 211.91,
+      "memoryPeakSampledBytes": 156552396,
+      "memoryPeakCgroupBytes": 175493120,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "0.23 0.94 1.18 1/558 99",
+      "dockerLoadEnd": "1.98 1.28 1.29 2/579 6569"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "invoice",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:42:11.04519+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.007,
+      "warmupConcurrency": 1,
+      "warmupRequests": 23,
+      "warmupFailures": 0,
+      "requests": 80,
+      "succeeded": 80,
+      "docsPerSecond": 7.994,
+      "drainSeconds": 0.01,
+      "latency": {
+        "count": 80,
+        "min": 107,
+        "mean": 125.1,
+        "p50": 119.9,
+        "p90": 130.7,
+        "p95": 150,
+        "p99": 307.3,
+        "max": 307.3
+      },
+      "latencyAll": {
+        "count": 80,
+        "min": 107,
+        "mean": 125.1,
+        "p50": 119.9,
+        "p90": 130.7,
+        "p95": 150,
+        "p99": 307.3,
+        "max": 307.3
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 80
+      },
+      "medianPdfBytes": 70223,
+      "cpuCoresAverage": 1.8,
+      "cpuSecondsPerDoc": 0.226,
+      "cpuPercentPeakSampled": 196.02,
+      "memoryPeakSampledBytes": 248512512,
+      "memoryPeakCgroupBytes": 751509504,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "1.98 1.28 1.29 3/487 36",
+      "dockerLoadEnd": "2.22 1.37 1.32 7/588 3997"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "invoice",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:42:24.982813+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 12.166,
+      "warmupConcurrency": 4,
+      "warmupRequests": 21,
+      "warmupFailures": 0,
+      "requests": 75,
+      "succeeded": 75,
+      "docsPerSecond": 6.165,
+      "drainSeconds": 2.17,
+      "latency": {
+        "count": 75,
+        "min": 846,
+        "mean": 2418.4,
+        "p50": 2627.8,
+        "p90": 2811,
+        "p95": 2851.6,
+        "p99": 2999.2,
+        "max": 2999.2
+      },
+      "latencyAll": {
+        "count": 75,
+        "min": 846,
+        "mean": 2418.4,
+        "p50": 2627.8,
+        "p90": 2811,
+        "p95": 2851.6,
+        "p99": 2999.2,
+        "max": 2999.2
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 75
+      },
+      "medianPdfBytes": 70223,
+      "cpuCoresAverage": 1.99,
+      "cpuSecondsPerDoc": 0.324,
+      "cpuPercentPeakSampled": 214.03,
+      "memoryPeakSampledBytes": 428343296,
+      "memoryPeakCgroupBytes": 571019264,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.22 1.37 1.32 3/489 18",
+      "dockerLoadEnd": "1.73 1.30 1.30 1/589 5058"
+    },
+    {
+      "target": "atli",
+      "fixture": "invoice",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:42:41.308769+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.588,
+      "warmupConcurrency": 4,
+      "warmupRequests": 113,
+      "warmupFailures": 0,
+      "requests": 376,
+      "succeeded": 376,
+      "docsPerSecond": 35.511,
+      "drainSeconds": 0.59,
+      "latency": {
+        "count": 376,
+        "min": 26.8,
+        "mean": 438.9,
+        "p50": 417.6,
+        "p90": 534.7,
+        "p95": 587.1,
+        "p99": 615.4,
+        "max": 660.3
+      },
+      "latencyAll": {
+        "count": 376,
+        "min": 26.8,
+        "mean": 438.9,
+        "p50": 417.6,
+        "p90": 534.7,
+        "p95": 587.1,
+        "p99": 615.4,
+        "max": 660.3
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 376
+      },
+      "medianPdfBytes": 69600,
+      "cpuCoresAverage": 1.99,
+      "cpuSecondsPerDoc": 0.056,
+      "cpuPercentPeakSampled": 225.52,
+      "memoryPeakSampledBytes": 165675008,
+      "memoryPeakCgroupBytes": 294211584,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "1.73 1.30 1.30 1/561 92",
+      "dockerLoadEnd": "3.37 1.68 1.42 1/585 6500"
+    },
+    {
+      "target": "atli",
+      "fixture": "long-table",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:42:56.103112+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 11.492,
+      "warmupConcurrency": 1,
+      "warmupRequests": 2,
+      "warmupFailures": 0,
+      "requests": 8,
+      "succeeded": 8,
+      "docsPerSecond": 0.696,
+      "drainSeconds": 1.49,
+      "latency": {
+        "count": 8,
+        "min": 1375.4,
+        "mean": 1435.9,
+        "p50": 1415.3,
+        "p90": 1515.5,
+        "p95": 1515.5,
+        "p99": 1515.5,
+        "max": 1515.5
+      },
+      "latencyAll": {
+        "count": 8,
+        "min": 1375.4,
+        "mean": 1435.9,
+        "p50": 1415.3,
+        "p90": 1515.5,
+        "p95": 1515.5,
+        "p99": 1515.5,
+        "max": 1515.5
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "49": 8
+      },
+      "medianPdfBytes": 7186708,
+      "cpuCoresAverage": 1.14,
+      "cpuSecondsPerDoc": 1.649,
+      "cpuPercentPeakSampled": 125.11,
+      "memoryPeakSampledBytes": 662700032,
+      "memoryPeakCgroupBytes": 679567360,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "3.37 1.68 1.42 1/561 92",
+      "dockerLoadEnd": "2.84 1.65 1.42 1/581 309"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "long-table",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:43:11.963362+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.919,
+      "warmupConcurrency": 1,
+      "warmupRequests": 2,
+      "warmupFailures": 0,
+      "requests": 5,
+      "succeeded": 5,
+      "docsPerSecond": 0.458,
+      "drainSeconds": 0.92,
+      "latency": {
+        "count": 5,
+        "min": 2096.9,
+        "mean": 2183.3,
+        "p50": 2153.5,
+        "p90": 2311.4,
+        "p95": 2311.4,
+        "p99": 2311.4,
+        "max": 2311.4
+      },
+      "latencyAll": {
+        "count": 5,
+        "min": 2096.9,
+        "mean": 2183.3,
+        "p50": 2153.5,
+        "p90": 2311.4,
+        "p95": 2311.4,
+        "p99": 2311.4,
+        "max": 2311.4
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "49": 5
+      },
+      "medianPdfBytes": 7188992,
+      "cpuCoresAverage": 1.17,
+      "cpuSecondsPerDoc": 2.558,
+      "cpuPercentPeakSampled": 142.39,
+      "memoryPeakSampledBytes": 754345574,
+      "memoryPeakCgroupBytes": 952467456,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.84 1.65 1.42 2/491 18",
+      "dockerLoadEnd": "2.43 1.61 1.41 1/591 466"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "long-table",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:43:28.102338+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 23.292,
+      "warmupConcurrency": 4,
+      "warmupRequests": 4,
+      "warmupFailures": 2,
+      "requests": 22,
+      "succeeded": 2,
+      "docsPerSecond": 0.086,
+      "drainSeconds": 13.29,
+      "latency": {
+        "count": 2,
+        "min": 14910,
+        "mean": 16128.7,
+        "p50": 14910,
+        "p90": 17347.3,
+        "p95": 17347.3,
+        "p99": 17347.3,
+        "max": 17347.3
+      },
+      "latencyAll": {
+        "count": 22,
+        "min": 4588.5,
+        "mean": 12353.6,
+        "p50": 13614,
+        "p90": 17347.3,
+        "p95": 18058.5,
+        "p99": 18069.2,
+        "max": 18069.2
+      },
+      "errors": {
+        "http_400": 20
+      },
+      "errorDetails": {
+        "http_400": "Chromium failed to print the PDF; this usually happens when the page is too large"
+      },
+      "pageCounts": {
+        "49": 2
+      },
+      "medianPdfBytes": 7188992,
+      "cpuCoresAverage": 1.99,
+      "cpuSecondsPerDoc": 23.187,
+      "cpuPercentPeakSampled": 221.61,
+      "memoryPeakSampledBytes": 2139967455,
+      "memoryPeakCgroupBytes": 2147483648,
+      "oomKills": 22,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": true,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.43 1.61 1.41 1/490 18",
+      "dockerLoadEnd": "1.80 1.53 1.39 7/591 1304"
+    },
+    {
+      "target": "atli",
+      "fixture": "long-table",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:43:57.43532+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 22.853,
+      "warmupConcurrency": 4,
+      "warmupRequests": 6,
+      "warmupFailures": 0,
+      "requests": 26,
+      "succeeded": 26,
+      "docsPerSecond": 1.138,
+      "drainSeconds": 12.85,
+      "latency": {
+        "count": 26,
+        "min": 1638.8,
+        "mean": 10230.3,
+        "p50": 12125.9,
+        "p90": 14285.7,
+        "p95": 14290.7,
+        "p99": 14293.6,
+        "max": 14293.6
+      },
+      "latencyAll": {
+        "count": 26,
+        "min": 1638.8,
+        "mean": 10230.3,
+        "p50": 12125.9,
+        "p90": 14285.7,
+        "p95": 14290.7,
+        "p99": 14293.6,
+        "max": 14293.6
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "49": 26
+      },
+      "medianPdfBytes": 7186708,
+      "cpuCoresAverage": 1.99,
+      "cpuSecondsPerDoc": 1.755,
+      "cpuPercentPeakSampled": 217.29,
+      "memoryPeakSampledBytes": 1228360646,
+      "memoryPeakCgroupBytes": 1298329600,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "1.80 1.53 1.39 1/561 92",
+      "dockerLoadEnd": "2.43 1.70 1.45 1/581 685"
+    },
+    {
+      "target": "atli",
+      "fixture": "chart",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:44:26.867555+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.031,
+      "warmupConcurrency": 1,
+      "warmupRequests": 57,
+      "warmupFailures": 0,
+      "requests": 193,
+      "succeeded": 193,
+      "docsPerSecond": 19.241,
+      "drainSeconds": 0.03,
+      "latency": {
+        "count": 193,
+        "min": 46.5,
+        "mean": 51.9,
+        "p50": 50,
+        "p90": 52.7,
+        "p95": 59.5,
+        "p99": 123.7,
+        "max": 171.1
+      },
+      "latencyAll": {
+        "count": 193,
+        "min": 46.5,
+        "mean": 51.9,
+        "p50": 50,
+        "p90": 52.7,
+        "p95": 59.5,
+        "p99": 123.7,
+        "max": 171.1
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 193
+      },
+      "medianPdfBytes": 62334,
+      "cpuCoresAverage": 1.14,
+      "cpuSecondsPerDoc": 0.06,
+      "cpuPercentPeakSampled": 133.49,
+      "memoryPeakSampledBytes": 137573171,
+      "memoryPeakCgroupBytes": 200257536,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.43 1.70 1.45 1/559 90",
+      "dockerLoadEnd": "2.70 1.80 1.48 1/580 3395"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "chart",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:44:40.916371+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.115,
+      "warmupConcurrency": 1,
+      "warmupRequests": 12,
+      "warmupFailures": 0,
+      "requests": 43,
+      "succeeded": 43,
+      "docsPerSecond": 4.251,
+      "drainSeconds": 0.11,
+      "latency": {
+        "count": 43,
+        "min": 222,
+        "mean": 235.2,
+        "p50": 231.5,
+        "p90": 252.6,
+        "p95": 273.4,
+        "p99": 293.1,
+        "max": 293.1
+      },
+      "latencyAll": {
+        "count": 43,
+        "min": 222,
+        "mean": 235.2,
+        "p50": 231.5,
+        "p90": 252.6,
+        "p95": 273.4,
+        "p99": 293.1,
+        "max": 293.1
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 43
+      },
+      "medianPdfBytes": 63107,
+      "cpuCoresAverage": 1.07,
+      "cpuSecondsPerDoc": 0.254,
+      "cpuPercentPeakSampled": 128.58,
+      "memoryPeakSampledBytes": 254279680,
+      "memoryPeakCgroupBytes": 652455936,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.70 1.80 1.48 3/490 18",
+      "dockerLoadEnd": "3.25 1.96 1.54 1/589 2170"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "chart",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:44:54.842945+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 12.023,
+      "warmupConcurrency": 4,
+      "warmupRequests": 20,
+      "warmupFailures": 0,
+      "requests": 70,
+      "succeeded": 70,
+      "docsPerSecond": 5.822,
+      "drainSeconds": 2.02,
+      "latency": {
+        "count": 70,
+        "min": 826.8,
+        "mean": 2561.5,
+        "p50": 2731,
+        "p90": 3052.2,
+        "p95": 3135.4,
+        "p99": 3197.7,
+        "max": 3197.7
+      },
+      "latencyAll": {
+        "count": 70,
+        "min": 826.8,
+        "mean": 2561.5,
+        "p50": 2731,
+        "p90": 3052.2,
+        "p95": 3135.4,
+        "p99": 3197.7,
+        "max": 3197.7
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 70
+      },
+      "medianPdfBytes": 63107,
+      "cpuCoresAverage": 1.99,
+      "cpuSecondsPerDoc": 0.343,
+      "cpuPercentPeakSampled": 215.74,
+      "memoryPeakSampledBytes": 447322521,
+      "memoryPeakCgroupBytes": 549007360,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "3.25 1.96 1.54 9/490 18",
+      "dockerLoadEnd": "2.97 1.96 1.55 5/590 4753"
+    },
+    {
+      "target": "atli",
+      "fixture": "chart",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:45:11.174741+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.501,
+      "warmupConcurrency": 4,
+      "warmupRequests": 107,
+      "warmupFailures": 0,
+      "requests": 353,
+      "succeeded": 353,
+      "docsPerSecond": 33.615,
+      "drainSeconds": 0.5,
+      "latency": {
+        "count": 353,
+        "min": 53.5,
+        "mean": 465.4,
+        "p50": 465.4,
+        "p90": 518.8,
+        "p95": 547,
+        "p99": 561.4,
+        "max": 567.6
+      },
+      "latencyAll": {
+        "count": 353,
+        "min": 53.5,
+        "mean": 465.4,
+        "p50": 465.4,
+        "p90": 518.8,
+        "p95": 547,
+        "p99": 561.4,
+        "max": 567.6
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "1": 353
+      },
+      "medianPdfBytes": 62334,
+      "cpuCoresAverage": 1.96,
+      "cpuSecondsPerDoc": 0.059,
+      "cpuPercentPeakSampled": 213,
+      "memoryPeakSampledBytes": 179201638,
+      "memoryPeakCgroupBytes": 279384064,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.97 1.96 1.55 1/564 95",
+      "dockerLoadEnd": "3.50 2.12 1.61 1/584 6138"
+    },
+    {
+      "target": "atli",
+      "fixture": "assets",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:45:25.921671+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.024,
+      "warmupConcurrency": 1,
+      "warmupRequests": 32,
+      "warmupFailures": 0,
+      "requests": 105,
+      "succeeded": 105,
+      "docsPerSecond": 10.475,
+      "drainSeconds": 0.02,
+      "latency": {
+        "count": 105,
+        "min": 88.5,
+        "mean": 95.4,
+        "p50": 94.3,
+        "p90": 97.6,
+        "p95": 100.6,
+        "p99": 128,
+        "max": 165.7
+      },
+      "latencyAll": {
+        "count": 105,
+        "min": 88.5,
+        "mean": 95.4,
+        "p50": 94.3,
+        "p90": 97.6,
+        "p95": 100.6,
+        "p99": 128,
+        "max": 165.7
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "2": 105
+      },
+      "medianPdfBytes": 694733,
+      "cpuCoresAverage": 1.58,
+      "cpuSecondsPerDoc": 0.152,
+      "cpuPercentPeakSampled": 168.22,
+      "memoryPeakSampledBytes": 256062259,
+      "memoryPeakCgroupBytes": 325898240,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "3.50 2.12 1.61 1/564 93",
+      "dockerLoadEnd": "3.24 2.13 1.62 1/581 1922"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "assets",
+      "concurrency": 1,
+      "startedAt": "2026-12-01T20:45:39.925908+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 10.162,
+      "warmupConcurrency": 1,
+      "warmupRequests": 14,
+      "warmupFailures": 0,
+      "requests": 50,
+      "succeeded": 50,
+      "docsPerSecond": 4.92,
+      "drainSeconds": 0.16,
+      "latency": {
+        "count": 50,
+        "min": 184.5,
+        "mean": 203.2,
+        "p50": 198.6,
+        "p90": 211.4,
+        "p95": 215.8,
+        "p99": 337.9,
+        "max": 337.9
+      },
+      "latencyAll": {
+        "count": 50,
+        "min": 184.5,
+        "mean": 203.2,
+        "p50": 198.6,
+        "p90": 211.4,
+        "p95": 215.8,
+        "p99": 337.9,
+        "max": 337.9
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "2": 50
+      },
+      "medianPdfBytes": 638400,
+      "cpuCoresAverage": 1.7,
+      "cpuSecondsPerDoc": 0.347,
+      "cpuPercentPeakSampled": 187.01,
+      "memoryPeakSampledBytes": 266862592,
+      "memoryPeakCgroupBytes": 574246912,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "3.24 2.13 1.62 2/492 18",
+      "dockerLoadEnd": "3.35 2.20 1.65 4/592 2469"
+    },
+    {
+      "target": "gotenberg",
+      "fixture": "assets",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:45:53.990161+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 12.89,
+      "warmupConcurrency": 4,
+      "warmupRequests": 16,
+      "warmupFailures": 0,
+      "requests": 58,
+      "succeeded": 58,
+      "docsPerSecond": 4.5,
+      "drainSeconds": 2.89,
+      "latency": {
+        "count": 58,
+        "min": 1144.1,
+        "mean": 3250.6,
+        "p50": 3293.9,
+        "p90": 3998.3,
+        "p95": 4008.6,
+        "p99": 4233.1,
+        "max": 4233.1
+      },
+      "latencyAll": {
+        "count": 58,
+        "min": 1144.1,
+        "mean": 3250.6,
+        "p50": 3293.9,
+        "p90": 3998.3,
+        "p95": 4008.6,
+        "p99": 4233.1,
+        "max": 4233.1
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "2": 58
+      },
+      "medianPdfBytes": 638400,
+      "cpuCoresAverage": 1.99,
+      "cpuSecondsPerDoc": 0.444,
+      "cpuPercentPeakSampled": 221.5,
+      "memoryPeakSampledBytes": 555535564,
+      "memoryPeakCgroupBytes": 760262656,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "3.08 2.16 1.64 1/492 18",
+      "dockerLoadEnd": "2.81 2.15 1.64 1/593 3917"
+    },
+    {
+      "target": "atli",
+      "fixture": "assets",
+      "concurrency": 16,
+      "startedAt": "2026-12-01T20:46:11.276063+00:00",
+      "issueSeconds": 10,
+      "measuredSeconds": 11.185,
+      "warmupConcurrency": 4,
+      "warmupRequests": 39,
+      "warmupFailures": 0,
+      "requests": 139,
+      "succeeded": 139,
+      "docsPerSecond": 12.427,
+      "drainSeconds": 1.19,
+      "latency": {
+        "count": 139,
+        "min": 153.5,
+        "mean": 1224.7,
+        "p50": 1244.8,
+        "p90": 1408.2,
+        "p95": 1476,
+        "p99": 1507.9,
+        "max": 1511.1
+      },
+      "latencyAll": {
+        "count": 139,
+        "min": 153.5,
+        "mean": 1224.7,
+        "p50": 1244.8,
+        "p90": 1408.2,
+        "p95": 1476,
+        "p99": 1507.9,
+        "max": 1511.1
+      },
+      "errors": {},
+      "errorDetails": {},
+      "pageCounts": {
+        "2": 139
+      },
+      "medianPdfBytes": 694733,
+      "cpuCoresAverage": 1.98,
+      "cpuSecondsPerDoc": 0.161,
+      "cpuPercentPeakSampled": 213.05,
+      "memoryPeakSampledBytes": 392586854,
+      "memoryPeakCgroupBytes": 409776128,
+      "oomKills": 0,
+      "containerAfter": {
+        "running": true,
+        "oomKilled": false,
+        "exitCode": 0,
+        "restartCount": 0
+      },
+      "dockerLoadStart": "2.81 2.15 1.64 1/564 93",
+      "dockerLoadEnd": "3.34 2.30 1.70 5/584 2456"
+    }
+  ]
+}
