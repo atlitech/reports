@@ -1,7 +1,9 @@
-# Migrating source integrations to 0.26
+# Migrating to Atli Reports 0.26
 
-The renamed `Atli.Reports.*` packages first ship with 0.26.0. These changes also affect applications
-and hosted deployments built from earlier commits of this repository.
+Version 0.26.0 uses the `Atli.Reports.*` package IDs. For an application using 0.25.1, replace
+`BlazorReports` with `Atli.Reports.Blazor` and `BlazorReports.Components` with
+`Atli.Reports.Blazor.Components`. Update matching namespaces in C# files and Razor imports.
+The changes below also apply to integrations and hosted deployments built from earlier commits.
 
 ## Framework and AppHost requirements
 

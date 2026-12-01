@@ -4,38 +4,35 @@ Open-source PDF generation for .NET. Atli Reports renders HTML to PDF in a headl
 browser over the Chrome DevTools Protocol, and turns Blazor components into PDF reports.
 
 > [!IMPORTANT]
-> The `Atli.Reports.*` packages are **not on NuGet yet**. They first ship with version 0.26.0,
-> which has no release date yet. Until then, the published package is
-> [BlazorReports 0.25.1](https://www.nuget.org/packages/BlazorReports/0.25.1), documented in its
-> [0.25.1 README](https://github.com/atlitech/reports/blob/0.25.1/README.md). Once 0.26.0 ships,
-> `BlazorReports` and `BlazorReports.Components` will be deprecated in favor of
-> `Atli.Reports.Blazor`.
-
-Source integrations upgrading from earlier commits should follow the
-[0.26 migration guide](docs/migration-0.26.md).
+> Atli Reports 0.26.0 requires .NET 11. When upgrading, replace `BlazorReports` with
+> `Atli.Reports.Blazor` and `BlazorReports.Components` with `Atli.Reports.Blazor.Components`.
+> See the [0.26 migration guide](docs/migration-0.26.md). For applications still using
+> [BlazorReports 0.25.1](https://www.nuget.org/packages/BlazorReports/0.25.1), see the
+> [0.25.1 README](https://github.com/atlitech/reports/blob/0.25.1/README.md).
 
 ## What's inside
 
 | Component | What it does | How you get it |
 | --- | --- | --- |
-| [`Atli.Reports.Engine`](src/Atli.Reports.Engine) | Converts HTML to PDF inside any .NET 11 app. One long-lived browser serves all conversions, each in a browser context of its own. Concurrency is bounded and the rest wait in a FIFO queue. The PDF streams out as the browser produces it. Also: JavaScript completion signals, crash recovery, metrics, and health checks. NativeAOT compatible. | NuGet package, from 0.26.0 |
-| [`Atli.Reports.Blazor`](src/Atli.Reports.Blazor) and [`Atli.Reports.Blazor.Components`](src/Atli.Reports.Blazor.Components) | Turns Blazor components into PDF (or HTML) reports. Map a component to an HTTP endpoint, or render it from your own code. Runs on the engine. | NuGet packages, from 0.26.0 |
-| [`Atli.Reports.Blazor.Tailwind`](src/Atli.Reports.Blazor.Tailwind) | Compiles a separate Tailwind v4 stylesheet for each report during build and publish. Includes the standalone compiler integration and report registration helpers. | Optional NuGet package, from 0.26.0 |
-| [`Atli.Reports.Blazor.Tailwind.Discovery`](src/Atli.Reports.Blazor.Tailwind.Discovery) | Exports component dependency and class manifests from Razor libraries for automatic nested component discovery. | Optional build-only NuGet package, from 0.26.0 |
-| [`Atli.Reports.Server`](src/Atli.Reports.Server) | A NativeAOT HTTP service over the engine: `POST /convert` with HTML and options, get a PDF back. Ships as a container image with `chrome-headless-shell`. | Build the image from this repository; no published image yet |
-| [`Atli.Reports.Aspire.Hosting`](src/Atli.Reports.Aspire.Hosting) | Runs the server in an [Aspire](https://aspire.dev) AppHost: `builder.AddReportsServer("reports")`, with its health check, telemetry, typed settings, and the connection string the client reads. See [docs/aspire.md](docs/aspire.md). | NuGet package, from 0.26.0 |
-| [`Atli.Reports.Aspire.Hosting.Azure`](src/Atli.Reports.Aspire.Hosting.Azure) | Deploys the hosted gateway, provisioning service, and isolated Azure Sandbox renderers through Aspire, including networking, identities, Key Vault records, and renderer-image preparation. See the [Azure deployment guide](docs/azure-hosted-reports.md). | NuGet package, from 0.26.0; source AppHost available now |
+| [`Atli.Reports.Engine`](src/Atli.Reports.Engine) | Converts HTML to PDF inside a .NET 11 app. One long-lived browser serves all conversions, each in a browser context of its own. Concurrency is bounded and the rest wait in a FIFO queue. The PDF streams out as the browser produces it. Supports JavaScript completion signals, crash recovery, metrics, health checks, and NativeAOT. | [NuGet](https://www.nuget.org/packages/Atli.Reports.Engine) |
+| [`Atli.Reports.Client`](src/Atli.Reports.Client) | Implements `IHtmlToPdfConverter` over HTTP for apps that send HTML to a Reports server. | [NuGet](https://www.nuget.org/packages/Atli.Reports.Client) |
+| [`Atli.Reports.Blazor`](src/Atli.Reports.Blazor) and [`Atli.Reports.Blazor.Components`](src/Atli.Reports.Blazor.Components) | Turn Blazor components into PDF or HTML reports. Map a component to an HTTP endpoint, or render it from your own code. | NuGet [Blazor](https://www.nuget.org/packages/Atli.Reports.Blazor) and [Components](https://www.nuget.org/packages/Atli.Reports.Blazor.Components) |
+| [`Atli.Reports.Blazor.Tailwind`](src/Atli.Reports.Blazor.Tailwind) | Compiles a separate Tailwind v4 stylesheet for each report during build and publish. Includes the standalone compiler integration and report registration helpers. | [NuGet](https://www.nuget.org/packages/Atli.Reports.Blazor.Tailwind) |
+| [`Atli.Reports.Blazor.Tailwind.Discovery`](src/Atli.Reports.Blazor.Tailwind.Discovery) | Exports component dependency and class manifests from Razor libraries for automatic nested component discovery. | [Build-only NuGet package](https://www.nuget.org/packages/Atli.Reports.Blazor.Tailwind.Discovery) |
+| [`Atli.Reports.Server`](src/Atli.Reports.Server) | A NativeAOT HTTP service that converts HTML to PDF at `POST /convert`. Its image includes `chrome-headless-shell`. | `ghcr.io/atlitech/reports-server:0.26.0` |
+| [`Atli.Reports.Provisioner`](src/Atli.Reports.Provisioner) | Creates, updates, and deletes per-tenant renderers in Azure Container Apps Sandboxes. | `ghcr.io/atlitech/reports-provisioner:0.26.0` |
+| [`Atli.Reports.Aspire.Hosting`](src/Atli.Reports.Aspire.Hosting) | Runs the Reports server in an Aspire AppHost and configures health checks, telemetry, and the connection string for clients. See the [Aspire guide](docs/aspire.md). | [NuGet](https://www.nuget.org/packages/Atli.Reports.Aspire.Hosting) |
+| [`Atli.Reports.Aspire.Hosting.Azure`](src/Atli.Reports.Aspire.Hosting.Azure) | Deploys the gateway, provisioning service, and isolated Azure Sandbox renderers through Aspire, including networking, identities, Key Vault records, and renderer-image preparation. See the [Azure deployment guide](docs/azure-hosted-reports.md). | [NuGet](https://www.nuget.org/packages/Atli.Reports.Aspire.Hosting.Azure) |
 
-The packages target .NET 11, so an AppHost that uses `Atli.Reports.Aspire.Hosting` targets .NET 11
-too. Every component needs a Chromium-based browser; see
-[Browser requirements](#browser-requirements).
+Apps using the embedded engine need a Chromium-based browser on the machine that creates the PDF.
+Remote clients use the browser bundled with the Reports server image. See [Browser requirements](#browser-requirements).
 
 ## Quick start: a Blazor report endpoint
 
 Add the package to an ASP.NET Core project (named `MyReports` here):
 
 ```bash
-dotnet add package Atli.Reports.Blazor   # available from 0.26.0
+dotnet add package Atli.Reports.Blazor
 ```
 
 `Program.cs`:
@@ -89,7 +86,7 @@ without data. More in [Blazor reports](#blazor-reports) below.
 ## Quick start: the engine in a console app or worker
 
 ```bash
-dotnet add package Atli.Reports.Engine   # available from 0.26.0
+dotnet add package Atli.Reports.Engine
 ```
 
 ```csharp
@@ -128,23 +125,23 @@ running conversions on shutdown, and can start the browser early (`Browser:WarmU
 
 ## Quick start: the server in Docker
 
-The image builds from the repository root:
+Use the 0.26.0 server image with the seccomp profile and credential helper from the same release.
+The helper uses OpenSSL to generate a local API key.
 
 ```bash
-git clone https://github.com/atlitech/reports.git
+git clone --depth 1 --branch 0.26.0 https://github.com/atlitech/reports.git
 cd reports
-docker build -f src/Atli.Reports.Server/Dockerfile -t atli-reports-server .
 scripts/create-reports-api-key.sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --security-opt seccomp=deploy/seccomp/chromium.json \
-  --env-file .reports-secrets/server.env atli-reports-server
+  --env-file .reports-secrets/server.env ghcr.io/atlitech/reports-server:0.26.0
 ```
 
 The seccomp profile lets Chromium create its sandbox, which Docker's default profile prevents (see
 [deploy/seccomp](deploy/seccomp/README.md)). Without it the server stays unready and
 `/health/details` says why.
 
-`docker compose up --build` in `src/Atli.Reports.Server` uses those credentials too. Then convert a document:
+From another terminal in the repository root, convert a document using the generated client credential.
 
 ```bash
 curl --config .reports-secrets/client.curl -X POST http://localhost:8080/convert \
@@ -152,6 +149,9 @@ curl --config .reports-secrets/client.curl -X POST http://localhost:8080/convert
   -d '{"html": "<!DOCTYPE html><h1>Hello, PDF</h1>", "options": {"paperSize": "a4"}}' \
   --output hello.pdf
 ```
+
+To build the server from source, run `docker compose up --build` in `src/Atli.Reports.Server`.
+Compose uses the same generated credentials.
 
 The options mirror `PdfOptions`: `orientation`, `paperSize` (`letter`, `a4`, `a3`, `legal`),
 `margins`, `printBackground`, `scale`, `headerTemplate`, `footerTemplate`, `displayHeaderFooter`,
@@ -341,7 +341,7 @@ The optional package compiles **one stylesheet per report** with the official st
 Node and Bun are not required:
 
 ```bash
-dotnet add package Atli.Reports.Blazor.Tailwind   # available from 0.26.0
+dotnet add package Atli.Reports.Blazor.Tailwind
 ```
 
 Add `Reports/Invoice.tailwind.css` alongside `Invoice.razor`:

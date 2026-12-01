@@ -4,8 +4,7 @@ Compile a separate Tailwind CSS v4 stylesheet for each Blazor report during `dot
 `dotnet publish`. Each report inlines its own CSS, so unrelated reports' utilities are left out.
 The package uses the official standalone Tailwind CLI; Node and Bun are not required.
 
-Part of [Atli Reports](https://github.com/atlitech/reports). The `Atli.Reports.*` packages first
-ship with 0.26.0; until then, build and pack them from this repository.
+The build tasks require the .NET 11 SDK. Part of [Atli Reports](https://github.com/atlitech/reports).
 
 ## Install and register a report
 

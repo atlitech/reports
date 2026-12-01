@@ -305,6 +305,7 @@ internal sealed class HeldLookup
 internal sealed class RawHttpResponder : IAsyncDisposable
 {
   private readonly TcpListener _listener;
+  private readonly CancellationTokenSource _stop = new();
   private readonly Task _loop;
 
   public RawHttpResponder(string response)
@@ -315,7 +316,7 @@ internal sealed class RawHttpResponder : IAsyncDisposable
     _listener = new TcpListener(IPAddress.Loopback, 0);
     _listener.Start();
     BaseUrl = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
-    _loop = ServeAsync(response);
+    _loop = ServeAsync(response, _stop.Token);
   }
 
   /// <summary>
@@ -332,39 +333,27 @@ internal sealed class RawHttpResponder : IAsyncDisposable
 
   public string BaseUrl { get; }
 
-  private async Task ServeAsync(byte[] response)
+  private async Task ServeAsync(byte[] response, CancellationToken cancellationToken)
   {
-    while (true)
+    while (!cancellationToken.IsCancellationRequested)
     {
-      Socket socket;
-      try
+      using var socket = await _listener.AcceptSocketAsync(cancellationToken);
+      // Read through the end of the chunked request body, so closing sends no reset.
+      List<byte> received = [];
+      var buffer = new byte[8192];
+      while (!EndsWith(received, "\r\n0\r\n\r\n"u8))
       {
-        socket = await _listener.AcceptSocketAsync();
-      }
-      catch (Exception exception) when (exception is SocketException or ObjectDisposedException)
-      {
-        return;
-      }
-
-      using (socket)
-      {
-        // Read through the end of the chunked request body, so closing sends no reset.
-        List<byte> received = [];
-        var buffer = new byte[8192];
-        while (!EndsWith(received, "\r\n0\r\n\r\n"u8))
+        var read = await socket.ReceiveAsync(buffer, SocketFlags.None, cancellationToken);
+        if (read == 0)
         {
-          var read = await socket.ReceiveAsync(buffer);
-          if (read == 0)
-          {
-            break;
-          }
-
-          received.AddRange(buffer.AsSpan(0, read));
+          break;
         }
 
-        await socket.SendAsync(response);
-        socket.Shutdown(SocketShutdown.Both);
+        received.AddRange(buffer.AsSpan(0, read));
       }
+
+      await socket.SendAsync(response, SocketFlags.None, cancellationToken);
+      socket.Shutdown(SocketShutdown.Both);
     }
   }
 
@@ -376,9 +365,20 @@ internal sealed class RawHttpResponder : IAsyncDisposable
 
   public async ValueTask DisposeAsync()
   {
-    _listener.Stop();
-    _listener.Dispose();
-    await _loop;
+    try
+    {
+      await _stop.CancelAsync();
+      await _loop;
+    }
+    catch (OperationCanceledException exception) when (exception.CancellationToken == _stop.Token)
+    {
+      // Disposal canceled a pending socket operation.
+    }
+    finally
+    {
+      _listener.Dispose();
+      _stop.Dispose();
+    }
   }
 }
 
@@ -389,6 +389,7 @@ internal sealed class RawHttpResponder : IAsyncDisposable
 internal sealed class SilentListener : IAsyncDisposable
 {
   private readonly TcpListener _listener;
+  private readonly CancellationTokenSource _stop = new();
   private readonly ConcurrentQueue<Socket> _accepted = new();
   private readonly Task _loop;
 
@@ -397,36 +398,40 @@ internal sealed class SilentListener : IAsyncDisposable
     _listener = new TcpListener(IPAddress.Loopback, 0);
     _listener.Start();
     Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-    _loop = AcceptAsync();
+    _loop = AcceptAsync(_stop.Token);
   }
 
   public int Port { get; }
 
   public int Accepted => _accepted.Count;
 
-  private async Task AcceptAsync()
+  private async Task AcceptAsync(CancellationToken cancellationToken)
   {
-    while (true)
+    while (!cancellationToken.IsCancellationRequested)
     {
-      try
-      {
-        _accepted.Enqueue(await _listener.AcceptSocketAsync());
-      }
-      catch (Exception exception) when (exception is SocketException or ObjectDisposedException)
-      {
-        return;
-      }
+      _accepted.Enqueue(await _listener.AcceptSocketAsync(cancellationToken));
     }
   }
 
   public async ValueTask DisposeAsync()
   {
-    _listener.Stop();
-    _listener.Dispose();
-    await _loop;
-    while (_accepted.TryDequeue(out var socket))
+    try
     {
-      socket.Dispose();
+      await _stop.CancelAsync();
+      await _loop;
+    }
+    catch (OperationCanceledException exception) when (exception.CancellationToken == _stop.Token)
+    {
+      // Disposal canceled a pending accept.
+    }
+    finally
+    {
+      _listener.Dispose();
+      _stop.Dispose();
+      while (_accepted.TryDequeue(out var socket))
+      {
+        socket.Dispose();
+      }
     }
   }
 }

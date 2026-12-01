@@ -7,6 +7,30 @@ namespace Atli.Reports.Tailwind.Tests;
 public class ConsumerTests(PackageFixture packages)
 {
   [Test]
+  public async Task Publishes_without_stylesheet_inputs_and_still_exports_component_discovery()
+  {
+    var consumer = packages.CreateConsumer();
+    File.Delete(consumer.Source("Reports/Invoice.tailwind.css"));
+    File.Delete(consumer.Source("Reports/Receipt.tailwind.css"));
+
+    (
+      await consumer.DotnetAsync(
+        "publish",
+        "--configuration",
+        "Release",
+        "--output",
+        consumer.PublishOutput,
+        "-p:AtliTailwindDiscoveryEnabled=true",
+        $"-p:AtliTailwindExecutable={consumer.Source("missing-compiler")}"
+      )
+    ).EnsureSuccess();
+    await Assert
+      .That(File.Exists(Path.Combine(consumer.BuildOutput, "Consumer.dll.atli-tailwind.json")))
+      .IsTrue();
+    await Assert.That(Directory.Exists(Path.Combine(consumer.PublishOutput, "tailwind"))).IsFalse();
+  }
+
+  [Test]
   public async Task Builds_small_separate_bundles_and_rebuilds_changed_and_removed_sources()
   {
     var consumer = packages.CreateConsumer();
