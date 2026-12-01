@@ -9,15 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Atli.Reports.Blazor.Tailwind.Contracts/Atli.Reports.Blazor.Tailwind.Contracts.csproj" />
-    <Reference
-      Include="Microsoft.CodeAnalysis"
-      HintPath="$(MSBuildBinPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll"
-      Private="true"
-    />
-    <Reference
-      Include="Microsoft.CodeAnalysis.CSharp"
-      HintPath="$(MSBuildBinPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll"
-      Private="true"
-    />
+    <!-- The worker is packed once and runs on every consumer's architecture. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" />
   </ItemGroup>
 </Project>
