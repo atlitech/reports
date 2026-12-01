@@ -25,5 +25,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Atli.Reports.Engine.Tests" />
+    <InternalsVisibleTo Include="ChromiumCrashHost" />
   </ItemGroup>
 </Project>
