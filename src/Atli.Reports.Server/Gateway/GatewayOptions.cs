@@ -234,9 +234,8 @@ internal sealed class GatewayOptions
         );
       }
 
-      var reserved = Array.Find(
-        membership.TenantPrefixes,
-        prefix => TenantPrefix.Owns(prefix, ReadinessProbeTenantId)
+      var reserved = Array.Find(membership.TenantPrefixes, prefix =>
+        TenantPrefix.Owns(prefix, ReadinessProbeTenantId)
       );
       if (reserved is not null)
       {
@@ -275,9 +274,8 @@ internal sealed class GatewayOptions
             continue;
           }
 
-          var overlapping = Array.Find(
-            other.TenantPrefixes,
-            otherPrefix => TenantPrefix.Overlap(prefix, otherPrefix)
+          var overlapping = Array.Find(other.TenantPrefixes, otherPrefix =>
+            TenantPrefix.Overlap(prefix, otherPrefix)
           );
           if (overlapping is not null)
           {

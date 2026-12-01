@@ -111,63 +111,50 @@ internal static class ReportsSecurityRegistration
 
     builder
       .Services.AddAuthorizationBuilder()
-      .AddPolicy(
-        ConvertPolicy,
-        policy =>
+      .AddPolicy(ConvertPolicy, policy =>
+      {
+        if (mode == "None")
         {
-          if (mode == "None")
-          {
-            policy.RequireAssertion(_ => true);
-          }
-          else
-          {
-            policy.RequireAuthenticatedUser();
-            policy.RequireClaim(CallerClaim);
-            policy.RequireClaim(
-              PermissionClaim,
-              mode == "JwtBearer"
-                ? settings.Authentication.Jwt.RequiredPermission
-                : "reports.convert"
-            );
-          }
+          policy.RequireAssertion(_ => true);
         }
-      )
-      .AddPolicy(
-        DiagnosticsPolicy,
-        policy =>
+        else
         {
-          if (mode == "None")
-          {
-            policy.RequireAssertion(_ => true);
-          }
-          else
-          {
-            policy.RequireAuthenticatedUser();
-            policy.RequireClaim(PermissionClaim, DiagnosticsPermission);
-          }
+          policy.RequireAuthenticatedUser();
+          policy.RequireClaim(CallerClaim);
+          policy.RequireClaim(
+            PermissionClaim,
+            mode == "JwtBearer" ? settings.Authentication.Jwt.RequiredPermission : "reports.convert"
+          );
         }
-      )
-      .AddPolicy(
-        TenantsPolicy,
-        policy =>
+      })
+      .AddPolicy(DiagnosticsPolicy, policy =>
+      {
+        if (mode == "None")
         {
-          if (mode == "None")
-          {
-            policy.RequireAssertion(_ => true);
-          }
-          else
-          {
-            policy.RequireAuthenticatedUser();
-            policy.RequireClaim(CallerClaim);
-            policy.RequireClaim(
-              PermissionClaim,
-              mode == "JwtBearer"
-                ? settings.Authentication.Jwt.TenantsPermission
-                : TenantsPermission
-            );
-          }
+          policy.RequireAssertion(_ => true);
         }
-      );
+        else
+        {
+          policy.RequireAuthenticatedUser();
+          policy.RequireClaim(PermissionClaim, DiagnosticsPermission);
+        }
+      })
+      .AddPolicy(TenantsPolicy, policy =>
+      {
+        if (mode == "None")
+        {
+          policy.RequireAssertion(_ => true);
+        }
+        else
+        {
+          policy.RequireAuthenticatedUser();
+          policy.RequireClaim(CallerClaim);
+          policy.RequireClaim(
+            PermissionClaim,
+            mode == "JwtBearer" ? settings.Authentication.Jwt.TenantsPermission : TenantsPermission
+          );
+        }
+      });
   }
 
   private static bool ValidIdentifier(string value) =>

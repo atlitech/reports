@@ -84,8 +84,8 @@ internal sealed class ReportsCallerLimitOverrides
   public ReportsCallerLimits ApplyTo(ReportsCallerLimits defaults) =>
     new()
     {
-      MaxConcurrentRequestsPerCaller =
-        MaxConcurrentRequestsPerCaller ?? defaults.MaxConcurrentRequestsPerCaller,
+      MaxConcurrentRequestsPerCaller = MaxConcurrentRequestsPerCaller
+        ?? defaults.MaxConcurrentRequestsPerCaller,
       MaxRequestBodyBytes = MaxRequestBodyBytes ?? defaults.MaxRequestBodyBytes,
       RequestTimeout = RequestTimeout ?? defaults.RequestTimeout,
     };

@@ -1556,8 +1556,7 @@ internal sealed class RendererProvisioner
         _options.PortOptions,
         cancellationToken
       );
-      var url =
-        sandbox.Ports.FirstOrDefault(port => port.Port == RendererPort)?.Url
+      var url = sandbox.Ports.FirstOrDefault(port => port.Port == RendererPort)?.Url
         ?? throw new ProvisioningException(
           $"Sandbox {created.Id} reported no URL for port {RendererPort}."
         );

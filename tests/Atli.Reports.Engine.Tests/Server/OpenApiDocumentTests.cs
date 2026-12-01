@@ -100,8 +100,7 @@ public class OpenApiDocumentTests
       foreach (var (name, property) in schema["properties"]!.AsObject())
       {
         // A property that refers to another schema carries its description beside the reference.
-        var description =
-          property!["description"]
+        var description = property!["description"]
           ?? property["oneOf"]
             ?.AsArray()
             .Select(option => option!["description"])
@@ -226,8 +225,7 @@ public class OpenApiDocumentTests
   private static JsonNode Resolve(JsonObject document, JsonNode schema)
   {
     const string Prefix = "#/components/schemas/";
-    var reference =
-      schema["$ref"]
+    var reference = schema["$ref"]
       ?? schema["oneOf"]?.AsArray().Select(option => option!["$ref"]).Single(r => r is not null);
     return reference is null
       ? schema

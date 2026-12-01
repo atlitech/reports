@@ -114,34 +114,32 @@ internal sealed class FakeDataPlane : HttpMessageHandler
     _ => throw new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused");
 
   /// <summary>A sandbox as the data plane writes it, with the fields the client ignores.</summary>
-  public static string Sandbox(string id, string state, string ports = "[]") =>
-    $$"""
-      {
-        "id": "{{id}}",
-        "labels": { "tenant": "acme" },
-        "vmmType": "cloudhypervisor",
-        "sourcesRef": { "diskImage": { "id": "disk-1", "isPublic": false } },
-        "resources": { "cpu": "1000m", "memory": "2048Mi", "disk": "10240Mi" },
-        "createdAt": "2026-10-04T01:50:55.1020312+00:00",
-        "state": "{{state}}",
-        "ports": {{ports}},
-        "egressPolicy": { "defaultAction": "Deny", "hostRules": [] },
-        "lifecycle": { "autoSuspendPolicy": { "enabled": true, "interval": 300, "mode": "Memory" } },
-        "region": "eastus2"
-      }
-      """;
+  public static string Sandbox(string id, string state, string ports = "[]") => $$"""
+    {
+      "id": "{{id}}",
+      "labels": { "tenant": "acme" },
+      "vmmType": "cloudhypervisor",
+      "sourcesRef": { "diskImage": { "id": "disk-1", "isPublic": false } },
+      "resources": { "cpu": "1000m", "memory": "2048Mi", "disk": "10240Mi" },
+      "createdAt": "2026-10-04T01:50:55.1020312+00:00",
+      "state": "{{state}}",
+      "ports": {{ports}},
+      "egressPolicy": { "defaultAction": "Deny", "hostRules": [] },
+      "lifecycle": { "autoSuspendPolicy": { "enabled": true, "interval": 300, "mode": "Memory" } },
+      "region": "eastus2"
+    }
+    """;
 
   /// <summary>An anonymous port as the data plane writes it.</summary>
-  public static string Port(string id, int port) =>
-    $$"""
-      {
-        "port": {{port}},
-        "url": "https://{{id}}--{{port}}.eastus2.adcproxy.io",
-        "auth": { "anonymous": true },
-        "activationMode": "Manual",
-        "protocol": "Http"
-      }
-      """;
+  public static string Port(string id, int port) => $$"""
+    {
+      "port": {{port}},
+      "url": "https://{{id}}--{{port}}.eastus2.adcproxy.io",
+      "auth": { "anonymous": true },
+      "activationMode": "Manual",
+      "protocol": "Http"
+    }
+    """;
 
   protected override async Task<HttpResponseMessage> SendAsync(
     HttpRequestMessage request,
@@ -167,8 +165,8 @@ internal sealed class FakeDataPlane : HttpMessageHandler
         _last = next;
       }
 
-      answer =
-        _last ?? throw new InvalidOperationException("The fake data plane has no answer scripted.");
+      answer = _last
+        ?? throw new InvalidOperationException("The fake data plane has no answer scripted.");
     }
 
     return answer(received);

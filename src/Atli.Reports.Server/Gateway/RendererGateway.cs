@@ -94,8 +94,7 @@ internal sealed partial class RendererGateway(
   {
     ArgumentNullException.ThrowIfNull(html);
     ArgumentNullException.ThrowIfNull(destination);
-    var tenant =
-      httpContextAccessor.HttpContext?.Features.Get<GatewayTenantFeature>()
+    var tenant = httpContextAccessor.HttpContext?.Features.Get<GatewayTenantFeature>()
       ?? throw new InvalidOperationException(
         "Gateway conversions need the tenant that the gateway middleware resolves."
       );

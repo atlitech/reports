@@ -205,10 +205,9 @@ public class SandboxesClientRequestTests
   [Test]
   public async Task Get_reads_when_a_sandbox_stopped_and_leaves_an_unreadable_time_unknown()
   {
-    static string Stopped(string stateDetails) =>
-      $$"""
-        { "id": "{{Id}}", "state": "Stopped", "stateDetails": {{stateDetails}}, "ports": [] }
-        """;
+    static string Stopped(string stateDetails) => $$"""
+      { "id": "{{Id}}", "state": "Stopped", "stateDetails": {{stateDetails}}, "ports": [] }
+      """;
     using TestSandboxes sandboxes = new(
       FakeDataPlane.Ok(
         Stopped("""{ "stoppedReason": "Idle", "stoppedAt": "2026-10-04T03:58:04.6124235+00:00" }""")

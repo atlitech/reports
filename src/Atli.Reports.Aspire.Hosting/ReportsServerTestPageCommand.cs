@@ -80,12 +80,8 @@ internal static partial class ReportsServerTestPageCommand
         "No dashboard conversion credential is configured. Use WithApiKeyAuthentication or send an authorized request from your application."
       );
     }
-    var logger = context
-      .Services.GetRequiredService<ResourceLoggerService>()
-      .GetLogger(resource);
-    var client = context
-      .Services.GetRequiredService<IHttpClientFactory>()
-      .CreateClient(Name);
+    var logger = context.Services.GetRequiredService<ResourceLoggerService>().GetLogger(resource);
+    var client = context.Services.GetRequiredService<IHttpClientFactory>().CreateClient(Name);
     Uri convert = new(new Uri(resource.PrimaryEndpoint.Url), "convert");
 
     using StringContent content = new(RequestBody);

@@ -73,29 +73,26 @@ public class ReportEndpointTests
   public async Task Pdf_options_reach_the_engine()
   {
     var converter = FakeHtmlToPdfConverter.Succeeding();
-    await using var server = await StartAsync(
-      converter,
-      options =>
+    await using var server = await StartAsync(converter, options =>
+    {
+      options.PdfOptions.Orientation = PageOrientation.Landscape;
+      options.PdfOptions.PaperSize = PaperSize.A4;
+      options.PdfOptions.Margins = new Margins
       {
-        options.PdfOptions.Orientation = PageOrientation.Landscape;
-        options.PdfOptions.PaperSize = PaperSize.A4;
-        options.PdfOptions.Margins = new Margins
-        {
-          Top = 1,
-          Right = 0.5,
-          Bottom = 0.25,
-          Left = 0,
-        };
-        options.PdfOptions.PrintBackground = false;
-        options.PdfOptions.Scale = 0.8;
-        options.PdfOptions.HeaderTemplate = "<span class=\"title\"></span>";
-        options.PdfOptions.FooterTemplate = "<span class=\"pageNumber\"></span>";
-        options.PdfOptions.DisplayHeaderFooter = true;
-        options.PdfOptions.PageRanges = "1-2";
-        options.PdfOptions.PreferCssPageSize = true;
-        options.PdfOptions.GenerateTaggedPdf = false;
-      }
-    );
+        Top = 1,
+        Right = 0.5,
+        Bottom = 0.25,
+        Left = 0,
+      };
+      options.PdfOptions.PrintBackground = false;
+      options.PdfOptions.Scale = 0.8;
+      options.PdfOptions.HeaderTemplate = "<span class=\"title\"></span>";
+      options.PdfOptions.FooterTemplate = "<span class=\"pageNumber\"></span>";
+      options.PdfOptions.DisplayHeaderFooter = true;
+      options.PdfOptions.PageRanges = "1-2";
+      options.PdfOptions.PreferCssPageSize = true;
+      options.PdfOptions.GenerateTaggedPdf = false;
+    });
 
     using var response = await server.Client.PostAsJsonAsync(
       "/greetingreport",

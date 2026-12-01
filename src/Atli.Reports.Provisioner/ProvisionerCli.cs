@@ -89,7 +89,10 @@ internal static class ProvisionerCli
     }
     catch (Exception exception) when (exception is InvalidOperationException or ArgumentException)
     {
-      await error.WriteLineAsync($"error: configuration: {exception.Message}".AsMemory(), CancellationToken.None);
+      await error.WriteLineAsync(
+        $"error: configuration: {exception.Message}".AsMemory(),
+        CancellationToken.None
+      );
       return 2;
     }
     catch (Exception exception)

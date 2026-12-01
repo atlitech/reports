@@ -41,9 +41,9 @@ internal static class ReportsServerSeccompProfile
   /// </summary>
   internal static byte[] Read()
   {
-    using var stream =
-      typeof(ReportsServerSeccompProfile).Assembly.GetManifestResourceStream(ResourceName)
-      ?? throw new InvalidOperationException($"The package lacks its {ResourceName} resource.");
+    using var stream = typeof(ReportsServerSeccompProfile).Assembly.GetManifestResourceStream(
+      ResourceName
+    ) ?? throw new InvalidOperationException($"The package lacks its {ResourceName} resource.");
     using MemoryStream copy = new();
     stream.CopyTo(copy);
     return copy.ToArray();

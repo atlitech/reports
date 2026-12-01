@@ -85,8 +85,8 @@ internal static partial class TenantEndpoints
     }
 
     var logger = loggerFactory.CreateLogger("Atli.Reports.Server.Gateway");
-    var caller =
-      context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value ?? "anonymous";
+    var caller = context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value
+      ?? "anonymous";
     // The route names the tenant as the header names a conversion's: only a selector among the
     // caller's own tenants.
     var resolution = membership.Resolve(caller, tenantId);

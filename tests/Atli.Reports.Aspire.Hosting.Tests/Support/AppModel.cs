@@ -93,10 +93,8 @@ internal static class AppModel
     var before = builder.Resource.Annotations.OfType<EnvironmentCallbackAnnotation>().ToHashSet();
     configure(builder);
 
-    return EnvironmentAsync(
-      builder.Resource,
-      operation,
-      annotation => !before.Contains(annotation)
+    return EnvironmentAsync(builder.Resource, operation, annotation =>
+      !before.Contains(annotation)
     );
   }
 

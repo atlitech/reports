@@ -218,8 +218,7 @@ public sealed class SandboxesClient : ISandboxesClient
       var root = document.RootElement;
       if (root.ValueKind == JsonValueKind.Array)
       {
-        var items =
-          root.Deserialize(SandboxesJsonContext.Default.ListSandboxResponse)
+        var items = root.Deserialize(SandboxesJsonContext.Default.ListSandboxResponse)
           ?? throw Unexpected(call);
         if (items.Count >= ListPageSize)
         {
@@ -232,8 +231,7 @@ public sealed class SandboxesClient : ISandboxesClient
         return (items, null);
       }
 
-      var page =
-        root.Deserialize(SandboxesJsonContext.Default.SandboxPageResponse)
+      var page = root.Deserialize(SandboxesJsonContext.Default.SandboxPageResponse)
         ?? throw Unexpected(call);
       return (
         page.Value ?? throw Unexpected(call),
@@ -1016,8 +1014,8 @@ public sealed class SandboxesClient : ISandboxesClient
               ? SandboxPortActivation.OnDemand
               : SandboxPortActivation.Manual,
             // The same empty list as the default, so equal ports compare equal.
-            AllowedSourceCidrs =
-              AllowedSourceCidrs(port.IpAccessControl) ?? (IReadOnlyList<string>)[],
+            AllowedSourceCidrs = AllowedSourceCidrs(port.IpAccessControl)
+              ?? (IReadOnlyList<string>)[],
           }
         );
       }

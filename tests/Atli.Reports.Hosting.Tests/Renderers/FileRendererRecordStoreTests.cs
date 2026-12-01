@@ -107,10 +107,7 @@ public sealed class FileRendererRecordStoreTests : IDisposable
     FileRendererRecordStore store = new(Directory);
     var small = Records.Acme();
     // Much larger than one write, so a non-atomic replace would be seen half done.
-    var large = Records.Acme() with
-    {
-      ApiKey = new string('k', 1 << 20),
-    };
+    var large = Records.Acme() with { ApiKey = new string('k', 1 << 20) };
     await store.PutAsync(small, TestToken);
 
     var writer = Task.Run(

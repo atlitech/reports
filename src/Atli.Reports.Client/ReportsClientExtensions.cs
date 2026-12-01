@@ -165,16 +165,13 @@ public static class ReportsClientExtensions
 
     services.AddSingleton<ReportsClientMarker>();
 
-    var httpClient = services.AddHttpClient(
-      ReportsServerConverter.HttpClientName,
-      client =>
-      {
-        client.BaseAddress = endpoint;
-        // The resilience pipeline owns the timeouts; HttpClient's default 100 seconds would cut
-        // the attempts and retries short.
-        client.Timeout = Timeout.InfiniteTimeSpan;
-      }
-    );
+    var httpClient = services.AddHttpClient(ReportsServerConverter.HttpClientName, client =>
+    {
+      client.BaseAddress = endpoint;
+      // The resilience pipeline owns the timeouts; HttpClient's default 100 seconds would cut
+      // the attempts and retries short.
+      client.Timeout = Timeout.InfiniteTimeSpan;
+    });
     // Redirects can forward custom authentication headers and the document to another origin.
     // An operator must configure the final endpoint; a redirect is returned as a failed conversion.
     httpClient.ConfigurePrimaryHttpMessageHandler(() =>
@@ -197,10 +194,8 @@ public static class ReportsClientExtensions
         }
       }
     );
-    httpClient.AddResilienceHandler(
-      ReportsResilience.PipelineName,
-      pipeline =>
-        ReportsResilience.Configure(pipeline, totalTimeout, maxRetryAttempts, attemptTimeout)
+    httpClient.AddResilienceHandler(ReportsResilience.PipelineName, pipeline =>
+      ReportsResilience.Configure(pipeline, totalTimeout, maxRetryAttempts, attemptTimeout)
     );
     // Inside resilience so long retry delays can acquire a fresh token for the next attempt.
     httpClient.AddHttpMessageHandler(() =>

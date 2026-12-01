@@ -137,39 +137,37 @@ internal static partial class GatewayRegistration
       );
 
     // Callers name their tenant in this header, unless they have only one; the document says so.
-    services.Configure<OpenApiOptions>(
-      "v1",
-      options =>
-        options.AddOperationTransformer(
-          (operation, context, _) =>
-          {
-            if (
-              context.Description.ActionDescriptor.EndpointMetadata.Any(m =>
-                m is ReportsSecurityMiddleware.ConversionAdmissionMetadata
-              )
+    services.Configure<OpenApiOptions>("v1", options =>
+      options.AddOperationTransformer(
+        (operation, context, _) =>
+        {
+          if (
+            context.Description.ActionDescriptor.EndpointMetadata.Any(m =>
+              m is ReportsSecurityMiddleware.ConversionAdmissionMetadata
             )
-            {
-              operation.Parameters ??= [];
-              operation.Parameters.Add(
-                new OpenApiParameter
+          )
+          {
+            operation.Parameters ??= [];
+            operation.Parameters.Add(
+              new OpenApiParameter
+              {
+                Name = GatewayOptions.TenantHeader,
+                In = ParameterLocation.Header,
+                Required = false,
+                Description =
+                  "The product tenant to convert for: one the caller lists, or one under one of its tenant prefixes. A caller with one listed tenant and no prefix may omit it.",
+                Schema = new OpenApiSchema
                 {
-                  Name = GatewayOptions.TenantHeader,
-                  In = ParameterLocation.Header,
-                  Required = false,
-                  Description =
-                    "The product tenant to convert for: one the caller lists, or one under one of its tenant prefixes. A caller with one listed tenant and no prefix may omit it.",
-                  Schema = new OpenApiSchema
-                  {
-                    Type = JsonSchemaType.String,
-                    Pattern = "^[a-z0-9][a-z0-9-]{0,62}$",
-                  },
-                }
-              );
-            }
-
-            return Task.CompletedTask;
+                  Type = JsonSchemaType.String,
+                  Pattern = "^[a-z0-9][a-z0-9-]{0,62}$",
+                },
+              }
+            );
           }
-        )
+
+          return Task.CompletedTask;
+        }
+      )
     );
   }
 
@@ -217,8 +215,8 @@ internal static partial class GatewayRegistration
 
         // The caller identity the security middleware established; "anonymous" only when
         // authentication is explicitly None and AllowAnonymousCallers admits that.
-        var caller =
-          context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value ?? "anonymous";
+        var caller = context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value
+          ?? "anonymous";
         var resolution = membership.Resolve(
           caller,
           context.Request.Headers[GatewayOptions.TenantHeader]

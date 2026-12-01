@@ -159,8 +159,7 @@ public sealed class GenerateTailwindManifest : DiscoveryTask, ICancelableTask, I
     };
     start.ArgumentList.Add(Path.GetFullPath(AnalysisAssembly));
     start.ArgumentList.Add(Path.GetFullPath(requestPath));
-    using var process =
-      Process.Start(start)
+    using var process = Process.Start(start)
       ?? throw new InvalidOperationException("Could not start the component discovery tool.");
     var stdout = process.StandardOutput.ReadToEndAsync(_cancellation.Token);
     var stderr = process.StandardError.ReadToEndAsync(_cancellation.Token);

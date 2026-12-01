@@ -42,25 +42,22 @@ internal sealed class FakeRenderer : IAsyncDisposable
     builder.Logging.ClearProviders();
     var app = builder.Build();
     FakeRenderer renderer = new(app, handler);
-    app.MapPost(
-      "/convert",
-      async context =>
-      {
-        using StreamReader reader = new(context.Request.Body);
-        var body = await reader.ReadToEndAsync(context.RequestAborted);
-        renderer.Requests.Enqueue(
-          new RecordedRequest(
-            context.Request.Headers.ToDictionary(
-              header => header.Key,
-              header => header.Value.ToString(),
-              StringComparer.OrdinalIgnoreCase
-            ),
-            body
-          )
-        );
-        await renderer.Handler(context);
-      }
-    );
+    app.MapPost("/convert", async context =>
+    {
+      using StreamReader reader = new(context.Request.Body);
+      var body = await reader.ReadToEndAsync(context.RequestAborted);
+      renderer.Requests.Enqueue(
+        new RecordedRequest(
+          context.Request.Headers.ToDictionary(
+            header => header.Key,
+            header => header.Value.ToString(),
+            StringComparer.OrdinalIgnoreCase
+          ),
+          body
+        )
+      );
+      await renderer.Handler(context);
+    });
     await app.StartAsync(TestToken);
     return renderer;
   }

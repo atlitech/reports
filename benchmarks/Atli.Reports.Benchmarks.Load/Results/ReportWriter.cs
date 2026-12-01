@@ -124,11 +124,8 @@ internal static class ReportWriter
           t => t,
           t => cells.FirstOrDefault(c => c.Target == t && c.Concurrency == concurrency)
         );
-        AppendCells(
-          row,
-          targets,
-          byTarget,
-          c => c.Failure is null ? c.DocsPerSecond.ToString("0.00", Invariant) : "—"
+        AppendCells(row, targets, byTarget, c =>
+          c.Failure is null ? c.DocsPerSecond.ToString("0.00", Invariant) : "—"
         );
         AppendCells(row, targets, byTarget, c => FormatMs(c.Latency?.P50));
         AppendCells(row, targets, byTarget, c => FormatMs(c.Latency?.P95));

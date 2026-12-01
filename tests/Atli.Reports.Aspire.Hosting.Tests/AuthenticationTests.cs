@@ -54,15 +54,12 @@ public class AuthenticationTests
     var hash = builder.AddParameter("reports-hash", "hashed-value", secret: true);
     var server = builder.AddReportsServer("reports").WithApiKeyAuthentication("caller", key, hash);
     AppModel.Allocate(server.Resource, "http", 5123);
-    var client = builder.AddDotnetProject(
-      "api",
-      "../Api/Api.csproj",
-      options => options.ExcludeLaunchProfile = true
+    var client = builder.AddDotnetProject("api", "../Api/Api.csproj", options =>
+      options.ExcludeLaunchProfile = true
     );
 
-    var environment = await AppModel.EnvironmentAddedByAsync(
-      client,
-      app => app.WithReference(server)
+    var environment = await AppModel.EnvironmentAddedByAsync(client, app =>
+      app.WithReference(server)
     );
 
     await Assert

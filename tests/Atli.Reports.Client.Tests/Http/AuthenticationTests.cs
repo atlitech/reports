@@ -74,10 +74,8 @@ public class AuthenticationTests
   )
   {
     var acquired = 0;
-    await using var server = StubServer.Answering(
-      status,
-      configure: settings =>
-        settings.AccessTokenProvider = _ => ValueTask.FromResult($"token-{++acquired}")
+    await using var server = StubServer.Answering(status, configure: settings =>
+      settings.AccessTokenProvider = _ => ValueTask.FromResult($"token-{++acquired}")
     );
 
     var result = await server.Converter.ConvertAsync("<p>hello</p>", Stream.Null, null, TestToken);
@@ -129,23 +127,19 @@ public class AuthenticationTests
     receiverBuilder.WebHost.UseUrls("http://127.0.0.1:0");
     await using var receiver = receiverBuilder.Build();
     var leakedRequests = 0;
-    receiver.MapPost(
-      "/convert",
-      () =>
-      {
-        Interlocked.Increment(ref leakedRequests);
-        return Results.Ok();
-      }
-    );
+    receiver.MapPost("/convert", () =>
+    {
+      Interlocked.Increment(ref leakedRequests);
+      return Results.Ok();
+    });
     await receiver.StartAsync(TestToken);
 
     var redirectBuilder = WebApplication.CreateSlimBuilder();
     redirectBuilder.Logging.ClearProviders();
     redirectBuilder.WebHost.UseUrls("http://127.0.0.1:0");
     await using var redirect = redirectBuilder.Build();
-    redirect.MapPost(
-      "/convert",
-      () => Results.Redirect(receiver.Urls.First() + "/convert", preserveMethod: true)
+    redirect.MapPost("/convert", () =>
+      Results.Redirect(receiver.Urls.First() + "/convert", preserveMethod: true)
     );
     await redirect.StartAsync(TestToken);
 

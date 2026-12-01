@@ -57,9 +57,14 @@ internal static class EnvironmentCollector
     Dictionary<string, string> imageIds = [];
     foreach (var (target, image) in images)
     {
-      imageIds[target] =
-        await ProcessRunner.TryReadAsync("docker", "image", "inspect", "--format", "{{.Id}}", image)
-        ?? "(missing)";
+      imageIds[target] = await ProcessRunner.TryReadAsync(
+        "docker",
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}",
+        image
+      ) ?? "(missing)";
     }
 
     return new EnvironmentInfo
@@ -76,8 +81,8 @@ internal static class EnvironmentCollector
       HostLoadStart = await ReadHostLoadAsync(),
       DotnetRuntime = RuntimeInformation.FrameworkDescription,
       DockerServer = await DescribeDockerAsync(),
-      DockerCompose =
-        await ProcessRunner.TryReadAsync("docker", "compose", "version", "--short") ?? "unknown",
+      DockerCompose = await ProcessRunner.TryReadAsync("docker", "compose", "version", "--short")
+        ?? "unknown",
       OtherContainers = await ListOtherContainersAsync(projectName),
       ImageIds = imageIds,
     };

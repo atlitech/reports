@@ -318,9 +318,8 @@ public sealed class ProvisioningClient : IProvisioningClient
       string? kind = null;
       if (root.TryGetProperty("kind", out var kindElement))
       {
-        kind = Array.Find(
-          Kinds,
-          known => kindElement.ValueKind == JsonValueKind.String && kindElement.ValueEquals(known)
+        kind = Array.Find(Kinds, known =>
+          kindElement.ValueKind == JsonValueKind.String && kindElement.ValueEquals(known)
         );
       }
 

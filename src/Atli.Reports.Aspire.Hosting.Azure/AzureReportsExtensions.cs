@@ -165,8 +165,7 @@ public static class AzureReportsExtensions
     app.Template.Scale.MinReplicas = 1;
     app.Template.Scale.MaxReplicas = 1;
     app.Template.TerminationGracePeriodSeconds = 150;
-    var container =
-      app.Template.Containers[0].Value
+    var container = app.Template.Containers[0].Value
       ?? throw new InvalidOperationException(
         "The Reports Container App must have an application container."
       );

@@ -136,9 +136,8 @@ public static partial class ReportsServerBuilderExtensions
         name: ReportsServerResource.HttpEndpointName
       )
       .WithHttpHealthCheck(ReadinessPath, endpointName: ReportsServerResource.HttpEndpointName)
-      .WithUrlForEndpoint(
-        ReportsServerResource.HttpEndpointName,
-        _ => new() { Url = OpenApiDocumentPath, DisplayText = "OpenAPI document" }
+      .WithUrlForEndpoint(ReportsServerResource.HttpEndpointName, _ =>
+        new() { Url = OpenApiDocumentPath, DisplayText = "OpenAPI document" }
       )
       .WithOtlpExporter()
       .WithIconName("DocumentPdf")

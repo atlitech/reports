@@ -60,11 +60,10 @@ try
 
     case "report" when args.Length == 2:
       var json = args[1];
-      var run =
-        JsonSerializer.Deserialize(
-          await File.ReadAllTextAsync(json),
-          ResultsJsonContext.Default.RunResult
-        ) ?? throw new InvalidOperationException($"{json} holds no results.");
+      var run = JsonSerializer.Deserialize(
+        await File.ReadAllTextAsync(json),
+        ResultsJsonContext.Default.RunResult
+      ) ?? throw new InvalidOperationException($"{json} holds no results.");
       var basePath = Path.ChangeExtension(Path.GetFullPath(json), null);
       await ReportWriter.WriteAsync(run, basePath + ".md", basePath + ".json", basePath + ".csv");
       Console.WriteLine($"Wrote {basePath}.md and .csv");

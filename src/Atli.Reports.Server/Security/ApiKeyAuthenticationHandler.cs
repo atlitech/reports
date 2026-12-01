@@ -35,9 +35,8 @@ internal sealed class ApiKeyAuthenticationHandler(
     }
 
     var id = credential[..separator];
-    var key = Array.Find(
-      settings.Authentication.ApiKeys,
-      candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal)
+    var key = Array.Find(settings.Authentication.ApiKeys, candidate =>
+      string.Equals(candidate.Id, id, StringComparison.Ordinal)
     );
     if (key is null || !key.Enabled || key.ExpiresAt <= TimeProvider.GetUtcNow())
     {

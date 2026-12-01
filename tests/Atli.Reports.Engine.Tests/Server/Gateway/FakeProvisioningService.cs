@@ -92,34 +92,31 @@ internal sealed class FakeProvisioningService : IAsyncDisposable
     builder.Logging.ClearProviders();
     var app = builder.Build();
     FakeProvisioningService service = new(app, store ?? new FakeRecordStore(), create);
-    app.Map(
-      "/tenants/{tenantId}/renderer",
-      async (HttpContext context, string tenantId) =>
-      {
-        service.Calls.Enqueue(
-          new ProvisioningCall(
-            context.Request.Method,
-            tenantId,
-            context.Request.Headers.ToDictionary(
-              header => header.Key,
-              header => header.Value.ToString(),
-              StringComparer.OrdinalIgnoreCase
-            )
+    app.Map("/tenants/{tenantId}/renderer", async (HttpContext context, string tenantId) =>
+    {
+      service.Calls.Enqueue(
+        new ProvisioningCall(
+          context.Request.Method,
+          tenantId,
+          context.Request.Headers.ToDictionary(
+            header => header.Key,
+            header => header.Value.ToString(),
+            StringComparer.OrdinalIgnoreCase
           )
-        );
-        if (context.Request.Headers["X-Reports-Api-Key"] != ApiKey)
-        {
-          await WriteProblemAsync(context, StatusCodes.Status401Unauthorized, null);
-          return;
-        }
-
-        await (
-          HttpMethods.IsPut(context.Request.Method) ? service.OnEnsure(context, tenantId)
-          : HttpMethods.IsDelete(context.Request.Method) ? service.OnDelete(context, tenantId)
-          : WriteProblemAsync(context, StatusCodes.Status405MethodNotAllowed, null)
-        );
+        )
+      );
+      if (context.Request.Headers["X-Reports-Api-Key"] != ApiKey)
+      {
+        await WriteProblemAsync(context, StatusCodes.Status401Unauthorized, null);
+        return;
       }
-    );
+
+      await (
+        HttpMethods.IsPut(context.Request.Method) ? service.OnEnsure(context, tenantId)
+        : HttpMethods.IsDelete(context.Request.Method) ? service.OnDelete(context, tenantId)
+        : WriteProblemAsync(context, StatusCodes.Status405MethodNotAllowed, null)
+      );
+    });
     await app.StartAsync(TestToken);
     return service;
   }

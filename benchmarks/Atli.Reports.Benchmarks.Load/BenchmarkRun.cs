@@ -34,10 +34,10 @@ internal sealed class BenchmarkRun(RunOptions options)
   {
     var fixturesDirectory = BenchmarkFixtures.FindDirectory();
     var repositoryRoot = Path.GetFullPath(Path.Combine(fixturesDirectory, "..", ".."));
-    var composeFile =
-      options.ComposeFile ?? Path.Combine(repositoryRoot, "benchmarks", "load", "compose.yaml");
-    var outputDirectory =
-      options.OutputDirectory ?? Path.Combine(repositoryRoot, "benchmarks", "results");
+    var composeFile = options.ComposeFile
+      ?? Path.Combine(repositoryRoot, "benchmarks", "load", "compose.yaml");
+    var outputDirectory = options.OutputDirectory
+      ?? Path.Combine(repositoryRoot, "benchmarks", "results");
     Directory.CreateDirectory(outputDirectory);
 
     var targets = options
@@ -71,8 +71,7 @@ internal sealed class BenchmarkRun(RunOptions options)
       options.ProjectName,
       images
     );
-    var name =
-      options.Name
+    var name = options.Name
       ?? UniqueName(outputDirectory, $"{environment.StartedAt:yyyy-MM-dd}-{environment.GitCommit}");
     var workDirectory = Path.Combine(outputDirectory, name + ".work");
     Directory.CreateDirectory(workDirectory);

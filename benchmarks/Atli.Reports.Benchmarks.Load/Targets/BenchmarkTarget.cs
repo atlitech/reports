@@ -131,8 +131,7 @@ internal sealed class GotenbergTarget(int port)
     }
 
     var body = await form.ReadAsByteArrayAsync();
-    var contentType =
-      form.Headers.ContentType?.ToString()
+    var contentType = form.Headers.ContentType?.ToString()
       ?? throw new InvalidOperationException("The multipart form has no content type.");
     return new PreparedRequest("forms/chromium/convert/html", body, contentType);
   }

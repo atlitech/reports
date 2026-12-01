@@ -30,18 +30,16 @@ var browserExecutablePath = builder.Configuration["ReportsEngine:Browser:Executa
 var simpleReportServer = builder
   .AddDotnetProject("simple-report-server", "../SimpleReportServer/SimpleReportServer.csproj")
   .WithHttpHealthCheck("/health")
-  .WithUrlForEndpoint(
-    "http",
-    _ => new() { Url = "/openapi/v1.json", DisplayText = "OpenAPI document" }
+  .WithUrlForEndpoint("http", _ =>
+    new() { Url = "/openapi/v1.json", DisplayText = "OpenAPI document" }
   );
 
 // The Tailwind package compiles and copies each report's stylesheet during the project build.
 var tailwindReportServer = builder
   .AddDotnetProject("tailwind-report-server", "../TailwindReportServer/TailwindReportServer.csproj")
   .WithHttpHealthCheck("/health")
-  .WithUrlForEndpoint(
-    "http",
-    _ => new() { Url = "/openapi/v1.json", DisplayText = "OpenAPI document" }
+  .WithUrlForEndpoint("http", _ =>
+    new() { Url = "/openapi/v1.json", DisplayText = "OpenAPI document" }
   );
 
 if (!string.IsNullOrWhiteSpace(browserExecutablePath))
