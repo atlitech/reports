@@ -14,11 +14,18 @@ Requirements: Docker with Compose v2 (Docker Desktop, OrbStack, or Docker Engine
 from `global.json`. Nothing else is installed on the host. Works on macOS (bash 3.2) and Linux,
 arm64 and x86-64. `--micro` also needs Chrome or Edge installed on the host.
 
-**Latest results:** [`results/2026-10-01-3829bfd.md`](results/2026-10-01-3829bfd.md), engine
-3829bfd against Gotenberg 8.37.0 in full mode, with the micro-benchmarks in
-[`results/2026-10-01-3829bfd-micro.md`](results/2026-10-01-3829bfd-micro.md).
-[`results/2026-10-01-287f9bc.md`](results/2026-10-01-287f9bc.md) is the provisional baseline of the
-engine before it kept one long-lived browser.
+**Latest results.** The December 1 quick run compared the .NET 11 server at `05ca8d7` using
+sandboxed Chrome for Testing 158.0.8127.91 with Gotenberg 9.11.1. Atli produced 1,580
+valid PDFs from 1,580 measured requests. Gotenberg produced 383 from 403. Its 20 failed
+requests occurred on the 49-page table at 16 clients. Both targets printed the expected
+page counts for all four fixtures. The report anonymizes the names of four other containers
+running on the host. [Quick results](results/2026-12-01-05ca8d7.md)
+
+The October full run compared commit `3829bfd` with Gotenberg 8.37.0 and included separate
+micro-benchmarks. Commit `287f9bc` records the provisional baseline before the engine kept
+one long-lived browser. [Historical full results](results/2026-10-01-3829bfd.md) ·
+[Micro-benchmarks](results/2026-10-01-3829bfd-micro.md) ·
+[Earlier baseline](results/2026-10-01-287f9bc.md)
 
 The separate [isolated-worker exploration](results/2026-10-02-5c500701-isolated-workers-arm64.md)
 compares integrated rendering, disposable gVisor workers, and warm workers under gVisor and runc.

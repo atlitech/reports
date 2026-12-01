@@ -296,36 +296,31 @@ launches, crashes, and recycles. See
 
 ## Performance
 
-We compared `Atli.Reports.Server` (engine commit 3829bfd, `chrome-headless-shell`) with
-[Gotenberg](https://gotenberg.dev) 8.37.0 (Chromium route). Each ran in its own container limited
-to 2 CPUs and 2 GB, one at a time, with closed-loop clients sending the same documents. The host
-was an Apple M1 Max running Docker in OrbStack, and it was not fully idle. *docs/s* is valid PDFs
-per second; latencies are the 95th percentile.
+The .NET 11 server at commit `05ca8d7` ran sandboxed `chrome-headless-shell` 158.0.8127.91.
+We compared it with Gotenberg 9.11.1 on the same Apple M1 Max host using OrbStack. Each
+target ran in a fresh container with 2 CPUs and 2 GiB of memory. Quick mode measured
+each fixture with 1 and 16 closed-loop clients. The table shows throughput and 95th-percentile
+latency at 16 clients.
 
-| Document | Clients | Atli docs/s | Gotenberg docs/s | Atli p95 | Gotenberg p95 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Invoice, 1 page | 1 | 40.5 | 10.7 | 45 ms | 103 ms |
-| Invoice, 1 page | 16 | 37.0 | 12.3 | 485 ms | 1,870 ms |
-| JavaScript chart with a completion signal | 16 | 33.5 | 9.2 | 522 ms | 4,484 ms |
-| 1.5 MB page with 11 inlined images | 16 | 16.5 | 7.2 | 1,030 ms | 2,684 ms |
-| 49-page table | 4 | 1.28 | 0.46 (10 of 25 requests failed) | 3,194 ms | 6,383 ms |
-| 49-page table | 16 | 1.28 | 0 (every request failed) | 12,796 ms | — |
+| Document | Atli PDFs/s | Gotenberg PDFs/s | Atli p95 | Gotenberg p95 |
+| --- | ---: | ---: | ---: | ---: |
+| One-page invoice | 35.51 | 6.17 | 587 ms | 2,852 ms |
+| JavaScript chart | 33.62 | 5.82 | 547 ms | 3,135 ms |
+| Two-page report with 11 embedded images | 12.43 | 4.50 | 1,476 ms | 4,009 ms |
+| 49-page table | 1.14 | 0.09 | 14,291 ms | 17,347 ms |
 
-Atli used 3 to 4 times less CPU per document on the invoice and chart documents (invoice: 0.05 s
-against 0.16 to 0.19 s), and about 2.5 times less on the image-heavy page. At 64 clients, 26 of
-102 Atli requests for the 49-page table missed the 30 second client deadline. Gotenberg was not
-measured at that level after failing at 16.
+Throughput counts valid PDFs over the full measurement, including the time to finish
+in-flight requests. Latency covers successful requests. On the 49-page table at 16 clients,
+Atli completed 26 of 26 requests. Gotenberg completed 2 of 22, returned HTTP 400 for the
+other 20, and its container recorded 22 out-of-memory kills. Its p95 for that row comes
+from just two responses. Across all 16 measurements, every successful PDF had the expected
+page count. [Quick results and raw data](benchmarks/results/2026-12-01-05ca8d7.md)
 
-These numbers come from one run on one machine, so read them as indicative. The image then ran
-Chromium without its sandbox, and these load results have not been measured again with it on. A
-separate exploratory comparison, sequential conversions with the isolated worker image, found the
-sandbox cost about 30 ms on a cold start and no difference beyond noise on warm conversions (see
-[Chromium's sandbox](docs/security.md#chromiums-sandbox)). The
-[full results](benchmarks/results/2026-10-01-3829bfd.md) include every concurrency level, memory,
-errors, and the environment. The [methodology](benchmarks/README.md#methodology) explains how to
-reproduce them with `benchmarks/run.sh`. They measure the server image with
-`chrome-headless-shell`. In-process with a full desktop Chrome, throughput tops out at about 7
-conversions a second (see [Browser requirements](#browser-requirements)).
+These figures describe a single run on a shared host. The October full run used Gotenberg
+8.37.0, different browser builds, longer measurement windows and an Atli browser with its
+sandbox disabled. Those differences limit comparisons between releases.
+[Historical full results](benchmarks/results/2026-10-01-3829bfd.md) ·
+[Methodology](benchmarks/README.md#methodology) · [In-process browser measurements](docs/engine/architecture.md#isolation)
 
 ## Blazor reports
 
