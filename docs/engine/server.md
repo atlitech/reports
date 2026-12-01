@@ -429,10 +429,9 @@ docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
 
 ### The Chrome version
 
-The `CHROME_VERSION` build argument's default in
-[`src/Atli.Reports.Server/Dockerfile`](../../src/Atli.Reports.Server/Dockerfile), such as
-`ARG CHROME_VERSION=158.0.8127.88`, is the one place the version is set: local builds, pull request
-checks, and releases all use it, so an image built from a given commit always has the same browser.
+The server Dockerfile pins the browser version in its `ARG CHROME_VERSION` line. Local builds,
+pull request checks, and releases use that default, so builds from the same commit use the same
+browser unless the build argument is overridden. [Server Dockerfile](../../src/Atli.Reports.Server/Dockerfile)
 
 - **Updates come as pull requests.** A daily workflow
   ([`chrome-headless-shell-bump.yml`](../../.github/workflows/chrome-headless-shell-bump.yml))
