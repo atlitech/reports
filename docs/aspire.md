@@ -21,8 +21,6 @@ checks that the app returns PDFs without starting a browser.
 - Aspire 17.0 or later. The example uses `Aspire.Hosting.Dotnet` to run application projects by path.
 - An AppHost that targets .NET 11 (`net11.0`), like the hosting package.
 - Docker or Podman on the machine that runs the AppHost.
-- The packages and the image are released together, starting with 0.26.0. Until then, build the
-  server from source (see [below](#build-the-server-from-source)).
 
 ## The AppHost
 

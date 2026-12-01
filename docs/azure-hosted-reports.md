@@ -47,8 +47,6 @@ The example builds the gateway and provisioner from this checkout as Linux/amd64
 pushes them to Aspire's container registry. It builds the renderer disk remotely from the server
 Dockerfile with `aca`. Only Git-tracked build inputs are staged, including their current working
 tree contents; untracked files are excluded. Commit new renderer source files before deployment.
-The deployment therefore works before the new Atli NuGet packages and
-container images are released.
 
 ## Publish and deploy
 

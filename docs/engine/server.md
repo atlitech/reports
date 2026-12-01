@@ -399,12 +399,14 @@ export already wired to the AppHost's dashboard.
 
 ## Container image
 
+From a checkout of the 0.26.0 release, use its Chromium seccomp profile and generate a local API
+key with the supplied helper (requires OpenSSL). If you already have the generated credential
+files, run the Docker command with your existing `server.env`.
+
 ```bash
-# Once the image is released; until then build it from this checkout. The seccomp profile comes
-# from the same release.
-curl -fsSLO https://raw.githubusercontent.com/atlitech/reports/0.26.0/deploy/seccomp/chromium.json
+scripts/create-reports-api-key.sh
 docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
-  --security-opt seccomp=chromium.json \
+  --security-opt seccomp=deploy/seccomp/chromium.json \
   ghcr.io/atlitech/reports-server:0.26.0
 ```
 
