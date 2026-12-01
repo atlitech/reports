@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>ChromiumCrashHost</AssemblyName>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Atli.Reports.Engine/Atli.Reports.Engine.csproj" />
+    <Compile
+      Include="../../Atli.Reports.Engine.Tests/Support/PdfInspector.cs"
+      Link="PdfInspector.cs"
+    />
+  </ItemGroup>
+</Project>

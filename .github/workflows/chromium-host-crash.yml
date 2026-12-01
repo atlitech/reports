@@ -1,0 +1,125 @@
+name: Chromium host crash
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "tests/ChromiumHostCrash/**"
+      - "tests/Atli.Reports.Engine.Tests/Support/PdfInspector.cs"
+      - "src/Atli.Reports.Engine/**"
+      - "deploy/seccomp/chromium.json"
+      - "Directory.Build.props"
+      - "Directory.Packages.props"
+      - "global.json"
+      - ".github/workflows/chromium-host-crash.yml"
+  push:
+    branches: [ "main" ]
+    paths:
+      - "tests/ChromiumHostCrash/**"
+      - "tests/Atli.Reports.Engine.Tests/Support/PdfInspector.cs"
+      - "src/Atli.Reports.Engine/**"
+      - "deploy/seccomp/chromium.json"
+      - "Directory.Build.props"
+      - "Directory.Packages.props"
+      - "global.json"
+      - ".github/workflows/chromium-host-crash.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    name: Sandboxed Chromium (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Observe the release shell, full Chrome and a shell-wrapped Chrome
+        run: tests/ChromiumHostCrash/run-container.sh artifacts/crash-observations
+      - name: Upload process observations
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chromium-crash-linux-${{ matrix.arch }}
+          path: artifacts/crash-observations/*.json
+
+  desktop:
+    name: ${{ matrix.platform }} ${{ matrix.browser }} (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows]
+        runner: [windows-latest]
+        browser: [Chrome, Edge]
+        host: [default, job]
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            browser: Chrome
+            host: default
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Publish the disposable host
+        run: dotnet publish tests/ChromiumHostCrash/Host/Host.csproj -c Release -o artifacts/crash-host
+      - name: Observe host termination
+        shell: pwsh
+        env:
+          TEST_BROWSER: ${{ matrix.browser }}
+          TEST_HOST: ${{ matrix.host }}
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "crash-observer-env"
+          $fixture = Join-Path $env:GITHUB_WORKSPACE "artifacts/crash-host/ChromiumCrashHost"
+          if ($IsMacOS) {
+            if ((uname -m) -ne "arm64") { throw "Expected native macOS ARM64" }
+            python3 -m venv $venv
+            $python = Join-Path $venv "bin/python"
+            $browser = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            & $browser --version
+          } else {
+            python -m venv $venv
+            $python = Join-Path $venv "Scripts/python.exe"
+            $fixture += ".exe"
+            $relative = if ($env:TEST_BROWSER -eq "Chrome") {
+              "Google/Chrome/Application/chrome.exe"
+            } else {
+              "Microsoft/Edge/Application/msedge.exe"
+            }
+            $browser = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+              ForEach-Object { Join-Path $_ $relative } |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (!$browser) { throw "Cannot find $env:TEST_BROWSER" }
+            (Get-Item $browser).VersionInfo.ProductVersion
+          }
+          & $python -m pip install --only-binary=:all: -r tests/ChromiumHostCrash/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $options = @()
+          if ($env:TEST_HOST -eq "job") { $options += "--windows-job" }
+          & $python tests/ChromiumHostCrash/observer.py --host $fixture --browser $browser --output artifacts/observation.json @options
+          exit $LASTEXITCODE
+      - name: Upload process observations
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chromium-crash-${{ matrix.platform }}-${{ matrix.browser }}-${{ matrix.host }}
+          path: artifacts/observation.json
