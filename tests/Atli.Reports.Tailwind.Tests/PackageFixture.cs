@@ -5,7 +5,7 @@ using TUnit.Core.Interfaces;
 namespace Atli.Reports.Tailwind.Tests;
 
 /// <summary>
-/// Packs the actual packages, then restores them from consumers outside the repository. No project
+/// Restores locally packed or supplied release packages from consumers outside the repository. No project
 /// references or repository build properties can accidentally make the package work.
 /// </summary>
 public sealed class PackageFixture : IAsyncInitializer, IAsyncDisposable
@@ -44,18 +44,35 @@ public sealed class PackageFixture : IAsyncInitializer, IAsyncDisposable
     var repository = FindRepository();
     Directory.CreateDirectory(_root);
     File.Copy(Path.Combine(repository, "global.json"), Path.Combine(_root, "global.json"));
-    var feed = Path.Combine(_root, "feed");
+    var input = Environment.GetEnvironmentVariable("ATLI_TAILWIND_TEST_PACKAGES");
+    const string discoveryId = "Atli.Reports.Blazor.Tailwind.Discovery";
+    var version = "0.0.0-tailwindtests";
+    if (input is not null)
+    {
+      input = Path.GetFullPath(input, repository);
+      var discovery = Directory.GetFiles(input, $"{discoveryId}.*.nupkg").Single();
+      version = Path.GetFileNameWithoutExtension(discovery)[(discoveryId.Length + 1)..];
+    }
+
+    Directory.CreateDirectory(FeedDirectory);
     foreach (
       var name in new[]
       {
         "Atli.Reports.Blazor.Components",
         "Atli.Reports.Engine",
         "Atli.Reports.Blazor",
-        "Atli.Reports.Blazor.Tailwind.Discovery",
+        discoveryId,
         "Atli.Reports.Blazor.Tailwind",
       }
     )
     {
+      if (input is not null)
+      {
+        var file = $"{name}.{version}.nupkg";
+        File.Copy(Path.Combine(input, file), Path.Combine(FeedDirectory, file));
+        continue;
+      }
+
       var result = await RunProcessAsync(
         repository,
         null,
@@ -65,16 +82,23 @@ public sealed class PackageFixture : IAsyncInitializer, IAsyncDisposable
           "--configuration",
           "Release",
           "--output",
-          feed,
+          FeedDirectory,
           "--artifacts-path",
           Path.Combine(_root, "package-build"),
-          "-p:Version=0.0.0-tailwindtests",
-          "-p:PackageVersion=0.0.0-tailwindtests",
+          $"-p:Version={version}",
+          $"-p:PackageVersion={version}",
           "--nologo",
         ]
       );
       result.EnsureSuccess();
     }
+
+    new XDocument(
+      new XElement(
+        "Project",
+        new XElement("PropertyGroup", new XElement("AtliReportsTestVersion", version))
+      )
+    ).Save(Path.Combine(_root, "Directory.Build.props"));
 
     XDocument config = new(
       new XElement(
@@ -82,11 +106,30 @@ public sealed class PackageFixture : IAsyncInitializer, IAsyncDisposable
         new XElement(
           "packageSources",
           new XElement("clear"),
-          new XElement("add", new XAttribute("key", "local"), new XAttribute("value", feed)),
+          new XElement(
+            "add",
+            new XAttribute("key", "local"),
+            new XAttribute("value", FeedDirectory)
+          ),
           new XElement(
             "add",
             new XAttribute("key", "nuget"),
             new XAttribute("value", "https://api.nuget.org/v3/index.json")
+          )
+        ),
+        // A release version may already exist on nuget.org. Test the supplied archives exclusively.
+        new XElement(
+          "packageSourceMapping",
+          new XElement(
+            "packageSource",
+            new XAttribute("key", "local"),
+            new XElement("package", new XAttribute("pattern", "Atli.Reports.*")),
+            new XElement("package", new XAttribute("pattern", "Fixture.AtliTailwind.*"))
+          ),
+          new XElement(
+            "packageSource",
+            new XAttribute("key", "nuget"),
+            new XElement("package", new XAttribute("pattern", "*"))
           )
         )
       )

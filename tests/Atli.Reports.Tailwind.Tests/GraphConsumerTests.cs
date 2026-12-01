@@ -99,6 +99,7 @@ public partial class GraphConsumerTests(PackageFixture packages)
   }
 
   [Test]
+  [Category("ReleaseSmoke")]
   public async Task Project_references_and_source_free_transitive_packages_produce_equivalent_css()
   {
     var consumer = packages.CreateConsumer("DiscoveryConsumer");

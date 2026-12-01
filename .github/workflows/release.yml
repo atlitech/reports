@@ -8,7 +8,7 @@ name: Release
 # Directory.Build.props) -> image-metadata (image tags, and the Chrome version the release's
 # Dockerfile pins) -> image (server-image-publish.yml: one native build per architecture, pushed by
 # digest and smoke-tested, then the multi-arch index, its tags and the provenance attestation) ->
-# publish (nuget.org).
+# publish (nuget.org), gated by the cross-platform Tailwind consumer smoke test of the pack artifacts.
 #
 # server-image-refresh.yml later rebuilds the newest release when main pins a newer
 # chrome-headless-shell, moving the tags this workflow set (except <version>-chrome<chrome>).
@@ -85,6 +85,12 @@ jobs:
           path: artifacts/release-packages/
           if-no-files-found: error
 
+  tailwind-consumer:
+    needs: pack
+    uses: ./.github/workflows/tailwind-consumer.yml
+    with:
+      release-smoke: true
+
   # Runs after pack, so the image is only built for a tag that pack verified against the version in
   # Directory.Build.props (which the server binary carries too).
   image-metadata:
@@ -156,7 +162,7 @@ jobs:
       environment: release
 
   publish:
-    needs: [ pack, image, provisioner-image ]
+    needs: [ pack, tailwind-consumer, image, provisioner-image ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release

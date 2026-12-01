@@ -24,6 +24,9 @@
     <PackageVersion Include="Microsoft.Extensions.Http.Resilience" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.0.1" />
   </ItemGroup>
+  <ItemGroup Label="Atli.Reports.Blazor.Tailwind.Analysis">
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+  </ItemGroup>
   <ItemGroup Label="Atli.Reports.Aspire.Hosting">
     <PackageVersion Include="Aspire.Hosting" Version="17.0.0" />
     <!-- Tests the Kubernetes resource configuration. -->
