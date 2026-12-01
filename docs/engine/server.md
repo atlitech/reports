@@ -399,7 +399,7 @@ export already wired to the AppHost's dashboard.
 
 ## Container image
 
-From a checkout of the 0.26.0 release, use its Chromium seccomp profile and generate a local API
+From a checkout of the 0.26.1 release, use its Chromium seccomp profile and generate a local API
 key with the supplied helper (requires OpenSSL). If you already have the generated credential
 files, run the Docker command with your existing `server.env`.
 
@@ -407,7 +407,7 @@ files, run the Docker command with your existing `server.env`.
 scripts/create-reports-api-key.sh
 docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
   --security-opt seccomp=deploy/seccomp/chromium.json \
-  ghcr.io/atlitech/reports-server:0.26.0
+  ghcr.io/atlitech/reports-server:0.26.1
 ```
 
 - **Build and runtime share Ubuntu 26.04** (`sdk:11.0-resolute-aot`, which carries the NativeAOT
@@ -458,7 +458,7 @@ architecture is smoke-tested and checked for that Chrome version before any tag 
 | Tag | Points at |
 | --- | --- |
 | `<version>-chrome<chrome>-image<hash>` | That exact build, including its base images and OS packages. It never moves. |
-| `<version>`, for example `0.26.0` | That release, with the newest Chrome it was built with. It moves when a browser or base-image refresh rebuilds the release. |
+| `<version>`, for example `0.26.1` | That release, with the newest Chrome it was built with. It moves when a browser or base-image refresh rebuilds the release. |
 | `<major>.<minor>`, for example `0.26` | The most recently published release of that line. A version with a pre-release suffix, such as `0.26.0-preview.1`, does not move it. |
 | `latest` | The most recently published release that is not a pre-release, by version or by its GitHub release. |
 
@@ -475,8 +475,8 @@ Each image carries OCI labels (`source`, `version`, `revision`, `licenses`, and
 records the build arguments, Chrome's version among them:
 
 ```bash
-docker buildx imagetools inspect ghcr.io/atlitech/reports-server:0.26.0 --format '{{ json .SBOM }}'
-docker buildx imagetools inspect ghcr.io/atlitech/reports-server:0.26.0 --format '{{ json .Provenance }}'
+docker buildx imagetools inspect ghcr.io/atlitech/reports-server:0.26.1 --format '{{ json .SBOM }}'
+docker buildx imagetools inspect ghcr.io/atlitech/reports-server:0.26.1 --format '{{ json .Provenance }}'
 ```
 
 The multi-arch index also has a GitHub artifact attestation (SLSA build provenance, signed through
@@ -485,7 +485,7 @@ Sigstore) from this repository's image workflow,
 release workflow or, for a refreshed image, by the refresh workflow on `main`:
 
 ```bash
-gh attestation verify oci://ghcr.io/atlitech/reports-server:0.26.0 --repo atlitech/reports
+gh attestation verify oci://ghcr.io/atlitech/reports-server:0.26.1 --repo atlitech/reports
 ```
 
 The attested subject is the multi-arch index, so verify a tag or the index digest

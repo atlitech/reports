@@ -203,8 +203,8 @@ builder.AddReportsClient(
 
 ## Image version
 
-The integration runs the server released with it: `Atli.Reports.Aspire.Hosting` 0.26.0 runs
-`ghcr.io/atlitech/reports-server:0.26.0`, so updating the package updates the server. A release
+The integration runs the server released with it: `Atli.Reports.Aspire.Hosting` 0.26.1 runs
+`ghcr.io/atlitech/reports-server:0.26.1`, so updating the package updates the server. A release
 publishes the image before the packages, so a published package's tag always exists. The tag keeps
 that release's server, and moves only when a Chrome refresh rebuilds the release with a newer
 `chrome-headless-shell`, which a container runtime picks up the next time it pulls the tag. To keep

@@ -5,6 +5,11 @@ Version 0.26.0 uses the `Atli.Reports.*` package IDs. For an application using 0
 `Atli.Reports.Blazor.Components`. Update matching namespaces in C# files and Razor imports.
 The changes below also apply to integrations and hosted deployments built from earlier commits.
 
+Use version 0.26.1 or later for `Atli.Reports.Blazor.Tailwind` and
+`Atli.Reports.Blazor.Tailwind.Discovery`. Version 0.26.0 packaged the Linux x64 SDK's
+Roslyn assemblies, which can fail to load on other build hosts during component discovery.
+Version 0.26.1 supplies portable assemblies.
+
 ## Framework and AppHost requirements
 
 Install the .NET 11 SDK and retarget your application to `net11.0` before restoring any
