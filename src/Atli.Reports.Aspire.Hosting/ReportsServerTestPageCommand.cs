@@ -13,8 +13,7 @@ namespace Aspire.Hosting;
 /// </summary>
 /// <remarks>
 /// The outcome shows as the command's notification; the PDF's size and the time the round trip took
-/// go to the server's console log. (Aspire 13.0, the oldest release the package supports, has no
-/// success message on a command result.)
+/// go to the server's console log.
 /// </remarks>
 internal static partial class ReportsServerTestPageCommand
 {
@@ -82,10 +81,10 @@ internal static partial class ReportsServerTestPageCommand
       );
     }
     var logger = context
-      .ServiceProvider.GetRequiredService<ResourceLoggerService>()
+      .Services.GetRequiredService<ResourceLoggerService>()
       .GetLogger(resource);
     var client = context
-      .ServiceProvider.GetRequiredService<IHttpClientFactory>()
+      .Services.GetRequiredService<IHttpClientFactory>()
       .CreateClient(Name);
     Uri convert = new(new Uri(resource.PrimaryEndpoint.Url), "convert");
 

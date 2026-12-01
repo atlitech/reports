@@ -10,12 +10,12 @@
       >true</_AtliTailwindSourceTools>
     <AtliTailwindTasksAssembly
       Condition="'$(AtliTailwindTasksAssembly)' == '' and '$(_AtliTailwindSourceTools)' != 'true'"
-      >$(MSBuildThisFileDirectory)../tasks/net10/Atli.Reports.Blazor.Tailwind.Build.dll</AtliTailwindTasksAssembly>
+      >$(MSBuildThisFileDirectory)../../tasks/net11/Atli.Reports.Blazor.Tailwind.Build.dll</AtliTailwindTasksAssembly>
     <AtliTailwindTasksAssembly Condition="'$(AtliTailwindTasksAssembly)' == ''"
       >$(ArtifactsPath)/bin/Atli.Reports.Blazor.Tailwind.Build/$(Configuration.ToLowerInvariant())/Atli.Reports.Blazor.Tailwind.Build.dll</AtliTailwindTasksAssembly>
     <AtliTailwindAnalysisAssembly
       Condition="'$(AtliTailwindAnalysisAssembly)' == '' and '$(_AtliTailwindSourceTools)' != 'true'"
-      >$(MSBuildThisFileDirectory)../tasks/analysis/Atli.Reports.Blazor.Tailwind.Analysis.dll</AtliTailwindAnalysisAssembly>
+      >$(MSBuildThisFileDirectory)../../tasks/analysis/Atli.Reports.Blazor.Tailwind.Analysis.dll</AtliTailwindAnalysisAssembly>
     <AtliTailwindAnalysisAssembly Condition="'$(AtliTailwindAnalysisAssembly)' == ''"
       >$(ArtifactsPath)/bin/Atli.Reports.Blazor.Tailwind.Analysis/$(Configuration.ToLowerInvariant())/Atli.Reports.Blazor.Tailwind.Analysis.dll</AtliTailwindAnalysisAssembly>
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);_AtliPackDiscoveryManifest</TargetsForTfmSpecificContentInPackage>
@@ -62,6 +62,7 @@
       <_AtliTailwindManifest>$(AtliTailwindIntermediateDirectory)discovery/manifest.json</_AtliTailwindManifest>
       <_AtliTailwindSnapshot>$(AtliTailwindIntermediateDirectory)discovery/compiler-arguments.json</_AtliTailwindSnapshot>
       <_AtliTailwindPackageIndex>$(AtliTailwindIntermediateDirectory)discovery/package-index.json</_AtliTailwindPackageIndex>
+      <_AtliTailwindPackageManifest>$(AtliTailwindIntermediateDirectory)discovery/package-manifest.json</_AtliTailwindPackageManifest>
       <ProvideCommandLineArgs Condition="'$(_AtliTailwindDiscoveryActive)' == 'true'"
         >true</ProvideCommandLineArgs>
       <_AtliHasReportBundles>false</_AtliHasReportBundles>
@@ -227,16 +228,22 @@
       Strict="$(AtliTailwindStrict)"
       Condition="'$(_AtliTailwindDiscoveryActive)' == 'true'"
     />
+    <!-- NuGet excludes the original Content item (Pack=false) by source path. -->
+    <Copy
+      SourceFiles="$(_AtliTailwindManifest)"
+      DestinationFiles="$(_AtliTailwindPackageManifest)"
+      Condition="'$(_AtliTailwindDiscoveryActive)' == 'true'"
+    />
     <ItemGroup Condition="'$(_AtliTailwindDiscoveryActive)' == 'true'">
       <TfmSpecificPackageFile
-        Include="$(_AtliTailwindManifest)"
+        Include="$(_AtliTailwindPackageManifest)"
         PackagePath="atli-tailwind/v1/$(_AtliTailwindPackageFramework)/manifest.json"
       />
       <TfmSpecificPackageFile
         Include="$(_AtliTailwindPackageIndex)"
         PackagePath="atli-tailwind/v1/$(_AtliTailwindPackageFramework)/index.json"
       />
-      <FileWrites Include="$(_AtliTailwindPackageIndex)" />
+      <FileWrites Include="$(_AtliTailwindPackageIndex);$(_AtliTailwindPackageManifest)" />
     </ItemGroup>
   </Target>
 

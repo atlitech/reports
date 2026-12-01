@@ -5,7 +5,7 @@
     docs/hosted-renderers.md.
   -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <AssemblyName>atli-reports-provisioner</AssemblyName>
     <RootNamespace>Atli.Reports.Provisioner</RootNamespace>

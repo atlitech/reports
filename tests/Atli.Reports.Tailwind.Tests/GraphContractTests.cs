@@ -203,7 +203,7 @@ public class GraphContractTests
       Artifact = new ManifestArtifact
       {
         AssemblyName = "App",
-        TargetFramework = "net10.0",
+        TargetFramework = "net11.0",
         ImplementationSha256 = new string('A', 64),
       },
       Components = [.. components],

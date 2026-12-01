@@ -1,4 +1,4 @@
-// Aspire 13.6 build options enforce Azure's Linux/amd64 image requirement.
+// Container build options enforce the Azure Container Apps Linux/amd64 requirement.
 #pragma warning disable ASPIREPIPELINES003
 
 using Aspire.Hosting.ApplicationModel;

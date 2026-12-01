@@ -18,7 +18,7 @@ Source integrations upgrading from earlier commits should follow the
 
 | Component | What it does | How you get it |
 | --- | --- | --- |
-| [`Atli.Reports.Engine`](src/Atli.Reports.Engine) | Converts HTML to PDF inside any .NET 10 app. One long-lived browser serves all conversions, each in a browser context of its own. Concurrency is bounded and the rest wait in a FIFO queue. The PDF streams out as the browser produces it. Also: JavaScript completion signals, crash recovery, metrics, and health checks. NativeAOT compatible. | NuGet package, from 0.26.0 |
+| [`Atli.Reports.Engine`](src/Atli.Reports.Engine) | Converts HTML to PDF inside any .NET 11 app. One long-lived browser serves all conversions, each in a browser context of its own. Concurrency is bounded and the rest wait in a FIFO queue. The PDF streams out as the browser produces it. Also: JavaScript completion signals, crash recovery, metrics, and health checks. NativeAOT compatible. | NuGet package, from 0.26.0 |
 | [`Atli.Reports.Blazor`](src/Atli.Reports.Blazor) and [`Atli.Reports.Blazor.Components`](src/Atli.Reports.Blazor.Components) | Turns Blazor components into PDF (or HTML) reports. Map a component to an HTTP endpoint, or render it from your own code. Runs on the engine. | NuGet packages, from 0.26.0 |
 | [`Atli.Reports.Blazor.Tailwind`](src/Atli.Reports.Blazor.Tailwind) | Compiles a separate Tailwind v4 stylesheet for each report during build and publish. Includes the standalone compiler integration and report registration helpers. | Optional NuGet package, from 0.26.0 |
 | [`Atli.Reports.Blazor.Tailwind.Discovery`](src/Atli.Reports.Blazor.Tailwind.Discovery) | Exports component dependency and class manifests from Razor libraries for automatic nested component discovery. | Optional build-only NuGet package, from 0.26.0 |
@@ -26,7 +26,7 @@ Source integrations upgrading from earlier commits should follow the
 | [`Atli.Reports.Aspire.Hosting`](src/Atli.Reports.Aspire.Hosting) | Runs the server in an [Aspire](https://aspire.dev) AppHost: `builder.AddReportsServer("reports")`, with its health check, telemetry, typed settings, and the connection string the client reads. See [docs/aspire.md](docs/aspire.md). | NuGet package, from 0.26.0 |
 | [`Atli.Reports.Aspire.Hosting.Azure`](src/Atli.Reports.Aspire.Hosting.Azure) | Deploys the hosted gateway, provisioning service, and isolated Azure Sandbox renderers through Aspire, including networking, identities, Key Vault records, and renderer-image preparation. See the [Azure deployment guide](docs/azure-hosted-reports.md). | NuGet package, from 0.26.0; source AppHost available now |
 
-The packages target .NET 10, so an AppHost that uses `Atli.Reports.Aspire.Hosting` targets .NET 10
+The packages target .NET 11, so an AppHost that uses `Atli.Reports.Aspire.Hosting` targets .NET 11
 too. Every component needs a Chromium-based browser; see
 [Browser requirements](#browser-requirements).
 
@@ -543,7 +543,7 @@ builder.Services.AddReportsEngine(
 
 An [Aspire](https://aspire.dev) AppHost, [`examples/Atli.Reports.AppHost`](examples/Atli.Reports.AppHost),
 runs the server and the examples together, with their logs, traces, and metrics (the engine's
-included) in the Aspire dashboard. You need the .NET 10 SDK, the
+included) in the Aspire dashboard. You need the .NET 11 SDK, version 17 of the
 [Aspire CLI](https://aspire.dev/get-started/install-cli/), Docker, and Chrome or Chromium.
 The first Tailwind build downloads its standalone compiler. From the repository root:
 

@@ -16,7 +16,7 @@ var reportsServer = builder
 // address as ConnectionStrings__reports-server, and its /health includes the client's probe of the
 // server, so it turns healthy once both are ready.
 builder
-  .AddProject<Projects.RemoteReportServer>("remote-report-server")
+  .AddDotnetProject("remote-report-server", "../RemoteReportServer/RemoteReportServer.csproj")
   .WithReference(reportsServer)
   .WaitFor(reportsServer)
   .WithHttpHealthCheck("/health");
@@ -28,7 +28,7 @@ builder
 var browserExecutablePath = builder.Configuration["ReportsEngine:Browser:ExecutablePath"];
 
 var simpleReportServer = builder
-  .AddProject<Projects.SimpleReportServer>("simple-report-server")
+  .AddDotnetProject("simple-report-server", "../SimpleReportServer/SimpleReportServer.csproj")
   .WithHttpHealthCheck("/health")
   .WithUrlForEndpoint(
     "http",
@@ -37,7 +37,7 @@ var simpleReportServer = builder
 
 // The Tailwind package compiles and copies each report's stylesheet during the project build.
 var tailwindReportServer = builder
-  .AddProject<Projects.TailwindReportServer>("tailwind-report-server")
+  .AddDotnetProject("tailwind-report-server", "../TailwindReportServer/TailwindReportServer.csproj")
   .WithHttpHealthCheck("/health")
   .WithUrlForEndpoint(
     "http",

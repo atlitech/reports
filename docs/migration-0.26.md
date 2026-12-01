@@ -3,6 +3,12 @@
 The renamed `Atli.Reports.*` packages first ship with 0.26.0. These changes also affect applications
 and hosted deployments built from earlier commits of this repository.
 
+## Framework and AppHost requirements
+
+Install the .NET 11 SDK and retarget your application to `net11.0` before restoring any
+`Atli.Reports.*` package. The Tailwind packages run their build tasks and Razor analysis worker
+under the .NET 11 SDK. AppHosts using the Reports hosting integrations require Aspire 17.
+
 ## Report registration and JavaScript completion
 
 All report registration now copies the global PDF defaults before applying a callback. Replace

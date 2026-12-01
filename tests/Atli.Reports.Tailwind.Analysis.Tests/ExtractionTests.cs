@@ -300,8 +300,8 @@ public class ExtractionTests
       {
         ProjectDirectory = Directory,
         CompilerArgumentsPath = snapshotPath,
-        AssemblyPath = Path.Combine(Directory, "bin", configuration, "net10.0", "Fixture.dll"),
-        TargetFramework = "net10.0",
+        AssemblyPath = Path.Combine(Directory, "bin", configuration, "net11.0", "Fixture.dll"),
+        TargetFramework = "net11.0",
         OutputPath = Path.Combine(Directory, "manifest.json"),
       };
     }

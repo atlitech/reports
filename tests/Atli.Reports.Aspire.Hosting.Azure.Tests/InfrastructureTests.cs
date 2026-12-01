@@ -1,5 +1,3 @@
-#pragma warning disable ASPIREPIPELINES001 // Exercise the deployment pipeline without cloud actions.
-
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Azure;

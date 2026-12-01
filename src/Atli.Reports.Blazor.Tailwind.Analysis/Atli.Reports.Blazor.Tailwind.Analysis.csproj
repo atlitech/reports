@@ -1,7 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
+    <!-- The isolated worker ships all its dependencies beside its DLL. Let the host probe that
+         directory, including when the SDK builds the tool through a symlinked project path. -->
+    <GenerateDependencyFile>false</GenerateDependencyFile>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>

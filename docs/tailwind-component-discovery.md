@@ -10,10 +10,9 @@ producers and application builds. Keep discovery and Tailwind compilation in the
 reports continue loading their compiled CSS through the existing runtime API.
 
 The durable decisions are the manifest contract, explicit report roots, conservative discovery,
-and predictable build artifacts. The compiler/PDB reconstruction prototype passed the real Razor
-fixture corpus and is the implemented extraction backend. The tool was also checked against an
-SDK 10.0.201 fixture while built with SDK 10.0.401; future SDK/compiler changes need compatibility
-tests before their support is claimed.
+and predictable build artifacts. The extraction tool reconstructs the compiler inputs from
+Portable PDBs and parses them with the .NET 11 SDK's Roslyn assemblies. Real Razor fixtures exercise
+this path with the pinned SDK.
 
 ## Goals and support boundary
 
@@ -44,7 +43,7 @@ also does not imply an equivalent reduction in the resulting PDF size.
 Dynamic component types can be runtime inputs. An explicit list of possible types is a build
 declaration; it does not constrain what the application can instantiate at runtime.
 It asserts coverage of all runtime-type selection sites in the declared owner or bundle scope.
-[Blazor dynamic components](https://learn.microsoft.com/en-us/aspnet/core/blazor/components/dynamiccomponent?view=aspnetcore-10.0)
+[Blazor dynamic components](https://learn.microsoft.com/en-us/aspnet/core/blazor/components/dynamiccomponent?view=aspnetcore-11.0)
 
 Tailwind detects complete names in text rather than evaluating application code. Retain its
 `source(none)`, explicit sources, and inline safelists as the underlying source controls.
@@ -260,7 +259,7 @@ schema illustrates the implemented contract:
   "producerVersion": "1.0.0",
   "artifact": {
     "assemblyName": "Company.Reports",
-    "targetFramework": "net10.0",
+    "targetFramework": "net11.0",
     "implementationSha256": "<sha256>"
   },
   "components": [
@@ -330,7 +329,7 @@ can require application-managed imports while the broader asset protocol remains
 Blazor `.razor.css` isolation is a separate pipeline with generated scope selectors and bundled
 assets. Discovery does not automatically make raw isolated CSS usable inside standalone report
 HTML. Integrating the SDK's scoped output, and pruning that output, need a separate design.
-[Blazor CSS isolation](https://learn.microsoft.com/en-us/aspnet/core/blazor/components/css-isolation?view=aspnetcore-10.0)
+[Blazor CSS isolation](https://learn.microsoft.com/en-us/aspnet/core/blazor/components/css-isolation?view=aspnetcore-11.0)
 
 For an unclassified external component, `AtliTailwindExternal Policy="SelfStyled"` declares that
 its styling is handled externally. Consumers can supply candidate sources or prebuilt CSS through
@@ -447,7 +446,7 @@ The validation layers are:
 | Layer | Required evidence |
 | --- | --- |
 | Graph and manifest contracts | Stable identities, cycles, ownership, known-empty components, schema evolution, declared additions and useful unresolved-edge diagnostics. |
-| Real compiler fixtures | Supported Razor idioms across the pinned .NET 10 SDK and declared supported feature bands; Debug/Release and portable/embedded symbols. |
+| Real compiler fixtures | Supported Razor idioms across the pinned .NET 11 SDK and declared supported feature bands; Debug/Release and portable/embedded symbols. |
 | Actual Tailwind compilation | Nested utilities present and unrelated report utilities absent; exact arbitrary-value/variant semantics survive serialization. |
 | Packed consumer tests | Consumer outside this repository with isolated caches; direct/transitive RCLs, source-free packages, relocated paths and matching selected assets. Project-reference and NuGet consumption must produce equivalent graph payloads and CSS for the same selected inputs. |
 | Lifecycle tests | Build/pack/publish/clean, both no-build modes, custom intermediate/output paths, configuration and TFM changes, deletion, cancellation, partial failure and concurrent builds. |

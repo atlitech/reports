@@ -1,5 +1,3 @@
-#pragma warning disable ASPIREPROBES001 // Probes are experimental in Aspire 13.
-
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Atli.Reports.Aspire.Hosting.Tests.Support;
@@ -126,7 +124,7 @@ public class HostedResourcesTests
       .AddReportsGateway("reports")
       .WithApiKeyAuthentication("client", key, hash);
     AppModel.Allocate(gateway.Resource, "http", 5123);
-    var client = builder.AddProject(
+    var client = builder.AddDotnetProject(
       "api",
       "../Api/Api.csproj",
       options => options.ExcludeLaunchProfile = true

@@ -408,8 +408,8 @@ docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
   ghcr.io/atlitech/reports-server:0.26.0
 ```
 
-- **Build and runtime share Ubuntu 24.04** (`sdk:10.0-noble-aot`, which carries the NativeAOT
-  toolchain, and `runtime-deps:10.0-noble`), so the NativeAOT binary runs against the glibc it was
+- **Build and runtime share Ubuntu 26.04** (`sdk:11.0-resolute-aot`, which carries the NativeAOT
+  toolchain, and `runtime-deps:11.0-resolute`), so the NativeAOT binary runs against the glibc it was
   linked with. Both are pinned by the digest of their multi-arch index, and Dependabot proposes
   new digests weekly.
 - **The browser is `chrome-headless-shell`** from Chrome for Testing (`linux64` or `linux-arm64`),
@@ -431,7 +431,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
 
 The `CHROME_VERSION` build argument's default in
 [`src/Atli.Reports.Server/Dockerfile`](../../src/Atli.Reports.Server/Dockerfile), such as
-`ARG CHROME_VERSION=156.0.8078.47`, is the one place the version is set: local builds, pull request
+`ARG CHROME_VERSION=158.0.8127.88`, is the one place the version is set: local builds, pull request
 checks, and releases all use it, so an image built from a given commit always has the same browser.
 
 - **Updates come as pull requests.** A daily workflow

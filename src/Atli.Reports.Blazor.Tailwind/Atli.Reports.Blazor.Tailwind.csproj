@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Title>Atli Reports Blazor Tailwind</Title>
     <Description>Compile a small Tailwind CSS v4 stylesheet for each Blazor report during build and publish, without Node.js.</Description>
@@ -26,7 +26,7 @@
       PrivateAssets="all"
     />
     <None Include="README.md" Pack="true" PackagePath="" />
-    <None Include="build/*.props;build/*.targets" Pack="true" PackagePath="build/" />
+    <None Include="build/*.props;build/*.targets" Pack="true" PackagePath="build/net11.0/" />
   </ItemGroup>
   <Target Name="PackAtliTailwindBuildTasks">
     <MSBuild
@@ -49,13 +49,13 @@
     <ItemGroup>
       <TfmSpecificPackageFile
         Include="@(_AtliTailwindTaskAssemblyToPack)"
-        PackagePath="tasks/net10/"
+        PackagePath="tasks/net11/"
       />
       <TfmSpecificPackageFile
         Include="@(_AtliTailwindTaskAssemblyToPack->'%(RootDir)%(Directory)Atli.Reports.Blazor.Tailwind.Contracts.dll')"
-        PackagePath="tasks/net10/"
+        PackagePath="tasks/net11/"
       />
-      <_AtliTailwindAnalysisFiles Include="$(_AtliTailwindAnalysisDirectory)/*.dll;$(_AtliTailwindAnalysisDirectory)/*.deps.json;$(_AtliTailwindAnalysisDirectory)/*.runtimeconfig.json" />
+      <_AtliTailwindAnalysisFiles Include="$(_AtliTailwindAnalysisDirectory)/*.dll;$(_AtliTailwindAnalysisDirectory)/*.runtimeconfig.json" />
       <TfmSpecificPackageFile
         Include="@(_AtliTailwindAnalysisFiles)"
         PackagePath="tasks/analysis/"

@@ -2,7 +2,7 @@
   <!-- Source imports stand in for the Discovery NuGet package used by library authors. -->
   <Import Project="../../src/Atli.Reports.Blazor.Tailwind.Discovery/build/Atli.Reports.Blazor.Tailwind.Discovery.props" />
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
   </PropertyGroup>
 

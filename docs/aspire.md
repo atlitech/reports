@@ -18,9 +18,8 @@ checks that the app returns PDFs without starting a browser.
 
 ## Requirements
 
-- Aspire 13.0 or later. The hosting package depends on `Aspire.Hosting` 13.0.0 or later, so your
-  AppHost keeps the Aspire version it already has.
-- An AppHost that targets .NET 10 (`net10.0`), like the hosting package.
+- Aspire 17.0 or later. The example uses `Aspire.Hosting.Dotnet` to run application projects by path.
+- An AppHost that targets .NET 11 (`net11.0`), like the hosting package.
 - Docker or Podman on the machine that runs the AppHost.
 - The packages and the image are released together, starting with 0.26.0. Until then, build the
   server from source (see [below](#build-the-server-from-source)).
@@ -29,6 +28,7 @@ checks that the app returns PDFs without starting a browser.
 
 ```bash
 dotnet add package Atli.Reports.Aspire.Hosting
+dotnet add package Aspire.Hosting.Dotnet --version 17.0.0
 ```
 
 ```csharp
@@ -36,7 +36,7 @@ var builder = DistributedApplication.CreateBuilder(args);
 
 var reports = builder.AddReportsServer("reports").WithDevelopmentApiKey();
 
-builder.AddProject<Projects.Api>("api").WithReference(reports).WaitFor(reports);
+builder.AddDotnetProject("api", "../Api/Api.csproj").WithReference(reports).WaitFor(reports);
 
 builder.Build().Run();
 ```
@@ -328,10 +328,9 @@ services:
     }));
   ```
 
-  Use the one for the AppHost's target; Aspire 13.6 refuses to publish the Docker Compose or
-  Container Apps customization without that target's environment in the AppHost. These compile
-  against Aspire 13.6, and `aspire publish` was checked to write each setting: the `security_opt`
-  line, the pod's `seccompProfile`, and the Container App's environment variable. In an AppHost with
+  Add the matching environment to the AppHost for each target you publish. In the original
+  Aspire 13.6 check, `aspire publish` wrote the Compose `security_opt` line, the pod's
+  `seccompProfile`, and the Container App's environment variable. In an AppHost with
   both a Container Apps and a Docker Compose environment that publishes `reports` to Docker Compose,
   the Compose service does not get the opt-out; `WithEnvironment` would set it for every target and
   for local runs. The Kubernetes and Container Apps deployments were not run. Whether Container Apps
@@ -359,7 +358,6 @@ services:
   [#147](https://github.com/atlitech/reports/issues/147)). For a complete standalone container deployment with explicit startup, readiness, and liveness probes, see [the Kubernetes example](../deploy/kubernetes/reports.yaml). When using Aspire, add the probe and correct its scheme:
 
   ```csharp
-  #pragma warning disable ASPIREPROBES001 // Probes are experimental in Aspire 13.
   reports
     .WithHttpProbe(ProbeType.Liveness, "/health/live", periodSeconds: 10, timeoutSeconds: 5)
     .PublishAsKubernetesService(service =>
@@ -372,7 +370,6 @@ services:
         }
       }
     });
-  #pragma warning restore ASPIREPROBES001
   ```
 
 - **Sizing.** [The server's throughput figures](engine/server.md#throughput) were measured in a

@@ -1,6 +1,6 @@
 # Atli.Reports.Blazor
 
-Generate PDF reports from Blazor components in .NET 10. Map a component to an HTTP endpoint, or
+Generate PDF reports from Blazor components in .NET 11. Map a component to an HTTP endpoint, or
 render it from your own code. Reports are rendered to HTML and converted to PDF by
 [Atli.Reports.Engine](https://www.nuget.org/packages/Atli.Reports.Engine) in headless Chrome,
 Chromium, or Edge.

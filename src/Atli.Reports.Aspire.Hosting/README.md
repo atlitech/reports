@@ -6,8 +6,8 @@ container that converts HTML to PDF over HTTP. One call in the AppHost runs the 
 health check, its telemetry in the dashboard, and the connection string
 [Atli.Reports.Client](https://www.nuget.org/packages/Atli.Reports.Client) reads.
 
-Part of [Atli Reports](https://github.com/atlitech/reports). Needs Aspire 13.0 or later and an
-AppHost that targets .NET 10.
+Part of [Atli Reports](https://github.com/atlitech/reports). Needs Aspire 17.0 or later and an
+AppHost that targets .NET 11.
 
 ## Install
 
@@ -15,6 +15,7 @@ In the AppHost project:
 
 ```bash
 dotnet add package Atli.Reports.Aspire.Hosting
+dotnet add package Aspire.Hosting.Dotnet --version 17.0.0
 ```
 
 ## Use
@@ -24,7 +25,7 @@ var builder = DistributedApplication.CreateBuilder(args);
 
 var reports = builder.AddReportsServer("reports").WithDevelopmentApiKey();
 
-builder.AddProject<Projects.Api>("api").WithReference(reports).WaitFor(reports);
+builder.AddDotnetProject("api", "../Api/Api.csproj").WithReference(reports).WaitFor(reports);
 
 builder.Build().Run();
 ```
