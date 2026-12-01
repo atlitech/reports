@@ -123,6 +123,13 @@ internal sealed class BrowserProcess : IAsyncDisposable
       StandardErrorEncoding = Encoding.UTF8,
       StandardOutputEncoding = Encoding.UTF8,
     };
+    // The Windows job closes with the host. On Linux a parent-death signal can stop a
+    // launcher script while leaving its Chromium child and DevTools endpoint running.
+    if (OperatingSystem.IsWindows())
+    {
+      startInfo.KillOnParentExit = true;
+    }
+
     BrowserEnvironment.Configure(startInfo, options);
     foreach (var argument in ChromiumArguments.Build(options, profileDirectory, restrictNetwork))
     {

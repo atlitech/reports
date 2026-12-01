@@ -115,6 +115,12 @@ system still holds it. A launch that fails after the process started cleans up t
 this change, about half of all profile directories leaked, and a browser that failed to start kept
 running.
 
+**Abrupt host termination.** On Windows the Engine sets `ProcessStartInfo.KillOnParentExit`.
+Windows closes the launcher's job when the host dies and terminates the processes in it.
+A child that explicitly breaks away from the job can survive. On Linux and macOS an abruptly
+killed host can leave Chromium running. Crash profiles can remain on disk on every platform.
+[Native host-crash results](../dotnet-11-engineering-plan.md#chromium-cleanup-after-a-host-crash)
+
 ## Isolation
 
 Atli renders documents for different tenants in the same browser, so nothing one conversion stores

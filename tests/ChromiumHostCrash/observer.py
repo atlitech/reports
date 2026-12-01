@@ -332,6 +332,8 @@ def main():
     parser.add_argument("--browser", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--windows-job", action="store_true", help="Assign each host to its own enclosing job")
+    parser.add_argument("--require-browser-exit", action="store_true",
+                        help="Require all tracked processes to exit and all DevTools endpoints to close within ten seconds")
     args = parser.parse_args()
     for path in (args.host, args.browser):
         if not path.is_absolute() or not path.is_file():
@@ -341,7 +343,8 @@ def main():
     report = {
         "platform": platform.platform(), "architecture": platform.machine(),
         "host": str(args.host), "browser": str(args.browser),
-        "explicitWindowsJob": args.windows_job, "psutil": psutil.__version__, "scenarios": {},
+        "explicitWindowsJob": args.windows_job, "requireBrowserExit": args.require_browser_exit,
+        "psutil": psutil.__version__, "scenarios": {},
     }
     try:
         for scenario in ("idle", "active", "recycle"):
@@ -349,13 +352,18 @@ def main():
             result = report["scenarios"][scenario] = {}
             try:
                 run_scenario(args, scenario, result)
+                last = result["after"][-1]
+                live = sum(p["status"] not in GONE | {"unknown"} for p in last["processes"])
+                unknown = sum(p["status"] == "unknown" for p in last["processes"])
+                reachable = sum(b["endpointReachable"] for b in last["browsers"])
+                summary = (f"{scenario} at {last['seconds']}s: {live} live, {unknown} unknown, "
+                           f"{reachable} reachable DevTools endpoints")
+                print(summary, flush=True)
+                if args.require_browser_exit and (live or unknown or reachable):
+                    raise RuntimeError(f"Browser exit check failed: {summary}")
             except Exception as exc:
                 result["error"] = str(exc)
                 raise
-            last = result["after"][-1]
-            survivors = [p for p in last["processes"] if p["status"] not in GONE | {"unknown"}]
-            unknown = sum(p["status"] == "unknown" for p in last["processes"])
-            print(f"{scenario} at {last['seconds']}s: {len(survivors)} live, {unknown} unknown", flush=True)
     finally:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

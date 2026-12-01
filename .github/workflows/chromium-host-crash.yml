@@ -5,7 +5,9 @@ on:
     branches: [ "main" ]
     paths:
       - "tests/ChromiumHostCrash/**"
+      - "tests/Atli.Reports.Engine.Tests/Integration/BrowserLifecycleTests.cs"
       - "tests/Atli.Reports.Engine.Tests/Support/PdfInspector.cs"
+      - "tests/Atli.Reports.Engine.Tests/Support/TestEngine.cs"
       - "src/Atli.Reports.Engine/**"
       - "deploy/seccomp/chromium.json"
       - "Directory.Build.props"
@@ -16,7 +18,9 @@ on:
     branches: [ "main" ]
     paths:
       - "tests/ChromiumHostCrash/**"
+      - "tests/Atli.Reports.Engine.Tests/Integration/BrowserLifecycleTests.cs"
       - "tests/Atli.Reports.Engine.Tests/Support/PdfInspector.cs"
+      - "tests/Atli.Reports.Engine.Tests/Support/TestEngine.cs"
       - "src/Atli.Reports.Engine/**"
       - "deploy/seccomp/chromium.json"
       - "Directory.Build.props"
@@ -114,9 +118,15 @@ jobs:
           & $python -m pip install --only-binary=:all: -r tests/ChromiumHostCrash/requirements.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $options = @()
+          if ($IsWindows) { $options += "--require-browser-exit" }
           if ($env:TEST_HOST -eq "job") { $options += "--windows-job" }
           & $python tests/ChromiumHostCrash/observer.py --host $fixture --browser $browser --output artifacts/observation.json @options
           exit $LASTEXITCODE
+      - name: Test graceful shutdown and browser recycling on Windows
+        if: matrix.platform == 'windows' && matrix.browser == 'Chrome' && matrix.host == 'default'
+        run: >-
+          dotnet test --project tests/Atli.Reports.Engine.Tests/Atli.Reports.Engine.Tests.csproj
+          --treenode-filter "/*/*/BrowserLifecycleTests/*" --minimum-expected-tests 10
       - name: Upload process observations
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

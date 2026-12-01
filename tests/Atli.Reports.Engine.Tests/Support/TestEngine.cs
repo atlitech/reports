@@ -70,10 +70,15 @@ internal static class TestEngine
 
   /// <summary>
   /// The ids of running processes whose command line mentions <paramref name="text"/>, for example a
-  /// profile directory. Unix only.
+  /// profile directory.
   /// </summary>
   public static async Task<IReadOnlyList<int>> FindProcessesAsync(string text)
   {
+    if (OperatingSystem.IsWindows())
+    {
+      return await FindWindowsProcessesAsync(text);
+    }
+
     ProcessStartInfo startInfo = new("ps", "-axo pid=,command=")
     {
       RedirectStandardOutput = true,
@@ -99,6 +104,45 @@ internal static class TestEngine
     }
 
     return ids;
+  }
+
+  private static async Task<IReadOnlyList<int>> FindWindowsProcessesAsync(string text)
+  {
+    ProcessStartInfo startInfo = new("powershell.exe")
+    {
+      UseShellExecute = false,
+      RedirectStandardOutput = true,
+      RedirectStandardError = true,
+    };
+    // Keep the literal search text out of the query's own command line.
+    startInfo.Environment["ATLI_TEST_PROCESS_TEXT"] = text;
+    startInfo.ArgumentList.Add("-NoProfile");
+    startInfo.ArgumentList.Add("-NonInteractive");
+    startInfo.ArgumentList.Add("-Command");
+    startInfo.ArgumentList.Add(
+      """
+      $ErrorActionPreference = 'Stop'
+      Get-CimInstance Win32_Process -Property ProcessId,CommandLine |
+        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($env:ATLI_TEST_PROCESS_TEXT, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+        Select-Object -ExpandProperty ProcessId
+      """
+    );
+    using var query = Process.Start(startInfo)!;
+    var readOutput = query.StandardOutput.ReadToEndAsync();
+    var error = await query.StandardError.ReadToEndAsync();
+    var output = await readOutput;
+    await query.WaitForExitAsync();
+    if (query.ExitCode != 0)
+    {
+      throw new InvalidOperationException(
+        $"Windows process query failed ({query.ExitCode}): {error}"
+      );
+    }
+
+    return output
+      .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+      .Select(line => int.Parse(line, CultureInfo.InvariantCulture))
+      .ToList();
   }
 
   /// <summary>
