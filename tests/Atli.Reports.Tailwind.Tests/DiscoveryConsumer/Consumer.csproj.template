@@ -9,7 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="Atli.Reports.Blazor.Tailwind" Version="0.0.0-tailwindtests" />
+    <PackageReference Include="Atli.Reports.Blazor.Tailwind" Version="[$(AtliReportsTestVersion)]" />
     <AtliTailwind Update="Reports/Invoice.tailwind.css" RootComponent="DiscoveryConsumer.Reports.Invoice" />
     <AtliTailwind Update="Reports/Receipt.tailwind.css" RootComponent="DiscoveryConsumer.Reports.Receipt" />
   </ItemGroup>

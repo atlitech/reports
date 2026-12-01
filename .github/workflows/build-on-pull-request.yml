@@ -53,6 +53,13 @@ jobs:
       - name: Pack
         run: dotnet pack --configuration Release --output artifacts/release-packages
 
+      - name: Upload packages for the cross-platform consumer tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: artifacts/release-packages/*.nupkg
+          if-no-files-found: error
+
   azure-publish:
     name: Publish hosted Azure infrastructure
     runs-on: ubuntu-latest
@@ -83,35 +90,8 @@ jobs:
           PYTHON
 
   tailwind-consumer:
-    name: Tailwind consumer (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup dotnet
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-
-      # Packs the actual NuGets, consumes them outside the repo, and invokes the real standalone
-      # Tailwind compiler. Ubuntu also exercises actual computed styles through the PDF engine.
-      - name: Test packed consumer build and publish
-        if: matrix.os != 'ubuntu-latest'
-        run: >-
-          dotnet test --project tests/Atli.Reports.Tailwind.Tests/Atli.Reports.Tailwind.Tests.csproj
-          --treenode-filter "/*/*/*/*[Category!=Browser]"
-
-      - name: Test packed consumer and rendered styles
-        if: matrix.os == 'ubuntu-latest'
-        run: dotnet test --project tests/Atli.Reports.Tailwind.Tests/Atli.Reports.Tailwind.Tests.csproj
+    needs: format-and-build-and-test
+    uses: ./.github/workflows/tailwind-consumer.yml
 
   dependency-paths:
     runs-on: ubuntu-latest

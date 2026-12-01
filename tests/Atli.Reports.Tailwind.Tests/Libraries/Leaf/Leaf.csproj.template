@@ -10,7 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="Atli.Reports.Blazor.Tailwind.Discovery" Version="0.0.0-tailwindtests" PrivateAssets="all" />
+    <PackageReference Include="Atli.Reports.Blazor.Tailwind.Discovery" Version="[$(AtliReportsTestVersion)]" PrivateAssets="all" />
     <AtliTailwindSource Include="heading-candidates.txt" OwnerComponent="Fixture.Leaf.LeafHeading" />
   </ItemGroup>
 </Project>
