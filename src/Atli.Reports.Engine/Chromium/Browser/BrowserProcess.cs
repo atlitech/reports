@@ -123,6 +123,11 @@ internal sealed class BrowserProcess : IAsyncDisposable
       StandardErrorEncoding = Encoding.UTF8,
       StandardOutputEncoding = Encoding.UTF8,
     };
+    if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
+    {
+      startInfo.KillOnParentExit = true;
+    }
+
     BrowserEnvironment.Configure(startInfo, options);
     foreach (var argument in ChromiumArguments.Build(options, profileDirectory, restrictNetwork))
     {
