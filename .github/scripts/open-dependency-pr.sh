@@ -6,7 +6,7 @@ case "$DEPENDENCY" in
   tailwind) files=(src/Atli.Reports.Blazor.Tailwind.Build/BuildTailwindCss.cs src/Atli.Reports.Blazor.Tailwind/build/Atli.Reports.Blazor.Tailwind.props) ;;
   kind) files=(.github/dependency-pins.json) ;;
   seccomp) files=(.github/scripts/chromium-seccomp-profile.py deploy/seccomp/chromium.json) ;;
-  gotenberg) files=(benchmarks/load/compose.yaml) ;;
+  gotenberg) files=(benchmarks/load/compose.yaml benchmarks/run.sh benchmarks/Atli.Reports.Benchmarks.Load/RunOptions.cs) ;;
   *) echo "Unknown dependency: $DEPENDENCY" >&2; exit 1 ;;
 esac
 if git diff --quiet -- "${files[@]}"; then exit 0; fi

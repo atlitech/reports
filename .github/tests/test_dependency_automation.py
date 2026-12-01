@@ -58,9 +58,10 @@ class CustomUpdates(unittest.TestCase):
         source = (ROOT / 'src/Atli.Reports.Blazor.Tailwind.Build/BuildTailwindCss.cs').read_text()
         props = (ROOT / 'src/Atli.Reports.Blazor.Tailwind/build/Atli.Reports.Blazor.Tailwind.props').read_text()
         names = updates.re.findall(r'\["(tailwindcss-[^"]+)"\]\s*=\s*"[0-9a-f]{64}"', source)
+        current = updates.re.search(r'<AtliTailwindVersion[^>]*>([\d.]+)</AtliTailwindVersion>', props)[1]
         digests = {name: 'a' * 64 for name in names}
         new_source, new_props = updates.tailwind_edits(source, props, '4.99.0', digests)
-        self.assertNotIn('4.3.3', new_source)
+        self.assertNotIn(current, new_source)
         self.assertIn('>4.99.0</AtliTailwindVersion>', new_props)
         self.assertEqual(new_source.count('a' * 64), len(names))
         del digests[names[0]]
@@ -77,6 +78,17 @@ class CustomUpdates(unittest.TestCase):
                     [('v4.3.4', False), ('v5.0.0', False), ('v4.4.0-rc.1', True)]]
         with patch.object(updates, 'api', return_value=releases):
             self.assertEqual(updates.latest_release('owner/repo', '4.3.3'), 'v4.3.4')
+
+    def test_gotenberg_digest_updates_all_benchmark_entry_points(self):
+        digest = 'sha256:' + 'a' * 64
+        with patch.object(updates, 'latest_release', side_effect=lambda repo, current: current), \
+             patch.object(subprocess, 'check_output', return_value=json.dumps({'digest': digest})):
+            edits = updates.update_gotenberg(ROOT)
+        self.assertEqual({file.relative_to(ROOT).as_posix() for file in edits}, {
+            'benchmarks/load/compose.yaml', 'benchmarks/run.sh', 'benchmarks/Atli.Reports.Benchmarks.Load/RunOptions.cs',
+        })
+        for contents in edits.values():
+            self.assertIn(digest, contents)
 
     def test_dependency_changes_select_runtime_checks(self):
         for name in ['Directory.Packages.props', 'global.json', '.github/dependency-pins.json',

@@ -101,7 +101,7 @@ internal sealed class AtliTarget(int port)
 }
 
 /// <summary>
-/// Gotenberg 8: <c>POST /forms/chromium/convert/html</c> with a multipart form.
+/// Gotenberg 9: <c>POST /forms/chromium/convert/html</c> with a multipart form.
 /// </summary>
 internal sealed class GotenbergTarget(int port)
   : BenchmarkTarget("gotenberg", "gotenberg", new Uri($"http://localhost:{port}/"), "health")
@@ -124,7 +124,7 @@ internal sealed class GotenbergTarget(int port)
     AddField(form, "marginLeft", BenchmarkFixtures.MarginInches);
     AddField(form, "marginRight", BenchmarkFixtures.MarginInches);
     form.Add(new StringContent("true"), "printBackground");
-    form.Add(new StringContent("true"), "generateTaggedPdf");
+    form.Add(new StringContent("true"), "nativeTaggedPdf");
     if (fixture.WaitsForSignal)
     {
       form.Add(new StringContent(BenchmarkFixtures.GotenbergReadyExpression), "waitForExpression");
