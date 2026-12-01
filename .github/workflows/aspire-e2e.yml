@@ -6,9 +6,8 @@ name: Aspire end to end
 # the engine in-process with the runner's Google Chrome. Tailwind report stylesheets compile as
 # part of the .NET project build.
 #
-# The orchestrator (DCP) comes from the Aspire CLI bundle: building the AppHost, which sets
-# AspireUseCliBundle, installs the CLI release paired with its SDK through dnx when no Aspire CLI is
-# installed, and writes the bundle's paths into the AppHost assembly for Aspire.Hosting.Testing.
+# Building the AppHost installs the CLI bundle paired with Aspire.Hosting.AppHost into the runner's
+# temporary directory and embeds its DCP path for Aspire.Hosting.Testing.
 #
 # Required through Dependency validation when relevant: it needs Docker and builds the server image (three to four minutes),
 # so the solution's `dotnet test` in build-on-pull-request.yml leaves the project out (Atli.Reports.slnx
@@ -47,7 +46,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup dotnet
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
 
@@ -57,6 +56,10 @@ jobs:
           google-chrome --version
 
       - name: Build
+        env:
+          AspireCliInvocationMode: DnxPinned
+          ASPIRE_HOME: ${{ runner.temp }}/reports-aspire
+          ASPIRE_LAYOUT_PATH: ${{ runner.temp }}/reports-aspire
         run: dotnet build tests/Atli.Reports.AppHost.Tests/Atli.Reports.AppHost.Tests.csproj
 
       - name: Run the end-to-end tests

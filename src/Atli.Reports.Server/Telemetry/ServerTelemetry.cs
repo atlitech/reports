@@ -81,14 +81,11 @@ internal static class ServerTelemetry
           .AddAspNetCoreInstrumentation()
           .AddMeter(RuntimeMeterName)
       )
-      .WithLogging(
-        configureBuilder: null,
-        configureOptions: options =>
-        {
-          options.IncludeFormattedMessage = true;
-          options.IncludeScopes = true;
-        }
-      )
+      .WithLogging(configureBuilder: null, configureOptions: options =>
+      {
+        options.IncludeFormattedMessage = true;
+        options.IncludeScopes = true;
+      })
       .UseOtlpExporter();
 
     return builder;

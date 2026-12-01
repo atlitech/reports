@@ -170,11 +170,7 @@ public class RetireTests
     var scanned = provisioning.AddRenderer("app-a", "disk-1");
     provisioning.Sandboxes.Suspend("old-app-a", TimeSpan.FromDays(8));
     // A rollout replaces the renderer once the scan has read the record and the sandboxes.
-    RendererRecord replacement = scanned with
-    {
-      SandboxId = "new-app-a",
-      DiskImageId = "disk-2",
-    };
+    RendererRecord replacement = scanned with { SandboxId = "new-app-a", DiskImageId = "disk-2" };
     provisioning.Sandboxes.AfterList = () =>
     {
       provisioning.Sandboxes.Add(
@@ -278,10 +274,7 @@ public class RetireTests
     provisioning.Sandboxes.Add("new-app-b", RendererLabels.For("app-b", RendererSize.Medium));
     provisioning.Records.Add(current);
     // app-a's record names that leftover.
-    var tampered = provisioning.AddRenderer("app-a", "disk-1") with
-    {
-      SandboxId = "old-app-b",
-    };
+    var tampered = provisioning.AddRenderer("app-a", "disk-1") with { SandboxId = "old-app-b" };
     provisioning.Records.Add(tampered);
 
     var result = await provisioning.Provisioner.RetireIdleAsync(Service(), TestToken);

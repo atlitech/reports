@@ -2,7 +2,7 @@
 
 Deploy the hosted Reports service through an Aspire AppHost: a gateway and internal provisioning
 service in Azure Container Apps, with per-tenant renderers in Azure Container Apps Sandboxes.
-Chromium's sandbox stays enabled in each renderer. This package requires .NET 10 and Aspire 13.6.
+Chromium's sandbox stays enabled in each renderer. This package requires .NET 11 and Aspire 17.
 Azure Container Apps Sandboxes is a preview service and requires access in the selected region.
 
 `AddAzureReportsEnvironment` provisions the application network with fixed NAT egress, a separate

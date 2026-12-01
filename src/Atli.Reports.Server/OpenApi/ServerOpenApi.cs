@@ -35,6 +35,7 @@ internal static class ServerOpenApi
   public static IServiceCollection AddServerOpenApi(this IServiceCollection services) =>
     services.AddOpenApi(options =>
     {
+      options.OpenApiVersion = OpenApiSpecVersion.OpenApi3_1;
       options.AddDocumentTransformer(DescribeServer);
       options.AddDocumentTransformer(DescribeAuthentication);
       options.AddSchemaTransformer(DescribeProblemKind);

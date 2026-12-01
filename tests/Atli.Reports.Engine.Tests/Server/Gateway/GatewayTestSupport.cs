@@ -91,12 +91,10 @@ internal static class GatewayHost
   /// of a stalled connection run quickly. Runs after the gateway's own handler setup.
   /// </summary>
   public static void ShortenConnectTimeout(WebApplicationBuilder builder, TimeSpan timeout) =>
-    builder.Services.PostConfigure<HttpClientFactoryOptions>(
-      RendererClientName,
-      options =>
-        options.HttpMessageHandlerBuilderActions.Add(handler =>
-          ((SocketsHttpHandler)handler.PrimaryHandler).ConnectTimeout = timeout
-        )
+    builder.Services.PostConfigure<HttpClientFactoryOptions>(RendererClientName, options =>
+      options.HttpMessageHandlerBuilderActions.Add(handler =>
+        ((SocketsHttpHandler)handler.PrimaryHandler).ConnectTimeout = timeout
+      )
     );
 
   /// <summary>A converter that writes <paramref name="pdf"/>.</summary>

@@ -156,8 +156,13 @@ def update_gotenberg(root):
     digest = manifest['digest']
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
         raise ValueError('Invalid Gotenberg image digest')
-    result = replace_once(source, r'gotenberg/gotenberg:[\d.]+-chromium@sha256:[0-9a-f]{64}', f'{image}@{digest}')
-    return {path: result} if result != source else {}
+    edits = {}
+    for file in (path, root / 'benchmarks/run.sh', root / 'benchmarks/Atli.Reports.Benchmarks.Load/RunOptions.cs'):
+        original = file.read_text()
+        updated = replace_once(original, r'gotenberg/gotenberg:[\d.]+-chromium@sha256:[0-9a-f]{64}', f'{image}@{digest}')
+        if updated != original:
+            edits[file] = updated
+    return edits
 
 
 def main():

@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <!-- Test names read as sentences (Runs_the_image_released_with_the_package); CA1707 only guards public API naming. -->
     <NoWarn>$(NoWarn);CA1707</NoWarn>
@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <PackageReference Include="TUnit" />
+    <PackageReference Include="Aspire.Hosting.Dotnet" />
     <PackageReference Include="Aspire.Hosting.Kubernetes" />
   </ItemGroup>
 

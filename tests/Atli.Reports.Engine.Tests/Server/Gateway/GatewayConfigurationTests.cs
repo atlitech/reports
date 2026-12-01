@@ -360,10 +360,8 @@ public class GatewayConfigurationTests
   {
     FakeRecordStore store = new();
     LogCollector logs = new();
-    await using var gateway = await StartWithStoreAsync(
-      store,
-      [],
-      builder => builder.Logging.AddProvider(logs)
+    await using var gateway = await StartWithStoreAsync(store, [], builder =>
+      builder.Logging.AddProvider(logs)
     );
 
     var first = await ReadProblemAsync(await gateway.PostAsync("""{"html":"<p>x</p>"}"""));
@@ -387,10 +385,8 @@ public class GatewayConfigurationTests
     FakeRecordStore store = new() { Failure = new IOException("The vault is unreachable.") };
     store.Records["acme"] = Record("acme", renderer.BaseUrl);
     LogCollector logs = new();
-    await using var gateway = await StartWithStoreAsync(
-      store,
-      [],
-      builder => builder.Logging.AddProvider(logs)
+    await using var gateway = await StartWithStoreAsync(store, [], builder =>
+      builder.Logging.AddProvider(logs)
     );
 
     var failed = await ReadProblemAsync(await gateway.PostAsync("""{"html":"<p>x</p>"}"""));
@@ -570,10 +566,8 @@ public class GatewayConfigurationTests
     FakeRecordStore store = new();
     store.Records["acme"] = Record("acme", deleted.BaseUrl);
     LogCollector logs = new();
-    await using var gateway = await StartWithStoreAsync(
-      store,
-      [],
-      builder => builder.Logging.AddProvider(logs)
+    await using var gateway = await StartWithStoreAsync(store, [], builder =>
+      builder.Logging.AddProvider(logs)
     );
 
     var gone = await ReadProblemAsync(await gateway.PostAsync("""{"html":"<p>x</p>"}"""));
@@ -605,10 +599,8 @@ public class GatewayConfigurationTests
     FakeRecordStore store = new();
     store.Records["acme"] = Record("acme", renderer.BaseUrl);
     LogCollector logs = new();
-    await using var gateway = await StartWithStoreAsync(
-      store,
-      [],
-      builder => builder.Logging.AddProvider(logs)
+    await using var gateway = await StartWithStoreAsync(store, [], builder =>
+      builder.Logging.AddProvider(logs)
     );
 
     var first = await ReadProblemAsync(await gateway.PostAsync("""{"html":"<p>x</p>"}"""));

@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Globalization;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
+using Aspire.Hosting.Dotnet;
 using Aspire.Hosting.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -17,7 +18,7 @@ namespace Atli.Reports.AppHost.Tests.Support;
 /// <para>
 /// The orchestrator (DCP) comes from the Aspire CLI bundle, as the AppHost sets
 /// <c>AspireUseCliBundle</c>. Building the AppHost resolves the bundle, from the installed Aspire CLI
-/// or, without one, from the CLI release paired with the AppHost's SDK, which the build fetches with
+/// or, without one, from the CLI release paired with the hosting package, which the build fetches with
 /// <c>dnx</c>. It writes the bundle's paths into the AppHost assembly, where Aspire.Hosting.Testing
 /// reads them. The dashboard does not run in tests.
 /// </para>
@@ -86,7 +87,7 @@ public sealed class ReportsAppHost : IAsyncInitializer, IAsyncDisposable
     foreach (var example in new[] { SimpleExample, TailwindExample })
     {
       builder
-        .CreateResourceBuilder<ProjectResource>(example)
+        .CreateResourceBuilder<DotnetProjectResource>(example)
         .WithEnvironment("ReportsEngine__Browser__NoSandbox", "true");
     }
 

@@ -136,9 +136,8 @@ public static partial class ReportsServerBuilderExtensions
         name: ReportsServerResource.HttpEndpointName
       )
       .WithHttpHealthCheck(ReadinessPath, endpointName: ReportsServerResource.HttpEndpointName)
-      .WithUrlForEndpoint(
-        ReportsServerResource.HttpEndpointName,
-        _ => new() { Url = OpenApiDocumentPath, DisplayText = "OpenAPI document" }
+      .WithUrlForEndpoint(ReportsServerResource.HttpEndpointName, _ =>
+        new() { Url = OpenApiDocumentPath, DisplayText = "OpenAPI document" }
       )
       .WithOtlpExporter()
       .WithIconName("DocumentPdf")
@@ -159,7 +158,6 @@ public static partial class ReportsServerBuilderExtensions
 
     // The annotations rather than WithHttpProbe, which would also add a second health check on
     // /health/ready, and Aspire rejects a duplicate.
-#pragma warning disable ASPIREPROBES001 // Probes are experimental in Aspire 13.
     EndpointProbeAnnotation[] probes =
     [
       new()
@@ -192,9 +190,7 @@ public static partial class ReportsServerBuilderExtensions
       builder.WithAnnotation(probe);
     }
 
-    // The environments are known once the model is complete. This runs before the publishers read
-    // the probes: Aspire 13.0's Kubernetes publisher reads them in a BeforeStartEvent handler it
-    // subscribes when the app starts, after this one; later releases read them in a pipeline step.
+    // BeforeStartEvent has the complete environment model and precedes the Kubernetes publish step.
     builder.ApplicationBuilder.Eventing.Subscribe<BeforeStartEvent>(
       (@event, _) =>
       {
@@ -209,7 +205,6 @@ public static partial class ReportsServerBuilderExtensions
         return Task.CompletedTask;
       }
     );
-#pragma warning restore ASPIREPROBES001
 
     return builder;
   }

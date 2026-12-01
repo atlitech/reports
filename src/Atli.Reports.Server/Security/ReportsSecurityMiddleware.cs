@@ -39,8 +39,8 @@ internal static partial class ReportsSecurityMiddleware
         }
         finally
         {
-          var caller =
-            context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value ?? "anonymous";
+          var caller = context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value
+            ?? "anonymous";
           var status = context.RequestAborted.IsCancellationRequested
             ? ConversionProblems.Status499ClientClosedRequest
             : failureStatus ?? context.Response.StatusCode;
@@ -73,10 +73,10 @@ internal static partial class ReportsSecurityMiddleware
           return;
         }
 
-        var caller =
-          context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value ?? "anonymous";
-        var partition =
-          context.User.FindFirst(ReportsSecurityRegistration.PartitionClaim)?.Value ?? "anonymous";
+        var caller = context.User.FindFirst(ReportsSecurityRegistration.CallerClaim)?.Value
+          ?? "anonymous";
+        var partition = context.User.FindFirst(ReportsSecurityRegistration.PartitionClaim)?.Value
+          ?? "anonymous";
         var limits = callerPolicies.GetValueOrDefault(caller, settings.Limits);
         var result = admission.TryAcquire(
           partition,

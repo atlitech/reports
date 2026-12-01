@@ -228,7 +228,7 @@ internal sealed class ConsumerProject(string directory, string root)
 {
   private static readonly string[] PdfArguments = ["--pdf"];
   public string DirectoryPath => directory;
-  public string BuildOutput => Path.Combine(directory, "bin", "Release", "net10.0");
+  public string BuildOutput => Path.Combine(directory, "bin", "Release", "net11.0");
   public string PublishOutput => Path.Combine(root, "published " + Path.GetFileName(directory));
 
   public async Task<ProcessResult> DotnetAsync(params string[] arguments) =>

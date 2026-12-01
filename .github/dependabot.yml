@@ -12,7 +12,7 @@ updates:
   # Keeps the server image's base images (dotnet/sdk and dotnet/runtime-deps) current. The Dockerfile
   # pins each as tag@digest (the multi-arch index digest), and Dependabot updates the digest when
   # Microsoft republishes the tag (and the tag itself for a newer version), on every FROM line that
-  # uses the image. They share Ubuntu 24.04 so the NativeAOT binary runs against the glibc it was
+  # uses the image. They share Ubuntu 26.04 so the NativeAOT binary runs against the glibc it was
   # linked with, so they move together in one pull request. The chrome-headless-shell version is not
   # a Docker image; .github/workflows/chrome-headless-shell-bump.yml updates it.
   - package-ecosystem: docker
@@ -40,8 +40,8 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
-      aspire-examples:
-        patterns: [ "Aspire.AppHost.Sdk", "Aspire.Hosting.AppHost", "Aspire.Hosting.Testing" ]
+      aspire:
+        patterns: [ "Aspire.Hosting", "Aspire.Hosting.*" ]
         update-types: [ "minor", "patch" ]
       microsoft:
         patterns: [ "Microsoft.*", "System.*" ]
@@ -56,15 +56,6 @@ updates:
         applies-to: security-updates
         patterns: [ "*" ]
     ignore:
-      # These are the integration's tested compatibility floor, not the example AppHost version.
-      # Security alerts remain enabled; changing the floor needs a compatibility review.
-      - dependency-name: Aspire.Hosting
-        update-types: [ "version-update:semver-major", "version-update:semver-minor" ]
-      - dependency-name: Aspire.Hosting.Kubernetes
-        versions: [ "*" ]
-      # MessagePack 2.x fixes vulnerabilities in the older Aspire dependency graph.
-      - dependency-name: MessagePack
-        update-types: [ "version-update:semver-major" ]
       # Raising framework dependencies requires a coordinated target-framework migration.
       - dependency-name: Microsoft.*
         update-types: [ "version-update:semver-major" ]

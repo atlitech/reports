@@ -37,10 +37,8 @@ public class ResponseMappingTests
   )
   {
     // No retries, so a 503 maps at once.
-    await using var server = StubServer.Answering(
-      status,
-      kind,
-      configure: settings => settings.MaxRetryAttempts = 0
+    await using var server = StubServer.Answering(status, kind, configure: settings =>
+      settings.MaxRetryAttempts = 0
     );
 
     var result = await server.Converter.ConvertAsync("<p>x</p>", Stream.Null, null, TestToken);

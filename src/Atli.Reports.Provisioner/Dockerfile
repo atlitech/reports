@@ -12,7 +12,7 @@
 # together. CI builds and smoke-tests this image on amd64 and arm64.
 
 # Stage 1: build. Framework-dependent: the runtime stage brings ASP.NET Core.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:747cbade5bfd918a175ac32f8f1d931edec2c7d0d5397a3de72eaef1ac1f66d2 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0-resolute@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599 AS build
 WORKDIR /src
 # Restore from the project files alone, so a source change reuses the restored packages.
 COPY global.json Directory.Build.props Directory.Packages.props ./
@@ -28,7 +28,7 @@ RUN dotnet publish src/Atli.Reports.Provisioner -c Release --no-restore -p:UseAp
 
 # Stage 2: runtime. Chiseled: no shell, no package manager, and only the libraries .NET needs. The
 # provisioner runs with invariant globalization, so it needs no ICU.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled@sha256:5165aeeb688df15e869a56a7584bb94bf16a14e0b3ba77b49fcdbe350f6b8020
+FROM mcr.microsoft.com/dotnet/aspnet:11.0-resolute-chiseled@sha256:045ba65412b8edcc2f70a779163bf4353d450f72535a0dddf6188d6d945bfaef
 WORKDIR /app
 COPY --from=build /app .
 # The non-root user the .NET images provide, app (UID 1654), by number so that Kubernetes'

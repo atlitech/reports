@@ -1,4 +1,4 @@
-// Aspire 13.6 build options enforce Azure's Linux/amd64 image requirement.
+// Container build options enforce the Azure Container Apps Linux/amd64 requirement.
 #pragma warning disable ASPIREPIPELINES003
 
 using Aspire.Hosting.ApplicationModel;
@@ -165,8 +165,7 @@ public static class AzureReportsExtensions
     app.Template.Scale.MinReplicas = 1;
     app.Template.Scale.MaxReplicas = 1;
     app.Template.TerminationGracePeriodSeconds = 150;
-    var container =
-      app.Template.Containers[0].Value
+    var container = app.Template.Containers[0].Value
       ?? throw new InvalidOperationException(
         "The Reports Container App must have an application container."
       );

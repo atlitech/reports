@@ -176,8 +176,8 @@ dotnet build
 dotnet publish -c Release
 ```
 
-The build integration runs under the .NET 10 SDK's MSBuild. Its first compilation downloads
-Tailwind **4.3.3** from the official GitHub release and caches the compiler. Subsequent builds
+The build integration runs under the .NET 11 SDK's MSBuild. Its first compilation downloads
+Tailwind **4.3.5** from the official GitHub release and caches the compiler. Subsequent builds
 reuse it. The compiler is a build dependency; published applications need neither Tailwind nor
 Node installed. No compiler process starts while rendering a report.
 
@@ -202,7 +202,7 @@ The build supports a pinned version and an existing executable for offline or co
 
 ```xml
 <PropertyGroup>
-  <AtliTailwindVersion>4.3.3</AtliTailwindVersion>
+  <AtliTailwindVersion>4.3.5</AtliTailwindVersion>
   <AtliTailwindExecutable>/tools/tailwindcss</AtliTailwindExecutable>
 </PropertyGroup>
 ```
@@ -215,7 +215,7 @@ NuGet dependencies and provision the compiler beforehand.
 | --- | --- | --- |
 | `AtliTailwindEnabled` | `true` | Enable the package's compilation and generated asset integration. |
 | `EnableDefaultAtliTailwindItems` | `true` | Discover `**/*.tailwind.css`, excluding build output. |
-| `AtliTailwindVersion` | `4.3.3` | Exact standalone compiler release. |
+| `AtliTailwindVersion` | `4.3.5` | Exact standalone compiler release. |
 | `AtliTailwindExecutable` | Automatic | Use an executable file path, absolute or relative to the project, instead of downloading one. |
 | `AtliTailwindCacheDirectory` | `LocalApplicationData/Atli.Reports/Tailwind` | Override where downloaded compilers are stored. |
 | `AtliTailwindMinify` | `true` | Minify generated bundles. |

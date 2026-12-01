@@ -2,7 +2,7 @@
   <!-- Project references don't import NuGet build assets; consumers only need the package reference. -->
   <Import Project="../../src/Atli.Reports.Blazor.Tailwind/build/Atli.Reports.Blazor.Tailwind.props" />
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <!-- Examples are never packed; keeps `dotnet pack` of the solution quiet. -->
     <WarnOnPackingNonPackableProject>false</WarnOnPackingNonPackableProject>
   </PropertyGroup>

@@ -31,8 +31,8 @@ internal static partial class ProcessTree
       startInfo.ArgumentList.Add(argument);
     }
 
-    using var ps =
-      Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start ps.");
+    using var ps = Process.Start(startInfo)
+      ?? throw new InvalidOperationException("Could not start ps.");
     var output = await ps.StandardOutput.ReadToEndAsync(cancellationToken);
     await ps.WaitForExitAsync(cancellationToken);
     if (ps.ExitCode != 0)

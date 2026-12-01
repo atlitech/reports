@@ -32,10 +32,9 @@ internal sealed partial class FileLoggerProvider : ILoggerProvider
     var marker = categoryName.IndexOf(ResourceCategoryMarker, StringComparison.Ordinal);
     var fileName =
       marker >= 0 ? categoryName[(marker + ResourceCategoryMarker.Length)..] : "apphost";
-    var file = _files.GetOrAdd(
-      fileName,
-      name => new LogFile(Path.Combine(_directory, $"{name}.log"))
-    );
+    var file = _files.GetOrAdd(fileName, name => new LogFile(
+      Path.Combine(_directory, $"{name}.log")
+    ));
     return new FileLogger(file, categoryName);
   }
 

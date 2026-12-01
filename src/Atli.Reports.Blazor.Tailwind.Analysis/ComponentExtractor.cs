@@ -16,8 +16,7 @@ public static class ComponentExtractor
 
   public static ComponentManifest Extract(CSharpCompilation compilation, DiscoveryRequest request)
   {
-    var componentInterface =
-      compilation.GetTypeByMetadataName(ComponentInterface)
+    var componentInterface = compilation.GetTypeByMetadataName(ComponentInterface)
       ?? throw new InvalidDataException(
         "The compilation does not reference Blazor's IComponent contract."
       );

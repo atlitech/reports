@@ -11,6 +11,23 @@ namespace Atli.Reports.Tailwind.Tests;
 public class ProducerTests(PackageFixture packages)
 {
   [Test]
+  [Arguments("Atli.Reports.Blazor.Tailwind")]
+  [Arguments("Atli.Reports.Blazor.Tailwind.Discovery")]
+  public async Task Restore_rejects_net10_consumers(string packageId)
+  {
+    var library = packages.CreateLibraries().Leaf;
+    library.EditProject(project =>
+    {
+      project.Descendants("TargetFramework").Single().Value = "net10.0";
+      project.Descendants("PackageReference").Single().SetAttributeValue("Include", packageId);
+    });
+
+    var restore = await library.DotnetAsync("restore");
+    await Assert.That(restore.ExitCode).IsNotEqualTo(0);
+    await Assert.That(restore.Output).Contains($"NU1202: Package {packageId} ");
+  }
+
+  [Test]
   public async Task Multitarget_packages_match_normalized_assets_and_require_each_built_manifest()
   {
     var library = packages.CreateLibraries().Leaf;
@@ -21,7 +38,7 @@ public class ProducerTests(PackageFixture packages)
       project.Add(
         new XElement(
           "PropertyGroup",
-          new XElement("TargetFrameworks", "net10.0;net10.0-windows"),
+          new XElement("TargetFrameworks", "net11.0;net11.0-windows"),
           new XElement("EnableWindowsTargeting", "true")
         )
       );
@@ -40,7 +57,7 @@ public class ProducerTests(PackageFixture packages)
       .Single();
     using (var package = ZipFile.OpenRead(packagePath))
     {
-      foreach (var framework in new[] { "net10.0", "net10.0-windows7.0" })
+      foreach (var framework in new[] { "net11.0", "net11.0-windows7.0" })
       {
         using var indexStream = package
           .GetEntry($"atli-tailwind/v1/{framework}/index.json")!
@@ -79,7 +96,7 @@ public class ProducerTests(PackageFixture packages)
     library.Write("heading-candidates.txt", candidates);
 
     File.Delete(
-      library.Source("obj/Release/net10.0-windows/atli-tailwind/discovery/manifest.json")
+      library.Source("obj/Release/net11.0-windows/atli-tailwind/discovery/manifest.json")
     );
     var missing = await library.DotnetAsync(
       "pack",

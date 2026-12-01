@@ -25,9 +25,8 @@ bool Cancel(string signal)
 }
 
 Console.CancelKeyPress += (_, e) => e.Cancel = Cancel("Ctrl+C");
-using var terminate = PosixSignalRegistration.Create(
-  PosixSignal.SIGTERM,
-  context => context.Cancel = Cancel("SIGTERM")
+using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+  context.Cancel = Cancel("SIGTERM")
 );
 
 using HttpClient sandboxesHttp = new();

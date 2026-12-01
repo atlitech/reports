@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <!-- Aspire's convention: resources in Aspire.Hosting.ApplicationModel, extensions in Aspire.Hosting. -->
@@ -28,12 +28,6 @@
 
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting" />
-    <!--
-      Aspire.Hosting before 13.6 brings MessagePack 2.5.192 (through StreamJsonRpc), which has known
-      vulnerabilities. Referencing the patched release directly makes it this package's dependency
-      too, so AppHosts on Aspire 13.0 to 13.5 resolve it instead of the vulnerable one.
-    -->
-    <PackageReference Include="MessagePack" />
     <PackageReference Include="Microsoft.Extensions.Configuration" />
     <PackageReference Include="Microsoft.Extensions.Configuration.EnvironmentVariables" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />

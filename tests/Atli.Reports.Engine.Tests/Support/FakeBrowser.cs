@@ -44,8 +44,7 @@ internal sealed class FakeBrowser : IDisposable
   /// </summary>
   public static string RealChrome()
   {
-    var chrome =
-      BrowserFinder.Find(BrowserKind.Chrome)
+    var chrome = BrowserFinder.Find(BrowserKind.Chrome)
       ?? throw new InvalidOperationException("No Chrome or Chromium is installed.");
     return $"exec '{chrome}' \"$@\"";
   }

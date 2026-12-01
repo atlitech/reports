@@ -44,8 +44,8 @@ internal static class ProcessRunner
       }
     }
 
-    using var process =
-      Process.Start(info) ?? throw new InvalidOperationException($"Could not start '{fileName}'.");
+    using var process = Process.Start(info)
+      ?? throw new InvalidOperationException($"Could not start '{fileName}'.");
     var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
     var error = process.StandardError.ReadToEndAsync(cancellationToken);
     try

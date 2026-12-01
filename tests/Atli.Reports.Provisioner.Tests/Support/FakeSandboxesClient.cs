@@ -108,15 +108,13 @@ internal sealed class FakeSandboxesClient(Journal journal, TimeProvider clock) :
     TimeSpan? ago,
     string reason = SandboxStoppedReasons.Idle
   ) =>
-    Update(
-      id,
-      sandbox =>
-        sandbox with
-        {
-          State = SandboxStates.Stopped,
-          StoppedReason = reason,
-          StoppedAt = clock.GetUtcNow() - ago,
-        }
+    Update(id, sandbox =>
+      sandbox with
+      {
+        State = SandboxStates.Stopped,
+        StoppedReason = reason,
+        StoppedAt = clock.GetUtcNow() - ago,
+      }
     );
 
   /// <summary>
@@ -236,21 +234,19 @@ internal sealed class FakeSandboxesClient(Journal journal, TimeProvider clock) :
     }
 
     return Task.FromResult(
-      Update(
-        sandboxId,
-        sandbox =>
-          sandbox with
-          {
-            Ports =
-            [
-              .. sandbox.Ports,
-              new SandboxPort(port, new Uri($"https://{sandboxId}-{port}.example.test/"), anonymous)
-              {
-                Activation = activation,
-                AllowedSourceCidrs = options.AllowedSourceCidrs,
-              },
-            ],
-          }
+      Update(sandboxId, sandbox =>
+        sandbox with
+        {
+          Ports =
+          [
+            .. sandbox.Ports,
+            new SandboxPort(port, new Uri($"https://{sandboxId}-{port}.example.test/"), anonymous)
+            {
+              Activation = activation,
+              AllowedSourceCidrs = options.AllowedSourceCidrs,
+            },
+          ],
+        }
       )
     );
   }
@@ -281,31 +277,26 @@ internal sealed class FakeSandboxesClient(Journal journal, TimeProvider clock) :
 
     // Still stopped; it reads as stopped by the user from now on.
     return Task.FromResult(
-      Update(
-        sandboxId,
-        sandbox =>
-          sandbox.IsDisabled
-            ? sandbox with
-            {
-              StoppedReason = SandboxStoppedReasons.UserStopped,
-            }
-            : sandbox
+      Update(sandboxId, sandbox =>
+        sandbox.IsDisabled
+          ? sandbox with
+          {
+            StoppedReason = SandboxStoppedReasons.UserStopped,
+          }
+          : sandbox
       )
     );
   }
 
   /// <summary>Stops a sandbox now for <paramref name="reason"/>; a stopped one keeps its stop time.</summary>
   private SandboxView Stop(string sandboxId, string reason) =>
-    Update(
-      sandboxId,
-      sandbox =>
-        sandbox with
-        {
-          State = SandboxStates.Stopped,
-          StoppedReason = reason,
-          StoppedAt =
-            sandbox.State == SandboxStates.Stopped ? sandbox.StoppedAt : clock.GetUtcNow(),
-        }
+    Update(sandboxId, sandbox =>
+      sandbox with
+      {
+        State = SandboxStates.Stopped,
+        StoppedReason = reason,
+        StoppedAt = sandbox.State == SandboxStates.Stopped ? sandbox.StoppedAt : clock.GetUtcNow(),
+      }
     );
 
   private SandboxView Update(string sandboxId, Func<SandboxView, SandboxView> update)

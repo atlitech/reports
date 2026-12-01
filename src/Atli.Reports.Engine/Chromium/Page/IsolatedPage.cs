@@ -164,8 +164,7 @@ internal sealed class IsolatedPage : IConversionPage
       )
     )
     {
-      handle =
-        printed.Deserialize(DevToolsResultsContext.Default.PrintToPdfResult).Stream
+      handle = printed.Deserialize(DevToolsResultsContext.Default.PrintToPdfResult).Stream
         ?? throw new DevToolsProtocolException("Page.printToPDF returned no PDF stream.");
     }
 

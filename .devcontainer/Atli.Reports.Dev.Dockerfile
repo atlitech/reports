@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/devcontainers/dotnet:10.0@sha256:694076b55f447d4b9f5b49bc6616c2e904d63e1a61e43680b2bbea46011b6783
+FROM mcr.microsoft.com/devcontainers/dotnet:11.0@sha256:e1ad6d87ed91afc347d9efd214531268f0f83bace13a9309ccdf162dd2876bf5
 
 # The build context is the repository root (see devcontainer.json);
 # Atli.Reports.Dev.Dockerfile.dockerignore sends only the files below.

@@ -5,6 +5,7 @@ using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Atli.Reports.Aspire.Hosting.Tests.Support;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Atli.Reports.Aspire.Hosting.Tests;
 
@@ -53,15 +54,12 @@ public class AuthenticationTests
     var hash = builder.AddParameter("reports-hash", "hashed-value", secret: true);
     var server = builder.AddReportsServer("reports").WithApiKeyAuthentication("caller", key, hash);
     AppModel.Allocate(server.Resource, "http", 5123);
-    var client = builder.AddProject(
-      "api",
-      "../Api/Api.csproj",
-      options => options.ExcludeLaunchProfile = true
+    var client = builder.AddDotnetProject("api", "../Api/Api.csproj", options =>
+      options.ExcludeLaunchProfile = true
     );
 
-    var environment = await AppModel.EnvironmentAddedByAsync(
-      client,
-      app => app.WithReference(server)
+    var environment = await AppModel.EnvironmentAddedByAsync(client, app =>
+      app.WithReference(server)
     );
 
     await Assert
@@ -151,7 +149,9 @@ public class AuthenticationTests
     var result = await command.ExecuteCommand(
       new ExecuteCommandContext
       {
-        ServiceProvider = app.Services,
+        Services = app.Services,
+        Logger = NullLogger.Instance,
+        Arguments = new([]),
         ResourceName = server.Resource.Name,
         CancellationToken = TestToken,
       }
@@ -178,14 +178,16 @@ public class AuthenticationTests
     var result = await command.ExecuteCommand(
       new ExecuteCommandContext
       {
-        ServiceProvider = app.Services,
+        Services = app.Services,
+        Logger = NullLogger.Instance,
+        Arguments = new([]),
         ResourceName = server.Resource.Name,
         CancellationToken = TestToken,
       }
     );
 
     await Assert.That(result.Success).IsFalse();
-    await Assert.That(result.ErrorMessage).Contains("No dashboard conversion credential");
+    await Assert.That(result.Message).Contains("No dashboard conversion credential");
   }
 
   private sealed class CommandClientFactory(CommandHandler handler) : IHttpClientFactory

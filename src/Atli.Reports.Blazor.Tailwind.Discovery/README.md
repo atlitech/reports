@@ -13,7 +13,7 @@ versioned manifest index and manifest under `atli-tailwind/v1/<tfm>/`. These are
 data: applications must explicitly opt into report graph compilation. Published applications
 do not need the producer, its manifests, Roslyn, or the Tailwind compiler.
 
-Discovery requires the .NET 10 SDK and portable or embedded Portable PDBs. It captures the actual
+Discovery requires the .NET 11 SDK and portable or embedded Portable PDBs. It captures the actual
 C# compiler arguments and runs an isolated analysis tool after compilation. A missing compiler
 snapshot forces a normal recompilation. `pack --no-build` requires matching existing artifacts.
 

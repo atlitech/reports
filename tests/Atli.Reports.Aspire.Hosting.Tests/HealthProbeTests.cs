@@ -1,5 +1,3 @@
-#pragma warning disable ASPIREPROBES001 // Probes are experimental in Aspire 13.
-
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Atli.Reports.Aspire.Hosting.Tests.Support;

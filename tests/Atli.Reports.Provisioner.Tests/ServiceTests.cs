@@ -421,9 +421,8 @@ public class ServiceTests
     provisioning.AddRenderer("myapp-a", "disk-1");
     provisioning.AddRenderer("myapp-b", "disk-1");
     provisioning.Sandboxes.Remove("old-myapp-b");
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service => service.TenantPrefixes[0].MaxTenants = 2
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+      service.TenantPrefixes[0].MaxTenants = 2
     );
 
     using var refused = await service.PutAsync("myapp-c", TestToken);
@@ -487,9 +486,8 @@ public class ServiceTests
   public async Task A_creation_that_ends_never_counts_its_tenant_twice_toward_the_quota()
   {
     using Provisioning provisioning = new();
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service => service.TenantPrefixes[0].MaxTenants = 2
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+      service.TenantPrefixes[0].MaxTenants = 2
     );
     var renderers = service.Services.GetRequiredService<ManagedRenderers>();
     // The creation runs without the test's execution context, so the callback cannot read it.
@@ -563,9 +561,8 @@ public class ServiceTests
     provisioning.AddRenderer("myapp-b", "disk-1");
     provisioning.AddRenderer("myapp-c", "disk-1");
     provisioning.Sandboxes.Remove("old-myapp-c");
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service => service.TenantPrefixes[0].MaxTenants = 2
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+      service.TenantPrefixes[0].MaxTenants = 2
     );
 
     using var refused = await service.PutAsync("myapp-d", TestToken);
@@ -584,9 +581,8 @@ public class ServiceTests
     using Provisioning provisioning = new();
     provisioning.AddRenderer("myapp-a", "disk-1");
     provisioning.Sandboxes.Remove("old-myapp-a");
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service => service.MaxCreatesPerMinute = 1
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+      service.MaxCreatesPerMinute = 1
     );
 
     using var created = await service.PutAsync("myapp-new", TestToken);
@@ -702,9 +698,8 @@ public class ServiceTests
   public async Task Creates_beyond_the_rate_limit_are_refused_until_the_minute_has_passed()
   {
     using Provisioning provisioning = new();
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service => service.MaxCreatesPerMinute = 2
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+      service.MaxCreatesPerMinute = 2
     );
 
     using var first = await service.PutAsync("myapp-1", TestToken);
@@ -732,15 +727,12 @@ public class ServiceTests
   public async Task One_prefix_cannot_use_up_the_creates_of_another()
   {
     using Provisioning provisioning = new();
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service =>
-      {
-        service.MaxCreatesPerMinute = 4;
-        service.TenantPrefixes[0].MaxCreatesPerMinute = 3;
-        service.TenantPrefixes[0].MaxTenants = 1;
-      }
-    );
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+    {
+      service.MaxCreatesPerMinute = 4;
+      service.TenantPrefixes[0].MaxCreatesPerMinute = 3;
+      service.TenantPrefixes[0].MaxTenants = 1;
+    });
 
     List<string> churning = [];
     List<string> other = [];
@@ -782,14 +774,11 @@ public class ServiceTests
   public async Task A_create_its_prefix_refuses_takes_nothing_from_the_service()
   {
     using Provisioning provisioning = new();
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service =>
-      {
-        service.MaxCreatesPerMinute = 2;
-        service.TenantPrefixes[0].MaxCreatesPerMinute = 1;
-      }
-    );
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+    {
+      service.MaxCreatesPerMinute = 2;
+      service.TenantPrefixes[0].MaxCreatesPerMinute = 1;
+    });
 
     using var first = await service.PutAsync("myapp-1", TestToken);
     using var refused = await service.PutAsync("myapp-2", TestToken);
@@ -805,14 +794,11 @@ public class ServiceTests
   public async Task A_create_the_service_refuses_takes_nothing_from_its_prefix()
   {
     using Provisioning provisioning = new();
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service =>
-      {
-        service.MaxCreatesPerMinute = 3;
-        service.TenantPrefixes[1].MaxCreatesPerMinute = 2;
-      }
-    );
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+    {
+      service.MaxCreatesPerMinute = 3;
+      service.TenantPrefixes[1].MaxCreatesPerMinute = 2;
+    });
 
     using var big1 = await service.PutAsync("big-1", TestToken);
     using var app1 = await service.PutAsync("myapp-1", TestToken);
@@ -1270,15 +1256,12 @@ public class ServiceTests
     provisioning.AddRenderer("myapp-disabled", "disk-1");
     await provisioning.Sandboxes.DisableAsync("old-myapp-disabled", TestToken);
     provisioning.Records.AddUnreadable("myapp-broken");
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service =>
-      {
-        service.TenantPrefixes[0].MaxTenants = 5;
-        service.TenantPrefixes[1].MaxTenants = 2;
-        service.MaxCreatesPerMinute = 2;
-      }
-    );
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+    {
+      service.TenantPrefixes[0].MaxTenants = 5;
+      service.TenantPrefixes[1].MaxTenants = 2;
+      service.MaxCreatesPerMinute = 2;
+    });
     using var handler = ProvisioningClient.CreateHandler();
     using HttpClient http = new(handler);
     ProvisioningClient client = new(
@@ -1463,9 +1446,8 @@ public class ServiceTests
     // Stopped long enough, but with retirement off, kept.
     provisioning.AddRenderer("myapp-2", "disk-1");
     provisioning.Sandboxes.Suspend("old-myapp-2", TimeSpan.FromDays(30));
-    await using var service = await RunningService.StartAsync(
-      provisioning,
-      service => service.RetireAfterIdle = TimeSpan.Zero
+    await using var service = await RunningService.StartAsync(provisioning, service =>
+      service.RetireAfterIdle = TimeSpan.Zero
     );
     var drain = provisioning.Options.DrainDelay;
 

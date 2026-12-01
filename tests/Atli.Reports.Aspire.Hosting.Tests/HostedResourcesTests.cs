@@ -1,5 +1,3 @@
-#pragma warning disable ASPIREPROBES001 // Probes are experimental in Aspire 13.
-
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Atli.Reports.Aspire.Hosting.Tests.Support;
@@ -126,14 +124,11 @@ public class HostedResourcesTests
       .AddReportsGateway("reports")
       .WithApiKeyAuthentication("client", key, hash);
     AppModel.Allocate(gateway.Resource, "http", 5123);
-    var client = builder.AddProject(
-      "api",
-      "../Api/Api.csproj",
-      options => options.ExcludeLaunchProfile = true
+    var client = builder.AddDotnetProject("api", "../Api/Api.csproj", options =>
+      options.ExcludeLaunchProfile = true
     );
-    var environment = await AppModel.EnvironmentAddedByAsync(
-      client,
-      app => app.WithReference(gateway)
+    var environment = await AppModel.EnvironmentAddedByAsync(client, app =>
+      app.WithReference(gateway)
     );
 
     await Assert
@@ -151,9 +146,8 @@ public class HostedResourcesTests
     var provisioner = builder.AddReportsProvisioner("provisioner");
     var gateway = builder.AddReportsGateway("gateway");
     AppModel.Allocate(provisioner.Resource, "http", 5130);
-    var environment = await AppModel.EnvironmentAddedByAsync(
-      gateway,
-      resource => resource.WithProvisioner(provisioner, serviceKey)
+    var environment = await AppModel.EnvironmentAddedByAsync(gateway, resource =>
+      resource.WithProvisioner(provisioner, serviceKey)
     );
 
     await Assert

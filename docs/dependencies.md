@@ -6,14 +6,11 @@ updates to related Microsoft, Azure, OpenTelemetry, and example Aspire packages 
 other major upgrades remain separate PRs. Reviewers approve updates after `Dependency validation`
 passes; updates are not automatically approved or merged.
 
-The root NuGet job follows the solution and central package file. The example AppHost SDK,
-`Aspire.Hosting.AppHost`, and `Aspire.Hosting.Testing` must advance together. The integration's
-`Aspire.Hosting` 13.0 compatibility floor only receives patches; its preview Kubernetes testing
-package stays pinned pending compatibility review. MessagePack stays on patched 2.x for that older
-Aspire dependency graph. Microsoft framework packages and the .NET SDK stay within their current
-major version until a coordinated framework migration. These exceptions do not remove security
-alerts. A daily NuGet audit fails on known direct or transitive vulnerabilities, including those
-in deliberately pinned packages; maintainers must resolve these explicitly.
+The root NuGet job follows the solution and central package file. The Aspire 17 hosting packages,
+AppHost, .NET project integration, and testing packages advance together. Keep the Azure publish
+workflow's CLI pin aligned with that release. Microsoft framework packages and the .NET SDK stay
+on their current major until a coordinated migration. A daily NuGet audit checks direct and
+transitive vulnerabilities, including dependencies selected by Aspire.
 
 Custom downloads are checked by `Custom dependency updates` weekly (or manually):
 

@@ -1,5 +1,6 @@
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
+using Aspire.Hosting.Dotnet;
 using Atli.Reports.Aspire.Hosting.Tests.Support;
 
 namespace Atli.Reports.Aspire.Hosting.Tests;
@@ -70,9 +71,8 @@ public class ConnectionStringTests
     AppModel.Allocate(server.Resource, "http", 5123);
     var project = AddApi(builder);
 
-    var environment = await AppModel.EnvironmentAddedByAsync(
-      project,
-      api => api.WithReference(server)
+    var environment = await AppModel.EnvironmentAddedByAsync(project, api =>
+      api.WithReference(server)
     );
 
     // builder.AddReportsClient("reports") reads ConnectionStrings:reports.
@@ -103,6 +103,10 @@ public class ConnectionStringTests
   }
 
   // A project the model only refers to; without its launch profile, it is never read from disk.
-  private static IResourceBuilder<ProjectResource> AddApi(IDistributedApplicationBuilder builder) =>
-    builder.AddProject("api", "../Api/Api.csproj", options => options.ExcludeLaunchProfile = true);
+  private static IResourceBuilder<DotnetProjectResource> AddApi(
+    IDistributedApplicationBuilder builder
+  ) =>
+    builder.AddDotnetProject("api", "../Api/Api.csproj", options =>
+      options.ExcludeLaunchProfile = true
+    );
 }

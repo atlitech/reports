@@ -28,7 +28,7 @@ internal sealed record RunOptions
   public string Memory { get; init; } = "2g";
   public string AtliImage { get; init; } = "atli-reports-server:bench";
   public string GotenbergImage { get; init; } =
-    "gotenberg/gotenberg:8.38.1-chromium@sha256:5da4ab7b8fe7326537369e17b661be765d9a2887f77722faacdbe6d55812fb96";
+    "gotenberg/gotenberg:9.11.1-chromium@sha256:1e9d71eb14af0c6911dba2d1ba5e3032108535b09d07c4f8cd90477f34a91125";
   public int AtliPort { get; init; } = 18080;
   public int GotenbergPort { get; init; } = 13000;
   public string? ComposeFile { get; init; }

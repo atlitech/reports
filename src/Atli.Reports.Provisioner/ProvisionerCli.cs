@@ -39,7 +39,7 @@ internal static class ProvisionerCli
       command = CommandLine.Parse(arguments);
       if (command is HelpCommand help)
       {
-        await output.WriteLineAsync(help.Text);
+        await output.WriteLineAsync(help.Text.AsMemory(), cancellationToken);
         return 0;
       }
 
@@ -78,23 +78,26 @@ internal static class ProvisionerCli
     }
     catch (UsageException exception)
     {
-      await error.WriteLineAsync($"error: {exception.Message}");
+      await error.WriteLineAsync($"error: {exception.Message}".AsMemory(), CancellationToken.None);
       if (exception.Usage is not null)
       {
-        await error.WriteLineAsync();
-        await error.WriteLineAsync(exception.Usage);
+        await error.WriteLineAsync(ReadOnlyMemory<char>.Empty, CancellationToken.None);
+        await error.WriteLineAsync(exception.Usage.AsMemory(), CancellationToken.None);
       }
 
       return 2;
     }
     catch (Exception exception) when (exception is InvalidOperationException or ArgumentException)
     {
-      await error.WriteLineAsync($"error: configuration: {exception.Message}");
+      await error.WriteLineAsync(
+        $"error: configuration: {exception.Message}".AsMemory(),
+        CancellationToken.None
+      );
       return 2;
     }
     catch (Exception exception)
     {
-      await error.WriteLineAsync($"error: {exception.Message}");
+      await error.WriteLineAsync($"error: {exception.Message}".AsMemory(), CancellationToken.None);
       return 1;
     }
 
@@ -164,14 +167,14 @@ internal static class ProvisionerCli
     }
     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
     {
-      await error.WriteLineAsync("Canceled.");
+      await error.WriteLineAsync("Canceled.".AsMemory(), CancellationToken.None);
       return 1;
     }
     catch (Exception exception)
     {
       // The message only: exceptions here come from the data plane, the record store, or the
       // provisioner itself, none of which put credentials in messages.
-      await error.WriteLineAsync($"error: {exception.Message}");
+      await error.WriteLineAsync($"error: {exception.Message}".AsMemory(), CancellationToken.None);
       return 1;
     }
   }

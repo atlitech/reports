@@ -1,6 +1,6 @@
 # Atli.Reports.Engine
 
-HTML-to-PDF conversion for .NET 10. The engine renders HTML in headless Chrome, Chromium, or Edge
+HTML-to-PDF conversion for .NET 11. The engine renders HTML in headless Chrome, Chromium, or Edge
 over the Chrome DevTools Protocol and returns the PDF. It is NativeAOT compatible.
 
 - One long-lived browser serves all conversions, and each conversion gets a browser context of

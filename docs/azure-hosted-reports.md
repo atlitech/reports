@@ -38,7 +38,7 @@ ordinary container resources, with authentication, health probes, and tenant con
 
 ## Prerequisites
 
-Use .NET 10, Aspire CLI 13.6, Git, Azure CLI, Docker or Podman, and the Azure Sandboxes `aca` CLI.
+Use .NET 11, Aspire CLI 17, Git, Azure CLI, Docker or Podman, and the Azure Sandboxes `aca` CLI.
 Authenticate Azure CLI in the intended tenant. The selected subscription and region must have
 access to the Azure Container Apps Sandboxes preview. The deployment identity needs permission
 to create the listed resources and scoped role assignments.

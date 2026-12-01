@@ -141,8 +141,7 @@ internal static class ReportsRendererImageBuilder
             $"Renderer build inputs cannot be symbolic links: {relative}."
           );
         }
-        component =
-          Path.GetDirectoryName(component)
+        component = Path.GetDirectoryName(component)
           ?? throw new InvalidOperationException("A renderer source path escaped its checkout.");
       }
       var destination = Path.Combine(staging, relative);

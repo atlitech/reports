@@ -214,7 +214,7 @@ public class AddReportsServerTests
         Properties = ImmutableArray<ResourcePropertySnapshot>.Empty,
         State = new ResourceStateSnapshot(state, null),
       },
-      ServiceProvider = services,
+      Services = services,
     };
 
   /// <summary>

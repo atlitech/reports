@@ -72,8 +72,7 @@ public static class CompilationReader
         );
       ValidateOptions(options, parsed);
       Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-      var defaultEncoding =
-        parsed.Encoding
+      var defaultEncoding = parsed.Encoding
         ?? (
           options.TryGetValue("fallback-encoding", out var fallback)
             ? Encoding.GetEncoding(fallback)
@@ -161,8 +160,7 @@ public static class CompilationReader
 
   private static Dictionary<string, string> ReadOptions(MetadataReader pdb)
   {
-    var data =
-      FindBlob(pdb, EntityHandle.ModuleDefinition, OptionsId)
+    var data = FindBlob(pdb, EntityHandle.ModuleDefinition, OptionsId)
       ?? throw new InvalidDataException("PDB compilation options are missing.");
     var values = Encoding.UTF8.GetString(data).Split('\0');
     var result = new Dictionary<string, string>(StringComparer.Ordinal);

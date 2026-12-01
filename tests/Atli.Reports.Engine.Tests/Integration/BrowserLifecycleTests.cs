@@ -39,7 +39,9 @@ public class BrowserLifecycleTests
     await converter.ConvertToBytesAsync("<p>Before</p>");
     var killed = browsers.Current!;
 
-    Process.GetProcessById(killed.ProcessId).Kill(entireProcessTree: true);
+    using var process = Process.GetProcessById(killed.ProcessId);
+    process.Kill(entireProcessTree: true);
+    await killed.Terminated.WaitAsync(TestEngine.GenerousTimeout, TestToken);
     var pdf = await converter.ConvertToBytesAsync("<p>After</p>");
 
     await Assert.That(PdfInspector.HasPdfHeader(pdf)).IsTrue();

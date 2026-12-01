@@ -13,8 +13,7 @@ namespace Aspire.Hosting;
 /// </summary>
 /// <remarks>
 /// The outcome shows as the command's notification; the PDF's size and the time the round trip took
-/// go to the server's console log. (Aspire 13.0, the oldest release the package supports, has no
-/// success message on a command result.)
+/// go to the server's console log.
 /// </remarks>
 internal static partial class ReportsServerTestPageCommand
 {
@@ -81,12 +80,8 @@ internal static partial class ReportsServerTestPageCommand
         "No dashboard conversion credential is configured. Use WithApiKeyAuthentication or send an authorized request from your application."
       );
     }
-    var logger = context
-      .ServiceProvider.GetRequiredService<ResourceLoggerService>()
-      .GetLogger(resource);
-    var client = context
-      .ServiceProvider.GetRequiredService<IHttpClientFactory>()
-      .CreateClient(Name);
+    var logger = context.Services.GetRequiredService<ResourceLoggerService>().GetLogger(resource);
+    var client = context.Services.GetRequiredService<IHttpClientFactory>().CreateClient(Name);
     Uri convert = new(new Uri(resource.PrimaryEndpoint.Url), "convert");
 
     using StringContent content = new(RequestBody);
