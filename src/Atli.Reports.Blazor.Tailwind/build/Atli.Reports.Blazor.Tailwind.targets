@@ -24,7 +24,7 @@
     DependsOnTargets="_AtliInitializeTailwind"
     Condition="'$(AtliTailwindEnabled)' == 'true' and '$(IsCrossTargetingBuild)' != 'true' and '$(DesignTimeBuild)' != 'true' and '$(SkipCompilerExecution)' != 'true'"
   >
-    <ItemGroup>
+    <ItemGroup Condition="'@(AtliTailwind)' != ''">
       <_AtliDeclaredTailwind Include="@(AtliTailwind)">
         <_BundlePath Condition="'%(AtliTailwind.BundlePath)' != ''"
           >%(AtliTailwind.BundlePath)</_BundlePath>
