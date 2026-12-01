@@ -26,10 +26,10 @@ docker run --security-opt seccomp=deploy/seccomp/chromium.json ... atli-reports-
 
 | | |
 | --- | --- |
-| Upstream | [moby/profiles](https://github.com/moby/profiles) `seccomp/default.json`, tag `seccomp/v0.2.4` |
-| Commit | [`245180c51918481c0525424b3ee025d2b435d46c`](https://github.com/moby/profiles/blob/245180c51918481c0525424b3ee025d2b435d46c/seccomp/default.json) |
-| File SHA-256 | `785b2429264afba4d594320337cb17f144f3c7d51585f9805eef72e28f4f9334` |
-| Why this version | The version moby's `go.mod` required on 2026-10-02. `main` already restricts more socket address families; those changes were unreleased. |
+| Upstream | [moby/profiles](https://github.com/moby/profiles) `seccomp/default.json`, tag `seccomp/v0.3.0` |
+| Commit | [`4b8214fc4971e06172938a1f1554ccff6647ee80`](https://github.com/moby/profiles/blob/4b8214fc4971e06172938a1f1554ccff6647ee80/seccomp/default.json) |
+| File SHA-256 | `6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6` |
+| Why this version | The tagged upstream profile explicitly lists the permitted socket address families. |
 
 [`.github/scripts/chromium-seccomp-profile.py`](../../.github/scripts/chromium-seccomp-profile.py)
 downloads that file, checks its hash, and writes `chromium.json`. `check` (the default) regenerates
