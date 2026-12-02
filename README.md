@@ -4,7 +4,7 @@ Open-source PDF generation for .NET. Atli Reports renders HTML to PDF in a headl
 browser over the Chrome DevTools Protocol, and turns Blazor components into PDF reports.
 
 > [!IMPORTANT]
-> Atli Reports 0.26.1 requires .NET 11. When upgrading, replace `BlazorReports` with
+> Atli Reports 0.26.2 requires .NET 11. When upgrading, replace `BlazorReports` with
 > `Atli.Reports.Blazor` and `BlazorReports.Components` with `Atli.Reports.Blazor.Components`.
 > See the [0.26 migration guide](docs/migration-0.26.md). For applications still using
 > [BlazorReports 0.25.1](https://www.nuget.org/packages/BlazorReports/0.25.1), see the
@@ -19,8 +19,8 @@ browser over the Chrome DevTools Protocol, and turns Blazor components into PDF 
 | [`Atli.Reports.Blazor`](src/Atli.Reports.Blazor) and [`Atli.Reports.Blazor.Components`](src/Atli.Reports.Blazor.Components) | Turn Blazor components into PDF or HTML reports. Map a component to an HTTP endpoint, or render it from your own code. | NuGet [Blazor](https://www.nuget.org/packages/Atli.Reports.Blazor) and [Components](https://www.nuget.org/packages/Atli.Reports.Blazor.Components) |
 | [`Atli.Reports.Blazor.Tailwind`](src/Atli.Reports.Blazor.Tailwind) | Compiles a separate Tailwind v4 stylesheet for each report during build and publish. Includes the standalone compiler integration and report registration helpers. | [NuGet](https://www.nuget.org/packages/Atli.Reports.Blazor.Tailwind) |
 | [`Atli.Reports.Blazor.Tailwind.Discovery`](src/Atli.Reports.Blazor.Tailwind.Discovery) | Exports component dependency and class manifests from Razor libraries for automatic nested component discovery. | [Build-only NuGet package](https://www.nuget.org/packages/Atli.Reports.Blazor.Tailwind.Discovery) |
-| [`Atli.Reports.Server`](src/Atli.Reports.Server) | A NativeAOT HTTP service that converts HTML to PDF at `POST /convert`. Its image includes `chrome-headless-shell`. | `ghcr.io/atlitech/reports-server:0.26.1` |
-| [`Atli.Reports.Provisioner`](src/Atli.Reports.Provisioner) | Creates, updates, and deletes per-tenant renderers in Azure Container Apps Sandboxes. | `ghcr.io/atlitech/reports-provisioner:0.26.1` |
+| [`Atli.Reports.Server`](src/Atli.Reports.Server) | A NativeAOT HTTP service that converts HTML to PDF at `POST /convert`. Its image includes `chrome-headless-shell`. | `ghcr.io/atlitech/reports-server:0.26.2` |
+| [`Atli.Reports.Provisioner`](src/Atli.Reports.Provisioner) | Creates, updates, and deletes per-tenant renderers in Azure Container Apps Sandboxes. | `ghcr.io/atlitech/reports-provisioner:0.26.2` |
 | [`Atli.Reports.Aspire.Hosting`](src/Atli.Reports.Aspire.Hosting) | Runs the Reports server in an Aspire AppHost and configures health checks, telemetry, and the connection string for clients. See the [Aspire guide](docs/aspire.md). | [NuGet](https://www.nuget.org/packages/Atli.Reports.Aspire.Hosting) |
 | [`Atli.Reports.Aspire.Hosting.Azure`](src/Atli.Reports.Aspire.Hosting.Azure) | Deploys the gateway, provisioning service, and isolated Azure Sandbox renderers through Aspire, including networking, identities, Key Vault records, and renderer-image preparation. See the [Azure deployment guide](docs/azure-hosted-reports.md). | [NuGet](https://www.nuget.org/packages/Atli.Reports.Aspire.Hosting.Azure) |
 
@@ -125,16 +125,16 @@ running conversions on shutdown, and can start the browser early (`Browser:WarmU
 
 ## Quick start: the server in Docker
 
-Use the 0.26.1 server image with the seccomp profile and credential helper from the same release.
+Use the 0.26.2 server image with the seccomp profile and credential helper from the same release.
 The helper uses OpenSSL to generate a local API key.
 
 ```bash
-git clone --depth 1 --branch 0.26.1 https://github.com/atlitech/reports.git
+git clone --depth 1 --branch 0.26.2 https://github.com/atlitech/reports.git
 cd reports
 scripts/create-reports-api-key.sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   --security-opt seccomp=deploy/seccomp/chromium.json \
-  --env-file .reports-secrets/server.env ghcr.io/atlitech/reports-server:0.26.1
+  --env-file .reports-secrets/server.env ghcr.io/atlitech/reports-server:0.26.2
 ```
 
 The seccomp profile lets Chromium create its sandbox, which Docker's default profile prevents (see

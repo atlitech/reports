@@ -105,7 +105,7 @@ would refuse. Set any other engine setting with `WithEnvironment`, for example
 ## Another version, or the server built from source
 
 ```csharp
-builder.AddReportsServer("reports").WithImageTag("0.26.1");
+builder.AddReportsServer("reports").WithImageTag("0.26.2");
 
 builder
   .AddReportsServer("reports")

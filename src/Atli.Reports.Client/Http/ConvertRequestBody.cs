@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Atli.Reports.Engine;
+using Atli.Reports.Serialization;
 
 namespace Atli.Reports.Client.Http;
 
@@ -11,6 +12,7 @@ namespace Atli.Reports.Client.Http;
 /// </summary>
 internal sealed class ConvertRequestBody
 {
+  [JsonConverter(typeof(HtmlStringConverter))]
   public required string Html { get; init; }
 
   public required PdfOptionsBody Options { get; init; }
@@ -81,6 +83,26 @@ internal sealed class ConvertRequestBody
     }
 
     return paperSize == PaperSize.A3 ? "a3" : null;
+  }
+}
+
+internal sealed class HtmlStringConverter : JsonConverter<string>
+{
+  public override string? Read(
+    ref Utf8JsonReader reader,
+    Type typeToConvert,
+    JsonSerializerOptions options
+  ) => reader.GetString();
+
+  public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+  {
+    if (value.Length <= HtmlJsonWriter.SegmentLength)
+    {
+      writer.WriteStringValue(value);
+      return;
+    }
+
+    HtmlJsonWriter.WriteSegmentedValue(writer, value);
   }
 }
 
