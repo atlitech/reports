@@ -9,6 +9,27 @@ namespace Atli.Reports.Engine.Tests.Chromium;
 public class DevToolsMessageTests
 {
   [Test]
+  [Arguments("")]
+  [Arguments("FB")]
+  [Arguments("FBFF")]
+  [Arguments("FBFFFF")]
+  public async Task Binary_parameters_preserve_the_Base64_wire_encoding(string hex)
+  {
+    var bytes = Convert.FromHexString(hex);
+    DevToolsMessage message = new("Fetch.fulfillRequest");
+    message.Parameters.Add("body", bytes);
+    ArrayBufferWriter<byte> encoded = new();
+    using (Utf8JsonWriter writer = new(encoded))
+    {
+      message.WriteTo(writer, 1, "session");
+    }
+
+    using var document = JsonDocument.Parse(encoded.WrittenMemory);
+    var body = document.RootElement.GetProperty("params").GetProperty("body");
+    await Assert.That(body.GetRawText()).IsEqualTo($"\"{Convert.ToBase64String(bytes)}\"");
+  }
+
+  [Test]
   [Arguments(4095)]
   [Arguments(4096)]
   [Arguments(4097)]
