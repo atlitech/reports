@@ -1,5 +1,9 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using Atli.Reports.Client.Http;
 using Atli.Reports.Client.Tests.Support;
 using Atli.Reports.Engine;
 using Microsoft.Extensions.DependencyInjection;
@@ -177,8 +181,15 @@ public class RetryTests
   }
 
   [Test]
-  public async Task Each_attempt_sends_the_whole_request_again()
+  [Arguments(0, false)]
+  [Arguments(4095, false)]
+  [Arguments(8191, true)]
+  public async Task Each_attempt_sends_the_whole_request_again(int prefixLength, bool malformed)
   {
+    // Put the high surrogate at the last UTF-16 unit of a segment in both large cases.
+    var prefix = "<p class=\"test\">é & \\\n\t".PadRight(prefixLength, 'x');
+    var html = prefix + (malformed ? "\uD800z\uDC00\uD800" : "\U0001F680</p>");
+    PdfOptions options = new() { HeaderTemplate = "<b>\"é\" &</b>", Scale = 1.5 };
     var attempts = 0;
     await using var server = StubServer.Start(
       (_, _) =>
@@ -189,11 +200,32 @@ public class RetryTests
         )
     );
 
-    await server.Converter.ConvertAsync("<p>retried</p>", Stream.Null, null, TestToken);
+    var result = await server.Converter.ConvertAsync(html, Stream.Null, options, TestToken);
 
-    var bodies = server.Handler.Requests.Select(request => request.Body).ToArray();
-    await Assert.That(bodies.Length).IsEqualTo(2);
-    await Assert.That(bodies[1]).IsEqualTo(bodies[0]);
-    await Assert.That(bodies[1]).Contains("<p>retried</p>").Because("HTML travels unescaped");
+    ArrayBufferWriter<byte> expected = new();
+    using (
+      Utf8JsonWriter writer = new(
+        expected,
+        new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }
+      )
+    )
+    {
+      writer.WriteStartObject();
+      writer.WriteString("html", html);
+      writer.WritePropertyName("options");
+      JsonSerializer.Serialize(
+        writer,
+        ConvertRequestBody.Create(html, options).Options,
+        RequestJson.TypeInfo.Options.GetTypeInfo<PdfOptionsBody>()
+      );
+      writer.WriteEndObject();
+    }
+
+    await Assert.That(result.IsT0).IsTrue();
+    await Assert.That(server.Handler.Requests.Count).IsEqualTo(2);
+    foreach (var request in server.Handler.Requests)
+    {
+      await Assert.That(request.BodyBytes.AsSpan().SequenceEqual(expected.WrittenSpan)).IsTrue();
+    }
   }
 }

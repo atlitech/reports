@@ -25,6 +25,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Atli.Reports.Engine\Atli.Reports.Engine.csproj" />
+    <Compile
+      Include="..\Atli.Reports.Engine\Serialization\HtmlJsonWriter.cs"
+      Link="Serialization\HtmlJsonWriter.cs"
+    />
   </ItemGroup>
 
   <ItemGroup>

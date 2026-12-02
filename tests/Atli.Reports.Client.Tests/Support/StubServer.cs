@@ -130,9 +130,12 @@ internal sealed record StubRequest(
   HttpMethod Method,
   Uri Uri,
   string? MediaType,
-  string Body,
+  byte[] BodyBytes,
   IReadOnlyDictionary<string, string[]> Headers
-);
+)
+{
+  public string Body => Encoding.UTF8.GetString(BodyBytes);
+}
 
 /// <summary>
 /// Answers requests with a callback and records them.
@@ -148,14 +151,18 @@ internal sealed class StubHandler(
     CancellationToken cancellationToken
   )
   {
-    var body = request.Content is null
-      ? ""
-      : await request.Content.ReadAsStringAsync(cancellationToken);
+    // Send the content to a fresh stream on each attempt. Reading it as a string would
+    // buffer the first serialization inside HttpContent and conceal replay failures.
+    using MemoryStream body = new();
+    if (request.Content is not null)
+    {
+      await request.Content.CopyToAsync(body, cancellationToken);
+    }
     StubRequest received = new(
       request.Method,
       request.RequestUri!,
       request.Content?.Headers.ContentType?.MediaType,
-      body,
+      body.ToArray(),
       request.Headers.ToDictionary(
         header => header.Key,
         header => header.Value.ToArray(),

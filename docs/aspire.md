@@ -203,23 +203,17 @@ builder.AddReportsClient(
 
 ## Image version
 
-The integration runs the server released with it: `Atli.Reports.Aspire.Hosting` 0.26.1 runs
-`ghcr.io/atlitech/reports-server:0.26.1`, so updating the package updates the server. A release
-publishes the image before the packages, so a published package's tag always exists. The tag keeps
-that release's server, and moves only when a Chrome refresh rebuilds the release with a newer
-`chrome-headless-shell`, which a container runtime picks up the next time it pulls the tag. To keep
-the browser fixed as well, use the `<version>-chrome<chrome>` tag or a digest; see
-[the server's published image](engine/server.md#published-image) for the tags and how to verify the
-image's provenance.
+The `Atli.Reports.Aspire.Hosting` 0.26.2 package runs `ghcr.io/atlitech/reports-server:0.26.2`.
+Updating the package selects the corresponding server release. The release workflow publishes the
+image before publishing the packages. Browser and base-image refreshes can update the release tag.
+To keep an exact build, pin its published `<version>-chrome<chrome>-image<hash>` tag or its digest.
+[Published image tags and provenance](engine/server.md#published-image)
 
-The standard container methods override it:
+Use the standard container methods to override the image.
 
 ```csharp
-// Another release of the server.
-builder.AddReportsServer("reports").WithImageTag("0.26.1");
-
-// That release with exactly this Chrome version; the tag never moves.
-builder.AddReportsServer("reports").WithImageTag("0.26.1-chrome154.0.8037.92");
+// Pin the server release.
+builder.AddReportsServer("reports").WithImageTag("0.26.2");
 
 // An exact image, by digest (without the "sha256:" prefix).
 builder.AddReportsServer("reports").WithImageSHA256("<digest>");

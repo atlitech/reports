@@ -5,7 +5,7 @@ Export build-time component manifests from a Razor component library. Applicatio
 its source files. This package does not download Tailwind or add report runtime dependencies.
 
 ```xml
-<PackageReference Include="Atli.Reports.Blazor.Tailwind.Discovery" Version="0.26.1" PrivateAssets="all" />
+<PackageReference Include="Atli.Reports.Blazor.Tailwind.Discovery" Version="0.26.2" PrivateAssets="all" />
 ```
 
 Normal builds produce a manifest beside the implementation assembly. `dotnet pack` includes a
