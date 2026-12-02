@@ -16,6 +16,49 @@ public class PdfReadResultTests
   }
 
   [Test]
+  [Arguments(32)] // One padding character.
+  [Arguments(ChromiumPdfGenerator.DefaultReadChunkSize)] // Two padding characters at 1 MiB.
+  public async Task A_padded_chunk_that_exactly_fills_a_pool_bucket_uses_that_bucket(int size)
+  {
+    var bytes = new byte[size];
+    for (var index = 0; index < size; index++)
+    {
+      bytes[index] = (byte)(index % 251);
+    }
+
+    var data = Convert.ToBase64String(bytes);
+    var chunk = Decode($$"""{"base64Encoded":true,"data":"{{data}}","eof":false}""");
+    try
+    {
+      await Assert.That(chunk.Length).IsEqualTo(size);
+      await Assert.That(chunk.Buffer!.Length).IsEqualTo(size);
+      await Assert.That(chunk.Buffer.AsSpan(0, size).SequenceEqual(bytes)).IsTrue();
+    }
+    finally
+    {
+      chunk.Return();
+    }
+  }
+
+  [Test]
+  [Arguments("QUJD", "ABC")]
+  [Arguments(" Q\\tU\\rI=\\n ", "AB")]
+  [Arguments("Q Q=\\n= ", "A")]
+  [Arguments(" \\t\\r\\n ", "")]
+  public async Task Base64_accepts_whitespace_and_partial_final_groups(string data, string expected)
+  {
+    var chunk = Decode($$"""{"base64Encoded":true,"data":"{{data}}","eof":true}""");
+    try
+    {
+      await Assert.That(Text(chunk)).IsEqualTo(expected);
+    }
+    finally
+    {
+      chunk.Return();
+    }
+  }
+
+  [Test]
   public async Task The_last_chunk_keeps_its_data()
   {
     // The final read may carry bytes and the end-of-file flag together; dropping them truncates the PDF.
@@ -54,10 +97,14 @@ public class PdfReadResultTests
   }
 
   [Test]
-  public async Task Malformed_base64_is_rejected()
+  [Arguments("not base64!")]
+  [Arguments("=")]
+  [Arguments("Q===")]
+  [Arguments("QQ==AA==")]
+  public async Task Malformed_base64_is_rejected(string data)
   {
     await Assert
-      .That(() => Decode("""{"base64Encoded":true,"data":"not base64!","eof":true}"""))
+      .That(() => Decode($$"""{"base64Encoded":true,"data":"{{data}}","eof":true}"""))
       .Throws<InvalidDataException>();
   }
 
@@ -65,5 +112,5 @@ public class PdfReadResultTests
     ChromiumPdfGenerator.DecodeReadResult(Encoding.UTF8.GetBytes(json));
 
   private static string Text(ChromiumPdfGenerator.PdfChunk chunk) =>
-    Encoding.UTF8.GetString(chunk.Buffer!, 0, chunk.Length);
+    Encoding.UTF8.GetString(chunk.Buffer.AsSpan(0, chunk.Length));
 }
