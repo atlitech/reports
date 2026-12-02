@@ -21,6 +21,10 @@ requests occurred on the 49-page table at 16 clients. Both targets printed the e
 page counts for all four fixtures. The report anonymizes the names of four other containers
 running on the host. [Quick results](results/2026-12-01-05ca8d7.md)
 
+The Linux ARM64 PDF transfer experiment compared 1 MiB and 720 KiB Chromium reads on the
+49-page table at one and sixteen clients. The Engine retains the 1 MiB default.
+[Read-size results and per-run data](results/2026-12-01-2035ca1-pdf-read-size-arm64.md)
+
 The October full run compared commit `3829bfd` with Gotenberg 8.37.0 and included separate
 micro-benchmarks. Commit `287f9bc` records the provisional baseline before the engine kept
 one long-lived browser. [Historical full results](results/2026-10-01-3829bfd.md) ·
