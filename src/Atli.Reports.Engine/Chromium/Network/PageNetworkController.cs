@@ -116,15 +116,13 @@ internal sealed class PageNetworkController : IAsyncDisposable
             DevToolsMessage fulfill = new("Fetch.fulfillRequest");
             fulfill.Parameters.Add("requestId", requestId);
             fulfill.Parameters.Add("responseCode", 200);
-            fulfill.Parameters.Add("body", Convert.ToBase64String(asset.Body));
+            fulfill.Parameters.Add("body", asset.Body);
             // Only controlled response headers cross the boundary. Never copy Set-Cookie,
             // redirects, authentication challenges, or arbitrary upstream headers.
             fulfill.Parameters.Add(
               "binaryResponseHeaders",
-              Convert.ToBase64String(
-                Encoding.UTF8.GetBytes(
-                  $"Content-Type: {asset.ContentType}\0Cache-Control: no-store\0Access-Control-Allow-Origin: *"
-                )
+              Encoding.UTF8.GetBytes(
+                $"Content-Type: {asset.ContentType}\0Cache-Control: no-store\0Access-Control-Allow-Origin: *"
               )
             );
             await _session.ExecuteAsync(fulfill, _token);

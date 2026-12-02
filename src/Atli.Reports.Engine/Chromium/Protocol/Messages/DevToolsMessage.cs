@@ -8,9 +8,8 @@ namespace Atli.Reports.Engine.Chromium.Protocol.Messages;
 /// A DevTools Protocol command: a method name and flat parameters.
 /// </summary>
 /// <remarks>
-/// Parameter values must be <see cref="string"/>, <see cref="bool"/>, <see cref="int"/>,
-/// <see cref="long"/>, or <see cref="double"/>. The message is written straight to UTF-8 JSON by
-/// <see cref="WriteTo"/>, so no reflection-based serialization is involved.
+/// Parameters can hold strings, booleans, integers, doubles, or byte arrays. <see cref="WriteTo"/>
+/// writes them directly to UTF-8 JSON and encodes byte arrays as Base64 strings.
 /// </remarks>
 internal sealed class DevToolsMessage(string method)
 {
@@ -48,6 +47,9 @@ internal sealed class DevToolsMessage(string method)
           break;
         case string text:
           writer.WriteString(name, text);
+          break;
+        case byte[] bytes:
+          writer.WriteBase64String(name, bytes);
           break;
         case bool flag:
           writer.WriteBoolean(name, flag);
