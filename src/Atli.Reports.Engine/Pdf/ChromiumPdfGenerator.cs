@@ -194,7 +194,14 @@ internal static class ChromiumPdfGenerator
         return new PdfChunk(copy, data.Length, eof);
       }
 
-      var decoded = ArrayPool<byte>.Shared.Rent(Base64.GetMaxDecodedFromUtf8Length(data.Length));
+      var decodedLength = Base64.GetMaxDecodedFromUtf8Length(data.Length);
+      if (data.Length >= 4 && data[^1] == '=')
+      {
+        // Padding can push the upper bound for a 1 MiB chunk into the 2 MiB pool bucket.
+        decodedLength -= data[^2] == '=' ? 2 : 1;
+      }
+
+      var decoded = ArrayPool<byte>.Shared.Rent(decodedLength);
       if (Base64.DecodeFromUtf8(data, decoded, out _, out var written) != OperationStatus.Done)
       {
         ArrayPool<byte>.Shared.Return(decoded);
