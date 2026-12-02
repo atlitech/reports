@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using Atli.Reports.Blazor.Components;
 using Atli.Reports.Blazor.Models;
@@ -76,7 +77,7 @@ public sealed class ReportService(
     {
       try
       {
-        await destination.WriteAsync(Encoding.UTF8.GetBytes(html), cancellationToken);
+        await WriteHtmlAsync(destination, html, cancellationToken);
       }
       catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)
       {
@@ -91,6 +92,46 @@ public sealed class ReportService(
     }
 
     return await converter.ConvertAsync(html, destination, pdfOptions, cancellationToken);
+  }
+
+  private static async ValueTask WriteHtmlAsync(
+    Stream destination,
+    string html,
+    CancellationToken cancellationToken
+  )
+  {
+    if (html.Length <= 4096)
+    {
+      await destination.WriteAsync(Encoding.UTF8.GetBytes(html), cancellationToken);
+      return;
+    }
+
+    var encoder = Encoding.UTF8.GetEncoder();
+    const int bufferSize = 16 * 1024;
+    var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+    try
+    {
+      var offset = 0;
+      bool completed;
+      do
+      {
+        cancellationToken.ThrowIfCancellationRequested();
+        encoder.Convert(
+          html.AsSpan(offset),
+          buffer.AsSpan(0, bufferSize),
+          flush: true,
+          out var charsUsed,
+          out var bytesUsed,
+          out completed
+        );
+        offset += charsUsed;
+        await destination.WriteAsync(buffer.AsMemory(0, bytesUsed), cancellationToken);
+      } while (!completed);
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+    }
   }
 
   /// <inheritdoc />
