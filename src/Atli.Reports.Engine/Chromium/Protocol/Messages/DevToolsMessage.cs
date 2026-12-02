@@ -13,6 +13,8 @@ namespace Atli.Reports.Engine.Chromium.Protocol.Messages;
 /// </remarks>
 internal sealed class DevToolsMessage(string method)
 {
+  private const int HtmlSegmentLength = 4096;
+
   /// <summary>
   /// The DevTools method, for example <c>Page.printToPDF</c>.
   /// </summary>
@@ -41,6 +43,9 @@ internal sealed class DevToolsMessage(string method)
     {
       switch (value)
       {
+        case string html when html.Length > HtmlSegmentLength && name == "html":
+          WriteLargeHtml(writer, html);
+          break;
         case string text:
           writer.WriteString(name, text);
           break;
@@ -68,5 +73,18 @@ internal sealed class DevToolsMessage(string method)
 
     writer.WriteEndObject();
     writer.WriteEndObject();
+  }
+
+  private static void WriteLargeHtml(Utf8JsonWriter writer, ReadOnlySpan<char> html)
+  {
+    // Bound the writer's temporary JSON escaping buffer for Page.setDocumentContent.
+    writer.WritePropertyName("html"u8);
+    while (html.Length > HtmlSegmentLength)
+    {
+      writer.WriteStringValueSegment(html[..HtmlSegmentLength], isFinalSegment: false);
+      html = html[HtmlSegmentLength..];
+    }
+
+    writer.WriteStringValueSegment(html, isFinalSegment: true);
   }
 }
