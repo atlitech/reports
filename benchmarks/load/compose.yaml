@@ -60,7 +60,7 @@ services:
     profiles: [gotenberg]
     # Gotenberg 9, Chromium-only variant (no LibreOffice), pinned by tag and multi-arch index digest
     # (linux/amd64 and linux/arm64).
-    image: ${GOTENBERG_IMAGE:-gotenberg/gotenberg:9.11.1-chromium@sha256:1e9d71eb14af0c6911dba2d1ba5e3032108535b09d07c4f8cd90477f34a91125}
+    image: ${GOTENBERG_IMAGE:-gotenberg/gotenberg:9.12.0-chromium@sha256:ba65b2fee2749b6e55e3bdb60d4ea5f55f970a0182cd06dd37e54527f0550a49}
     ports:
       - "127.0.0.1:${GOTENBERG_PORT:-13000}:3000"
     # Shipped defaults: --chromium-max-concurrency=6, --chromium-max-queue-size=0 (unbounded),
