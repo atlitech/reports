@@ -1,0 +1,70 @@
+# Where the Rust server differs from the .NET one
+
+Everything known, so that a benchmark number can be read with it. The conformance suite pins the .NET
+server's behaviour; the tests it fails on the Rust server are the ones marked **C**.
+
+## Follows the documentation where .NET does not
+
+- **C** The request deadline also stops a steady upload. .NET keeps reading.
+- **C** Errors are always problem JSON with a `traceId`. .NET writes plain text, or leaves the ID out,
+  when `Accept` excludes JSON.
+- **C** `charset="utf-8"` in quotes works, and an unknown charset is a 415. .NET answers 500 to both.
+- A renderer record lookup that hits its own 30 s limit is the documented 503. .NET appears to answer 500.
+
+## HTTP
+
+- No `Server` header; header names are lower case; responses that are not streamed have a
+  `Content-Length`; problem members are in alphabetical order.
+- HTTP/1.0 requests get an HTTP/1.0 status line. A slow request head closes the connection instead of
+  getting a 408.
+- A refused upload closes the connection after draining for up to 5 s.
+- The body is read in full before it is parsed, so malformed JSON in a slow upload fails later.
+- Some JSON syntax messages are worded differently; their paths are the same.
+- A PDF cut off at the request deadline is audited with status 200, the status that was sent. .NET logs 499.
+- A closed response ends the conversion at once as `Canceled`. .NET rethrows the stream's exception.
+
+## Configuration
+
+- Unix only, and HTTP only: an `https://` listen URL fails at start-up.
+- Ignored: buffer sizes, HTTP/2 and HTTP/3 limits, forwarded headers, and
+  `Logging:Console:FormatterName`. Development mode changes nothing.
+- `appsettings.json` may not contain comments. An API key expiry without an offset is UTC.
+- Start-up failures exit with 1, not 134.
+- The default concurrency rounds a fractional CPU limit down; .NET rounds up.
+- ES512 tokens are not supported.
+
+## Engine
+
+- **Favours Rust slightly.** The server reads up to about two 1 MiB chunks ahead of the client and frees
+  the engine's slot while the last ones are still being sent; .NET keeps the slot until all but 64 KB is
+  written. It matters for PDFs over 1 MiB when conversions queue. Caller and tenant limits and the request
+  deadline last until the response is sent on both.
+- **Favours Rust slightly.** The HTTP client for approved assets is created on the first asset. .NET creates
+  one for every page, also with networking disabled; it could do the same.
+- The browser is killed as a process group instead of by walking the process tree, and is also killed if
+  the runtime ends without a shutdown.
+- Signal waits longer than 49.7 days work.
+- Operating system error text inside otherwise identical messages can differ.
+- DevTools envelopes are scanned for their routing fields, not fully validated.
+
+## Gateway
+
+- Key Vault identity comes from workload identity or managed identity only, not from environment client
+  secrets or developer sign-ins. A missing workload identity token file fails the start.
+- Proxy variables apply to `https` renderers only, and only through `http://` proxies.
+- HTTP clients are renewed every 5 minutes; .NET renews renderer connections every 2.
+- `Content-Type` parameters of a renderer's answer are not validated.
+- Sanitizing also removes formatting characters outside the Basic Multilingual Plane.
+
+## Telemetry and OpenAPI
+
+- Logged errors have no stack trace. There are no `System.Runtime` or Kestrel metrics, and all spans
+  share one instrumentation scope.
+- The OpenAPI document is the .NET server's own output, embedded, instead of generated from types.
+
+## Not included
+
+The Sandboxes client, writing renderer records, and the `Atli.Reports.Client` converter itself, all of
+which the .NET server's build references. NativeAOT trims what the server does not call, but the .NET
+build still compiles it: 3,609 lines in `Atli.Reports.Hosting` and 1,335 in `Atli.Reports.Client`, against
+the parts of them listed in [CONTRACT.md](CONTRACT.md) for Rust.

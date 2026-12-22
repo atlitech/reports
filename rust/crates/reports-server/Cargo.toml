@@ -1,0 +1,62 @@
+[package]
+name = "reports-server"
+description = "The Reports HTTP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["system"]
+# The global allocator. `mimalloc` and `jemalloc` replace the default, `system`.
+system = []
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
+[dependencies]
+reports-core.workspace = true
+reports-engine.workspace = true
+reports-gateway.workspace = true
+aws-lc-rs = "1.20"
+axum = { version = "0.8.9", default-features = false }
+base64 = "0.23"
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body = "1.1"
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
+memchr = "2.8"
+mimalloc = { version = "0.1.52", optional = true }
+opentelemetry = "0.33.1"
+opentelemetry-appender-tracing = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "logs", "metrics", "reqwest-blocking-client", "tls-aws-lc", "tls-roots", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["logs", "metrics", "trace"] }
+percent-encoding = "2.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "system-proxy"] }
+serde.workspace = true
+serde_json.workspace = true
+socket2 = "0.6"
+thiserror.workspace = true
+tikv-jemallocator = { version = "0.8", optional = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tower-service = "0.3"
+tracing.workspace = true
+tracing-appender = "0.2"
+tracing-opentelemetry = { version = "0.34", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["client"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["use_pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

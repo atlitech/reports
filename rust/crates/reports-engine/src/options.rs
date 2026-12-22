@@ -1,0 +1,541 @@
+use std::{collections::BTreeMap, path::PathBuf, thread};
+
+use reports_core::{
+    TimeSpan,
+    config::{Config, ConfigError},
+};
+
+use crate::network::policy::is_valid_origin;
+
+const SECTION: &str = "ReportsEngine";
+
+/// Configures the engine. The fields and defaults are those of the .NET `ReportsEngineOptions`; the
+/// numbers are signed because validation has to see the negative values configuration can hold.
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub browser: BrowserOptions,
+    pub concurrency: ConcurrencyOptions,
+    pub network: NetworkOptions,
+    /// The longest a whole conversion may take, its wait in the queue included.
+    pub conversion_timeout: TimeSpan,
+}
+
+/// The browser the engine looks for when no path is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserKind {
+    /// Google Chrome, or Chromium where Chrome is not installed.
+    #[default]
+    Chrome,
+    Edge,
+}
+
+impl BrowserKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a setting of its own"
+)]
+pub struct BrowserOptions {
+    pub kind: BrowserKind,
+    /// `None` searches the standard install locations of `kind`.
+    pub executable_path: Option<PathBuf>,
+    pub headless: bool,
+    /// Only for trusted HTML where user namespaces cannot be allowed.
+    pub no_sandbox: bool,
+    pub disable_dev_shm_usage: bool,
+    /// Appended to the engine's own arguments, but before those that restrict networking.
+    pub extra_arguments: Vec<String>,
+    /// Passed to the browser besides the small set it inherits. Never add secrets.
+    pub environment_variables: BTreeMap<String, String>,
+    /// How long the browser may take to report its `DevTools` endpoint.
+    pub startup_timeout: TimeSpan,
+    /// How long the browser may take to answer one command. Also bounds the load wait and printing.
+    pub command_timeout: TimeSpan,
+    /// Whether [`Engine::start`](crate::Engine::start) launches the browser.
+    pub warm_up_on_startup: bool,
+    /// Conversions one browser serves before it is replaced; 0 for no limit.
+    pub max_conversions_per_process: i32,
+    pub max_process_lifetime: TimeSpan,
+    /// How long the browser may sit idle before it is closed.
+    pub idle_timeout: TimeSpan,
+    /// How long shutting down waits for running conversions.
+    pub shutdown_timeout: TimeSpan,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConcurrencyOptions {
+    pub max_concurrent_conversions: i32,
+    /// 0 rejects a conversion as soon as every slot is taken.
+    pub max_queue_length: i32,
+    pub queue_timeout: TimeSpan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkMode {
+    /// The browser's networking follows the host's. Only for trusted documents.
+    Unrestricted,
+    /// Reject external resources. Inline and data URI assets still work.
+    #[default]
+    Disabled,
+    /// Fetch approved public HTTP(S) assets through a bounded broker.
+    AllowList,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkOptions {
+    pub mode: NetworkMode,
+    /// Exact HTTP(S) origins, for example `https://assets.example.com`.
+    pub allowed_origins: Vec<String>,
+    /// Requests per conversion, redirect hops included.
+    pub max_requests: i32,
+    /// Decoded bytes per asset.
+    pub max_response_bytes: i32,
+    /// Decoded bytes per conversion.
+    pub max_total_response_bytes: i64,
+    /// Time per asset, redirects and body included.
+    pub request_timeout: TimeSpan,
+}
+
+/// Settings that are not configuration in .NET either; tests change them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tuning {
+    /// The wait before the first background retry of a failed launch; each failure doubles it.
+    pub(crate) launch_retry_delay: TimeSpan,
+    pub(crate) max_launch_retry_delay: TimeSpan,
+    /// PDF bytes requested per `IO.read`.
+    pub(crate) pdf_read_chunk_size: i32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            launch_retry_delay: TimeSpan::from_secs(1),
+            max_launch_retry_delay: TimeSpan::from_secs(30),
+            pdf_read_chunk_size: 1024 * 1024,
+        }
+    }
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            browser: BrowserOptions::default(),
+            concurrency: ConcurrencyOptions::default(),
+            network: NetworkOptions::default(),
+            conversion_timeout: TimeSpan::INFINITE,
+        }
+    }
+}
+
+impl Default for BrowserOptions {
+    fn default() -> Self {
+        Self {
+            kind: BrowserKind::Chrome,
+            executable_path: None,
+            headless: true,
+            no_sandbox: false,
+            disable_dev_shm_usage: false,
+            extra_arguments: Vec::new(),
+            environment_variables: BTreeMap::new(),
+            startup_timeout: TimeSpan::from_secs(30),
+            command_timeout: TimeSpan::from_secs(30),
+            warm_up_on_startup: false,
+            max_conversions_per_process: 1000,
+            max_process_lifetime: TimeSpan::from_secs(3600),
+            idle_timeout: TimeSpan::INFINITE,
+            shutdown_timeout: TimeSpan::from_secs(10),
+        }
+    }
+}
+
+impl Default for ConcurrencyOptions {
+    fn default() -> Self {
+        let processors = thread::available_parallelism().map_or(1, usize::from);
+        Self {
+            // The browser's main thread takes part in every conversion, so more does not help.
+            max_concurrent_conversions: i32::try_from(processors.clamp(2, 8)).unwrap_or(8),
+            max_queue_length: 100,
+            queue_timeout: TimeSpan::from_secs(30),
+        }
+    }
+}
+
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        Self {
+            mode: NetworkMode::Disabled,
+            allowed_origins: Vec::new(),
+            max_requests: 100,
+            max_response_bytes: 10 * 1024 * 1024,
+            max_total_response_bytes: 50 * 1024 * 1024,
+            request_timeout: TimeSpan::from_secs(15),
+        }
+    }
+}
+
+impl EngineOptions {
+    /// Reads and validates the `ReportsEngine` section.
+    pub fn from_config(config: &Config) -> Result<Self, ConfigError> {
+        let section = Section(config);
+        let options = Self {
+            browser: BrowserOptions::from_section(&section)?,
+            concurrency: ConcurrencyOptions::from_section(&section)?,
+            network: NetworkOptions::from_section(&section)?,
+            conversion_timeout: section.parse("ConversionTimeout", TimeSpan::INFINITE)?,
+        };
+        options.validate()?;
+        Ok(options)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        let mut failures = Vec::new();
+        let mut require = |valid: bool, failure: &str| {
+            if !valid {
+                failures.push(format!("{SECTION}:{failure}"));
+            }
+        };
+        let positive = |span: TimeSpan| span > TimeSpan::ZERO;
+        let positive_or_infinite = |span: TimeSpan| positive(span) || span.is_infinite();
+        let (browser, network) = (&self.browser, &self.network);
+
+        for (name, value) in [
+            ("Browser:StartupTimeout", browser.startup_timeout),
+            ("Browser:CommandTimeout", browser.command_timeout),
+        ] {
+            require(
+                positive(value),
+                &format!("{name} must be greater than zero."),
+            );
+        }
+        for (name, value) in [
+            ("Browser:MaxProcessLifetime", browser.max_process_lifetime),
+            ("ConversionTimeout", self.conversion_timeout),
+            ("Browser:IdleTimeout", browser.idle_timeout),
+        ] {
+            require(
+                positive_or_infinite(value),
+                &format!("{name} must be greater than zero, or infinite (-00:00:00.001)."),
+            );
+        }
+        require(
+            positive(network.request_timeout),
+            "Network:RequestTimeout must be greater than zero.",
+        );
+        require(
+            network.max_requests >= 1
+                && network.max_response_bytes >= 1
+                && network.max_total_response_bytes >= 1,
+            "Network request and response byte limits must be positive.",
+        );
+        require(
+            network.allowed_origins.iter().all(|o| is_valid_origin(o)),
+            "Network:AllowedOrigins must contain exact HTTP(S) origins without paths, credentials, queries, or wildcards.",
+        );
+        require(
+            network.mode != NetworkMode::AllowList || !network.allowed_origins.is_empty(),
+            "Network:AllowedOrigins must not be empty in AllowList mode.",
+        );
+        require(
+            browser.environment_variables.iter().all(|(name, value)| {
+                !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0')
+            }),
+            "Browser:EnvironmentVariables must have valid names and values without null characters.",
+        );
+        require(
+            browser.max_conversions_per_process >= 0,
+            "Browser:MaxConversionsPerProcess must be 0 (unlimited) or more.",
+        );
+        require(
+            browser.shutdown_timeout >= TimeSpan::ZERO,
+            "Browser:ShutdownTimeout must not be negative.",
+        );
+        require(
+            self.concurrency.max_concurrent_conversions >= 1,
+            "Concurrency:MaxConcurrentConversions must be at least 1.",
+        );
+        require(
+            self.concurrency.max_queue_length >= 0,
+            "Concurrency:MaxQueueLength must not be negative.",
+        );
+        require(
+            !self.concurrency.queue_timeout.is_negative(),
+            "Concurrency:QueueTimeout must not be negative (use -00:00:00.001 for infinite).",
+        );
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Invalid(failures))
+        }
+    }
+}
+
+impl BrowserOptions {
+    fn from_section(section: &Section<'_>) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
+        let environment = "Browser:EnvironmentVariables";
+        Ok(Self {
+            kind: section.choice(
+                "Browser:Kind",
+                &[("Chrome", BrowserKind::Chrome), ("Edge", BrowserKind::Edge)],
+                defaults.kind,
+            )?,
+            executable_path: section
+                .get("Browser:ExecutablePath")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            headless: section.flag("Browser:Headless", defaults.headless)?,
+            no_sandbox: section.flag("Browser:NoSandbox", defaults.no_sandbox)?,
+            disable_dev_shm_usage: section
+                .flag("Browser:DisableDevShmUsage", defaults.disable_dev_shm_usage)?,
+            extra_arguments: section.0.list(&Section::key("Browser:ExtraArguments")),
+            environment_variables: section
+                .0
+                .children(&Section::key(environment))
+                .into_iter()
+                .filter_map(|name| {
+                    let value = section.get(&format!("{environment}:{name}"))?.to_owned();
+                    Some((name, value))
+                })
+                .collect(),
+            startup_timeout: section.parse("Browser:StartupTimeout", defaults.startup_timeout)?,
+            command_timeout: section.parse("Browser:CommandTimeout", defaults.command_timeout)?,
+            warm_up_on_startup: section
+                .flag("Browser:WarmUpOnStartup", defaults.warm_up_on_startup)?,
+            max_conversions_per_process: section.parse(
+                "Browser:MaxConversionsPerProcess",
+                defaults.max_conversions_per_process,
+            )?,
+            max_process_lifetime: section
+                .parse("Browser:MaxProcessLifetime", defaults.max_process_lifetime)?,
+            idle_timeout: section.parse("Browser:IdleTimeout", defaults.idle_timeout)?,
+            shutdown_timeout: section
+                .parse("Browser:ShutdownTimeout", defaults.shutdown_timeout)?,
+        })
+    }
+}
+
+impl ConcurrencyOptions {
+    fn from_section(section: &Section<'_>) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
+        Ok(Self {
+            max_concurrent_conversions: section.parse(
+                "Concurrency:MaxConcurrentConversions",
+                defaults.max_concurrent_conversions,
+            )?,
+            max_queue_length: section
+                .parse("Concurrency:MaxQueueLength", defaults.max_queue_length)?,
+            queue_timeout: section.parse("Concurrency:QueueTimeout", defaults.queue_timeout)?,
+        })
+    }
+}
+
+impl NetworkOptions {
+    fn from_section(section: &Section<'_>) -> Result<Self, ConfigError> {
+        let defaults = Self::default();
+        Ok(Self {
+            mode: section.choice(
+                "Network:Mode",
+                &[
+                    ("Unrestricted", NetworkMode::Unrestricted),
+                    ("Disabled", NetworkMode::Disabled),
+                    ("AllowList", NetworkMode::AllowList),
+                ],
+                defaults.mode,
+            )?,
+            allowed_origins: section.0.list(&Section::key("Network:AllowedOrigins")),
+            max_requests: section.parse("Network:MaxRequests", defaults.max_requests)?,
+            max_response_bytes: section
+                .parse("Network:MaxResponseBytes", defaults.max_response_bytes)?,
+            max_total_response_bytes: section.parse(
+                "Network:MaxTotalResponseBytes",
+                defaults.max_total_response_bytes,
+            )?,
+            request_timeout: section.parse("Network:RequestTimeout", defaults.request_timeout)?,
+        })
+    }
+}
+
+/// The engine's section of the configuration.
+struct Section<'a>(&'a Config);
+
+impl Section<'_> {
+    fn key(name: &str) -> String {
+        format!("{SECTION}:{name}")
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(&Self::key(name))
+    }
+
+    fn flag(&self, name: &str, default: bool) -> Result<bool, ConfigError> {
+        self.0.flag(&Self::key(name), default)
+    }
+
+    fn parse<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, ConfigError> {
+        self.0.parse_or(&Self::key(name), default)
+    }
+
+    /// An enum by name in any letter case, or by number, as .NET's binder reads it.
+    fn choice<T: Copy>(
+        &self,
+        name: &str,
+        choices: &[(&str, T)],
+        default: T,
+    ) -> Result<T, ConfigError> {
+        let Some(value) = self.get(name).filter(|value| !value.is_empty()) else {
+            return Ok(default);
+        };
+        let text = value.trim();
+        choices
+            .iter()
+            .enumerate()
+            .find(|(index, (choice, _))| {
+                choice.eq_ignore_ascii_case(text) || text.parse::<usize>().ok() == Some(*index)
+            })
+            .map(|(_, (_, choice))| *choice)
+            .ok_or_else(|| ConfigError::Value {
+                key: Self::key(name),
+                value: value.to_owned(),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(entries: &[(&str, &str)]) -> Config {
+        let mut config = Config::default();
+        for (key, value) in entries {
+            config.set(&format!("ReportsEngine:{key}"), value);
+        }
+        config
+    }
+
+    fn failures(options: &EngineOptions) -> Vec<String> {
+        match options.validate() {
+            Err(ConfigError::Invalid(failures)) => failures,
+            other => panic!("expected validation failures, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn options_bind_from_the_engine_section() {
+        let options = EngineOptions::from_config(&config(&[
+            ("Browser:Kind", "edge"),
+            ("Browser:ExecutablePath", "/usr/bin/chromium"),
+            ("Browser:Headless", "false"),
+            ("Browser:NoSandbox", "true"),
+            ("Browser:DisableDevShmUsage", "True"),
+            ("Browser:ExtraArguments:0", "--lang=es"),
+            ("Browser:StartupTimeout", "00:01:00"),
+            ("Browser:CommandTimeout", "00:00:05"),
+            ("Browser:WarmUpOnStartup", "true"),
+            ("Browser:MaxConversionsPerProcess", "250"),
+            ("Browser:MaxProcessLifetime", "00:20:00"),
+            ("Browser:IdleTimeout", "00:05:00"),
+            ("Browser:ShutdownTimeout", "00:00:03"),
+            (
+                "Browser:EnvironmentVariables:FONTCONFIG_PATH",
+                "/fonts/config",
+            ),
+            ("Concurrency:MaxConcurrentConversions", "6"),
+            ("Concurrency:MaxQueueLength", "12"),
+            ("Concurrency:QueueTimeout", "00:00:09"),
+            ("ConversionTimeout", "00:02:00"),
+            ("Network:Mode", "AllowList"),
+            ("Network:AllowedOrigins:0", "https://assets.example.test"),
+            ("Network:MaxRequests", "25"),
+        ]))
+        .unwrap();
+
+        let browser = &options.browser;
+        assert_eq!(browser.kind, BrowserKind::Edge);
+        assert_eq!(
+            browser.executable_path.as_deref(),
+            Some("/usr/bin/chromium".as_ref())
+        );
+        assert!(!browser.headless && browser.no_sandbox && browser.disable_dev_shm_usage);
+        assert_eq!(browser.extra_arguments, ["--lang=es"]);
+        assert_eq!(browser.startup_timeout, TimeSpan::from_secs(60));
+        assert_eq!(browser.command_timeout, TimeSpan::from_secs(5));
+        assert!(browser.warm_up_on_startup);
+        assert_eq!(browser.max_conversions_per_process, 250);
+        assert_eq!(browser.max_process_lifetime, TimeSpan::from_secs(1200));
+        assert_eq!(browser.idle_timeout, TimeSpan::from_secs(300));
+        assert_eq!(browser.shutdown_timeout, TimeSpan::from_secs(3));
+        assert_eq!(
+            browser.environment_variables["FONTCONFIG_PATH"],
+            "/fonts/config"
+        );
+        assert_eq!(options.concurrency.max_concurrent_conversions, 6);
+        assert_eq!(options.concurrency.max_queue_length, 12);
+        assert_eq!(options.concurrency.queue_timeout, TimeSpan::from_secs(9));
+        assert_eq!(options.conversion_timeout, TimeSpan::from_secs(120));
+        assert_eq!(options.network.mode, NetworkMode::AllowList);
+        assert_eq!(
+            options.network.allowed_origins,
+            ["https://assets.example.test"]
+        );
+        assert_eq!(options.network.max_requests, 25);
+    }
+
+    #[test]
+    fn defaults_are_valid_and_bounded() {
+        let options = EngineOptions::from_config(&Config::default()).unwrap();
+        assert!((2..=8).contains(&options.concurrency.max_concurrent_conversions));
+        assert_eq!(options.concurrency.max_queue_length, 100);
+        assert_eq!(options.concurrency.queue_timeout, TimeSpan::from_secs(30));
+        assert!(options.conversion_timeout.is_infinite());
+        assert_eq!(options.browser.max_conversions_per_process, 1000);
+        assert_eq!(
+            options.browser.max_process_lifetime,
+            TimeSpan::from_secs(3600)
+        );
+        assert!(options.browser.idle_timeout.is_infinite());
+        assert!(!options.browser.warm_up_on_startup);
+        assert_eq!(options.network.mode, NetworkMode::Disabled);
+    }
+
+    #[test]
+    fn every_invalid_option_is_reported() {
+        let mut options = EngineOptions::default();
+        options.concurrency.max_concurrent_conversions = 0;
+        options.concurrency.max_queue_length = -1;
+        options.browser.command_timeout = TimeSpan::ZERO;
+        options.conversion_timeout = TimeSpan::from_secs(-5);
+        assert_eq!(
+            failures(&options),
+            [
+                "ReportsEngine:Browser:CommandTimeout must be greater than zero.",
+                "ReportsEngine:ConversionTimeout must be greater than zero, or infinite (-00:00:00.001).",
+                "ReportsEngine:Concurrency:MaxConcurrentConversions must be at least 1.",
+                "ReportsEngine:Concurrency:MaxQueueLength must not be negative.",
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_network_policies_are_rejected() {
+        let mut options = EngineOptions::default();
+        options.network.mode = NetworkMode::AllowList;
+        options.network.max_requests = 0;
+        options.network.request_timeout = TimeSpan::ZERO;
+        assert_eq!(failures(&options).len(), 3);
+
+        let error = EngineOptions::from_config(&config(&[("Network:Mode", "Open")])).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Failed to convert configuration value 'Open' at 'ReportsEngine:Network:Mode'."
+        );
+    }
+}

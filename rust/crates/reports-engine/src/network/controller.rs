@@ -1,0 +1,205 @@
+use std::{borrow::Cow, sync::Arc};
+
+use bytes::Bytes;
+use serde::Deserialize;
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use url::Url;
+
+use super::{broker::AssetBroker, policy::AssetPolicy, proxy::DenyProxy};
+use crate::{
+    NetworkOptions,
+    devtools::{Reply, Session},
+    error::EngineError,
+};
+
+/// Enforces the network policy on one page: supplies approved assets itself and fails the conversion
+/// on every other request.
+///
+/// Requests are judged on the connection's reader, before the next message from the browser is
+/// handled, so a document cannot finish loading ahead of its own violation. Only the I/O an approved
+/// asset needs happens in a task.
+pub(crate) struct NetworkController {
+    proxy: DenyProxy,
+    stop: DropGuard,
+    task: JoinHandle<()>,
+}
+
+/// What is left to do for a request that was not denied.
+enum Work {
+    /// The request was told to continue; make sure the browser accepts that.
+    Continued(Reply),
+    Fetch {
+        request_id: String,
+        url: Url,
+        method: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct RequestPaused<'a> {
+    #[serde(rename = "requestId", borrow)]
+    request_id: Cow<'a, str>,
+    #[serde(borrow)]
+    request: Request<'a>,
+    #[serde(rename = "resourceType", borrow)]
+    resource_type: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct Request<'a> {
+    #[serde(borrow)]
+    url: Cow<'a, str>,
+    #[serde(borrow)]
+    method: Cow<'a, str>,
+}
+
+impl NetworkController {
+    pub(crate) fn start(session: &Session, options: &NetworkOptions, proxy: DenyProxy) -> Self {
+        let policy = Arc::new(AssetPolicy::new(options));
+        let broker = Arc::new(AssetBroker::new(options.clone(), policy));
+        let (sender, work) = mpsc::unbounded_channel();
+        let judge = Arc::clone(&broker);
+        session.subscribe(move |session, method, parameters| {
+            match method {
+                // Some Chromium versions reject these before they contact the proxy. The attempt
+                // still breaks the policy.
+                "Page.windowOpen" | "Network.webSocketCreated" | "Network.webTransportCreated" => {
+                    session.fail(&EngineError::PolicyDenied);
+                }
+                "Fetch.requestPaused" => match judge_request(session, &judge, parameters)? {
+                    // Fails once the page is being disposed, and the request with it.
+                    Some(work) => drop(sender.send(work)),
+                    None => session.fail(&EngineError::PolicyDenied),
+                },
+                _ => {}
+            }
+            Ok(())
+        });
+        proxy.guard(session);
+
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(session.clone(), broker, work, stop.clone()));
+        Self {
+            proxy,
+            stop: stop.drop_guard(),
+            task,
+        }
+    }
+
+    /// Turns interception on. No content may load if this fails.
+    pub(crate) async fn enable(&self, session: &Session) -> Result<(), EngineError> {
+        // Fetch.enable without patterns pauses every request.
+        for method in ["Page.enable", "Network.enable", "Fetch.enable"] {
+            session.send(session.message(method)).await?;
+        }
+        Ok(())
+    }
+
+    /// Cancels the fetches under way and stops the proxy.
+    pub(crate) async fn dispose(self) {
+        drop(self.stop);
+        let _ = self.task.await;
+        self.proxy.dispose().await;
+    }
+}
+
+/// `None` denies the request.
+fn judge_request(
+    session: &Session,
+    broker: &AssetBroker,
+    parameters: &Bytes,
+) -> Result<Option<Work>, EngineError> {
+    let paused: RequestPaused<'_> = serde_json::from_slice(parameters)
+        .map_err(|error| EngineError::Unexpected(error.to_string()))?;
+    let url = paused.request.url.as_ref();
+    // Before parsing, which would copy a data URI of any size.
+    let is_local = ["data:", "blob:"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    if is_local || url == "about:blank" {
+        let resume = session
+            .message("Fetch.continueRequest")
+            .string("requestId", &paused.request_id);
+        return Ok(session.start(resume).ok().map(Work::Continued));
+    }
+
+    // Never load an external document: that would allow frame navigation and turn the service into a
+    // URL-to-PDF API.
+    let method = paused.request.method;
+    Ok(Url::parse(url)
+        .ok()
+        .filter(|url| {
+            paused.resource_type.as_deref() != Some("Document") && broker.may_fetch(url, &method)
+        })
+        .map(|url| Work::Fetch {
+            request_id: paused.request_id.into_owned(),
+            url,
+            method: method.into_owned(),
+        }))
+}
+
+async fn serve(
+    session: Session,
+    broker: Arc<AssetBroker>,
+    mut work: mpsc::UnboundedReceiver<Work>,
+    stop: CancellationToken,
+) {
+    // Dropping the set, when the page is disposed, cancels what is under way.
+    let mut running = JoinSet::new();
+    let serve = async {
+        loop {
+            tokio::select! {
+                next = work.recv() => match next {
+                    Some(work) => {
+                        running.spawn(finish(session.clone(), Arc::clone(&broker), work));
+                    }
+                    None => return,
+                },
+                Some(_) = running.join_next() => {}
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {}
+        () = serve => {}
+    }
+}
+
+/// Finishes a request; whatever goes wrong denies it. The URL is never logged: it may hold a secret.
+async fn finish(session: Session, broker: Arc<AssetBroker>, work: Work) {
+    let finished = match work {
+        Work::Continued(reply) => reply.wait().await.is_ok(),
+        Work::Fetch {
+            request_id,
+            url,
+            method,
+        } => match broker.fetch(url, &method).await {
+            Err(_) => false,
+            Ok(asset) => {
+                // Only headers the engine controls cross over: no cookies, no authentication
+                // challenges, nothing arbitrary from upstream.
+                let headers = format!(
+                    "Content-Type: {}\0Cache-Control: no-store\0Access-Control-Allow-Origin: *",
+                    asset.content_type
+                );
+                let fulfill = session
+                    .message("Fetch.fulfillRequest")
+                    .string("requestId", &request_id)
+                    .int("responseCode", 200)
+                    .base64("body", &asset.body)
+                    .base64("binaryResponseHeaders", headers.as_bytes());
+                session.send(fulfill).await.is_ok()
+            }
+        },
+    };
+    if !finished {
+        // Does nothing if the session has ended for another reason.
+        session.fail(&EngineError::PolicyDenied);
+    }
+}

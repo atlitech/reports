@@ -1,0 +1,747 @@
+use std::{
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    time::Duration,
+};
+
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use reports_core::TimeSpan;
+use tokio::{
+    runtime::Handle,
+    sync::Notify,
+    task::JoinHandle,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::{Instrument, Span};
+
+use super::BrowserInstance;
+use crate::{
+    EngineOptions,
+    error::EngineError,
+    options::Tuning,
+    page::IsolatedPage,
+    telemetry::{self, Metrics, TELEMETRY_NAME, category::BROWSER_MANAGER, engine_span},
+};
+
+/// Owns the engine's long-lived browser: starts it on first use, replaces it when it crashes,
+/// recycles it after a number of conversions or an age, and shuts it down cleanly.
+///
+/// Every conversion holds a lease on the browser it runs in. A retired browser takes no new leases
+/// and closes when its last one ends, so running conversions finish undisturbed while new ones go to
+/// its replacement. One browser launches at a time, and everyone who needs it waits for that launch.
+///
+/// A failed launch is remembered for the health check until one succeeds, and starts a retry loop:
+/// an engine whose readiness probe fails would otherwise get no conversions, and so no launch, ever
+/// again.
+pub(crate) struct BrowserManager {
+    options: Arc<EngineOptions>,
+    tuning: Tuning,
+    metrics: Arc<Metrics>,
+    /// Never held across an await.
+    state: Mutex<State>,
+    /// Stops launches; cancelled once shutdown has drained.
+    stopping: CancellationToken,
+    /// Stops the retry loop; cancelled as soon as shutdown starts.
+    retry_stopping: CancellationToken,
+    /// Notified when a lease ends.
+    released: Notify,
+    /// The browsers being closed.
+    closing: TaskTracker,
+    /// Where work continues that a lease's `Drop` starts, on whatever thread that runs.
+    runtime: OnceLock<Handle>,
+}
+
+#[derive(Default)]
+struct State {
+    generation: u32,
+    /// The browser new conversions go to.
+    current: Option<Entry>,
+    /// Browsers that only finish what they are doing.
+    retired: Vec<Entry>,
+    launch: Option<Launch>,
+    retrying: Option<JoinHandle<()>>,
+    failure: Option<LaunchFailure>,
+    failed_launches: u32,
+    idle_since: Option<Instant>,
+    idle_timer: Option<JoinHandle<()>>,
+    shutdown: Option<Shared<BoxFuture<'static, ()>>>,
+}
+
+struct Entry {
+    browser: Arc<BrowserInstance>,
+    conversions_started: i32,
+    in_flight: usize,
+}
+
+type Launch = Shared<BoxFuture<'static, Result<(), EngineError>>>;
+
+/// Why the most recent launch failed.
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchFailure {
+    /// Without the engine's own remedy for a missing sandbox, which the health check adds.
+    pub(crate) reason: String,
+    pub(crate) sandbox_unavailable: bool,
+}
+
+/// What the engine knows about its browser right now, for the health check.
+#[derive(Debug)]
+pub(crate) struct BrowserStatus {
+    pub(crate) shutting_down: bool,
+    /// The generation and process ID of the browser new conversions go to.
+    pub(crate) running: Option<(u32, u32)>,
+    pub(crate) failure: Option<LaunchFailure>,
+    pub(crate) failed_launches: u32,
+    pub(crate) retrying: bool,
+}
+
+/// Why a browser is replaced although it works.
+#[derive(Clone, Copy)]
+enum Recycle {
+    MaxLifetime,
+    MaxConversions,
+}
+
+/// What the current browser can do for a conversion that asks for it.
+enum Offer {
+    Lease,
+    /// The lease is the browser's last.
+    LastLease,
+    Expired,
+    Dead,
+}
+
+impl BrowserManager {
+    pub(crate) fn new(
+        options: Arc<EngineOptions>,
+        tuning: Tuning,
+        metrics: Arc<Metrics>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            options,
+            tuning,
+            metrics,
+            state: Mutex::default(),
+            stopping: CancellationToken::new(),
+            retry_stopping: CancellationToken::new(),
+            released: Notify::new(),
+            closing: TaskTracker::new(),
+            runtime: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn status(&self) -> BrowserStatus {
+        let state = self.lock();
+        BrowserStatus {
+            shutting_down: state.shutdown.is_some(),
+            running: state
+                .current
+                .as_ref()
+                .filter(|entry| entry.browser.is_alive())
+                .map(|entry| (entry.browser.generation(), entry.browser.process_id())),
+            failure: state.failure.clone(),
+            failed_launches: state.failed_launches,
+            retrying: state.retrying.is_some(),
+        }
+    }
+
+    /// Opens a page for one conversion, starting a browser first if none is running.
+    pub(crate) async fn open_page(
+        self: &Arc<Self>,
+    ) -> Result<(IsolatedPage, BrowserLease), EngineError> {
+        // A browser can die between the lease and the page. No conversion work has started then, so
+        // trying once more on a fresh browser is safe.
+        let mut retried = false;
+        loop {
+            let lease = self.acquire(true).await?;
+            Span::current().record(
+                "atli.reports.browser.generation",
+                i64::from(lease.browser.generation()),
+            );
+            match lease.browser.create_page().await {
+                Ok(page) => return Ok((page, lease)),
+                Err(error)
+                    if !retried && error.is_browser_unavailable() && !lease.browser.is_alive() =>
+                {
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Starts the browser now, if it is not running yet.
+    pub(crate) async fn warm_up(self: &Arc<Self>) -> Result<(), EngineError> {
+        self.acquire(false).await.map(drop)
+    }
+
+    /// Stops accepting conversions, waits for running ones, then closes every browser. Later calls
+    /// wait for the first, which runs to its end even if its caller goes away.
+    pub(crate) async fn shut_down(self: &Arc<Self>) {
+        let shutdown = {
+            let mut state = self.lock();
+            state
+                .shutdown
+                .get_or_insert_with(|| {
+                    let task = tokio::spawn(Arc::clone(self).shut_down_core());
+                    async move { drop(task.await) }.boxed().shared()
+                })
+                .clone()
+        };
+        shutdown.await;
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        count_conversion: bool,
+    ) -> Result<BrowserLease, EngineError> {
+        self.runtime.get_or_init(Handle::current);
+        let mut deaths = 0;
+        loop {
+            let (step, recycled) = self.try_acquire(count_conversion, &mut deaths);
+            if let Some((generation, reason)) = recycled {
+                self.report_recycling(generation, reason);
+            }
+            match step? {
+                Ok(lease) => return Ok(lease),
+                Err(launch) => launch.await?,
+            }
+        }
+    }
+
+    /// Leases the current browser, or returns the launch to wait for. Also returns the browser this
+    /// recycled, if any.
+    #[expect(
+        clippy::type_complexity,
+        reason = "one caller, which takes it apart at once"
+    )]
+    fn try_acquire(
+        self: &Arc<Self>,
+        count_conversion: bool,
+        deaths: &mut u32,
+    ) -> (
+        Result<Result<BrowserLease, Launch>, EngineError>,
+        Option<(u32, Recycle)>,
+    ) {
+        let mut state = self.lock();
+        if state.shutdown.is_some() {
+            return (Err(EngineError::SHUTTING_DOWN), None);
+        }
+        let mut recycled = None;
+        if let Some(entry) = &mut state.current {
+            let browser = Arc::clone(&entry.browser);
+            let generation = browser.generation();
+            let offer = self.offer(entry, count_conversion);
+            if matches!(offer, Offer::Lease | Offer::LastLease) {
+                entry.in_flight += 1;
+                if matches!(offer, Offer::LastLease) {
+                    // Retire it now, so its replacement launches while its last work drains.
+                    recycled = Some((generation, Recycle::MaxConversions));
+                    self.retire_current(&mut state);
+                    if state.launch.is_none() {
+                        // Nobody waits for this launch yet, so it traces on its own.
+                        state.launch = Some(self.launch(&mut state.generation, Span::none()));
+                    }
+                }
+                let lease = BrowserLease {
+                    manager: Arc::clone(self),
+                    browser,
+                };
+                return (Ok(Ok(lease)), recycled);
+            }
+
+            self.retire_current(&mut state);
+            if matches!(offer, Offer::Expired) {
+                recycled = Some((generation, Recycle::MaxLifetime));
+            } else {
+                *deaths += 1;
+                if *deaths == 2 {
+                    let error = EngineError::unavailable(
+                        "The browser keeps exiting right after it starts.",
+                    );
+                    return (Err(error), None);
+                }
+            }
+        }
+
+        let State {
+            launch, generation, ..
+        } = &mut *state;
+        let launch = launch
+            .get_or_insert_with(|| self.launch(generation, Span::current()))
+            .clone();
+        (Ok(Err(launch)), recycled)
+    }
+
+    fn offer(&self, entry: &mut Entry, count_conversion: bool) -> Offer {
+        let options = &self.options.browser;
+        if !entry.browser.is_alive() {
+            return Offer::Dead;
+        }
+        if options
+            .max_process_lifetime
+            .limit()
+            .is_some_and(|lifetime| entry.browser.started().elapsed() >= lifetime)
+        {
+            return Offer::Expired;
+        }
+        if count_conversion {
+            entry.conversions_started += 1;
+            let max = options.max_conversions_per_process;
+            if max > 0 && entry.conversions_started >= max {
+                return Offer::LastLease;
+            }
+        }
+        Offer::Lease
+    }
+
+    fn report_recycling(&self, generation: u32, reason: Recycle) {
+        let (reason, description) = match reason {
+            Recycle::MaxLifetime => ("max_lifetime", "it reached its maximum lifetime"),
+            Recycle::MaxConversions => (
+                "max_conversions",
+                "it served its maximum number of conversions",
+            ),
+        };
+        tracing::info!(
+            target: BROWSER_MANAGER,
+            event_id = 302,
+            "Recycling browser {generation} because {description}"
+        );
+        tracing::info!(
+            target: TELEMETRY_NAME,
+            {
+                "atli.reports.browser.generation" = i64::from(generation),
+                "atli.reports.browser.recycle.reason" = reason,
+            },
+            "atli.reports.browser.recycle"
+        );
+        self.metrics.browser_recycled();
+    }
+
+    /// Takes the current browser out of service; it closes once nothing runs on it.
+    fn retire_current(self: &Arc<Self>, state: &mut State) {
+        if let Some(entry) = state.current.take() {
+            if entry.in_flight == 0 {
+                self.close(entry.browser);
+            } else {
+                state.retired.push(entry);
+            }
+        }
+    }
+
+    fn release(self: &Arc<Self>, generation: u32) {
+        let mut state = self.lock();
+        let is = |entry: &Entry| entry.browser.generation() == generation;
+        if let Some(entry) = state.current.as_mut().filter(|entry| is(entry)) {
+            entry.in_flight -= 1;
+            if entry.in_flight == 0 {
+                self.schedule_idle_close(&mut state);
+            }
+        } else if let Some(index) = state.retired.iter().position(is) {
+            state.retired[index].in_flight -= 1;
+            if state.retired[index].in_flight == 0 {
+                let entry = state.retired.swap_remove(index);
+                self.close(entry.browser);
+            }
+        }
+        // A browser that crashed is in neither place: it has been closed already.
+        drop(state);
+        self.released.notify_waiters();
+    }
+
+    fn schedule_idle_close(self: &Arc<Self>, state: &mut State) {
+        let Some(idle_timeout) = self.options.browser.idle_timeout.limit() else {
+            return;
+        };
+        if state.shutdown.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        state.idle_since = Some(now);
+        // The timer that is already running looks at `idle_since` when it fires.
+        if state.idle_timer.is_none() {
+            let timer = close_when_idle(Arc::downgrade(self), now, idle_timeout);
+            state.idle_timer = self.runtime.get().map(|runtime| runtime.spawn(timer));
+        }
+    }
+
+    /// Closes the current browser if it has been idle for long enough. Otherwise returns when to look
+    /// again, or `None` if the next release starts a new idle period.
+    fn close_if_idle(self: &Arc<Self>, idle_timeout: Duration) -> Option<Instant> {
+        let mut state = self.lock();
+        let idle_until = state.idle_since.map(|since| since + idle_timeout);
+        let idle = state
+            .current
+            .as_ref()
+            .filter(|entry| entry.in_flight == 0)
+            .map(|entry| entry.browser.generation());
+        if let (Some(_), Some(until)) = (idle, idle_until)
+            && state.shutdown.is_none()
+            && until > Instant::now()
+        {
+            return Some(until);
+        }
+        state.idle_timer = None;
+        let generation = idle.filter(|_| state.shutdown.is_none())?;
+        self.retire_current(&mut state);
+        drop(state);
+        tracing::info!(
+            target: BROWSER_MANAGER,
+            event_id = 308,
+            "Closing browser {generation}: no conversions for {}",
+            self.options.browser.idle_timeout
+        );
+        None
+    }
+
+    /// Starts launching a browser in a task, so that nobody who waits for it can interrupt it.
+    fn launch(self: &Arc<Self>, last_generation: &mut u32, parent: Span) -> Launch {
+        *last_generation += 1;
+        let manager = Arc::clone(self);
+        let task = self
+            .runtime
+            .get_or_init(Handle::current)
+            .spawn(manager.launch_core(*last_generation, parent));
+        async move {
+            task.await
+                .unwrap_or_else(|error| Err(EngineError::Unexpected(error.to_string())))
+        }
+        .boxed()
+        .shared()
+    }
+
+    async fn launch_core(
+        self: Arc<Self>,
+        generation: u32,
+        parent: Span,
+    ) -> Result<(), EngineError> {
+        // Taking the lock also waits until the caller has stored this launch.
+        let attempt = self.lock().failed_launches + 1;
+        // A child of the conversion whose page needed the browser; a trace of its own otherwise.
+        let span = engine_span!(
+            parent: parent.id(),
+            "atli.reports.browser.launch",
+            "error.type" = tracing::field::Empty,
+            atli.reports.browser.generation = i64::from(generation),
+            atli.reports.browser.launch.attempt = i64::from(attempt),
+            atli.reports.browser.pid = tracing::field::Empty,
+        );
+        drop(parent);
+
+        let launched =
+            BrowserInstance::launch(&self.options, self.tuning, generation, &self.stopping)
+                .instrument(span.clone())
+                .await;
+        match launched {
+            Ok(browser) => {
+                span.record("atli.reports.browser.pid", i64::from(browser.process_id()));
+                self.launched(Arc::new(browser), &span)
+            }
+            Err(error) => {
+                fail_launch(&span, &error);
+                telemetry::exception(&span, &error);
+                tracing::error!(
+                    target: BROWSER_MANAGER,
+                    parent: &span,
+                    event_id = 301,
+                    exception = %error,
+                    "Browser {generation} failed to start (attempt {attempt})"
+                );
+                Err(self.launch_failed(error))
+            }
+        }
+    }
+
+    fn launched(
+        self: &Arc<Self>,
+        browser: Arc<BrowserInstance>,
+        span: &Span,
+    ) -> Result<(), EngineError> {
+        let generation = browser.generation();
+        let failed_launches = {
+            let mut state = self.lock();
+            state.launch = None;
+            if state.shutdown.is_some() {
+                self.close(browser);
+                drop(state);
+                fail_launch(span, &EngineError::SHUTTING_DOWN);
+                return Err(EngineError::SHUTTING_DOWN);
+            }
+            let terminated = browser.terminated();
+            let manager = Arc::downgrade(self);
+            tokio::spawn(async move {
+                terminated.await;
+                if let Some(manager) = manager.upgrade() {
+                    manager.terminated(generation);
+                }
+            });
+            state.current = Some(Entry {
+                browser,
+                conversions_started: 0,
+                in_flight: 0,
+            });
+            state.failure = None;
+            std::mem::take(&mut state.failed_launches)
+        };
+        self.metrics.browser_launched();
+        if failed_launches > 0 {
+            tracing::info!(
+                target: BROWSER_MANAGER,
+                parent: span,
+                event_id = 310,
+                "Browser {generation} started after {failed_launches} failed launch(es); the engine can convert again"
+            );
+        }
+        Ok(())
+    }
+
+    /// Remembers the failure and returns what those who waited for the launch are told.
+    fn launch_failed(self: &Arc<Self>, error: EngineError) -> EngineError {
+        let canceled = matches!(error, EngineError::Canceled);
+        let failure = match error {
+            EngineError::Canceled => EngineError::SHUTTING_DOWN,
+            error if error.is_browser_unavailable() => error,
+            error => EngineError::unavailable(format!("The browser could not be started: {error}")),
+        };
+        let mut state = self.lock();
+        state.launch = None;
+        // A launch that shutdown cancelled says nothing about whether the browser can start.
+        if state.shutdown.is_none() && !canceled {
+            state.failed_launches += 1;
+            state.failure = Some(match &failure {
+                EngineError::SandboxUnavailable { detail } => LaunchFailure {
+                    reason: detail.clone(),
+                    sandbox_unavailable: true,
+                },
+                failure => LaunchFailure {
+                    reason: failure.to_string(),
+                    sandbox_unavailable: false,
+                },
+            });
+            if state.retrying.is_none() {
+                state.retrying = Some(tokio::spawn(Arc::clone(self).retry_launch()));
+            }
+        }
+        failure
+    }
+
+    /// Retries a failed launch until one succeeds, this loop's or a conversion's, or shutdown starts.
+    async fn retry_launch(self: Arc<Self>) {
+        let stopping = self.retry_stopping.clone();
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => self.lock().retrying = None,
+            () = self.retry_launch_core() => {}
+        }
+    }
+
+    async fn retry_launch_core(self: &Arc<Self>) {
+        let first_delay = self.tuning.launch_retry_delay;
+        let mut delay = first_delay;
+        while let Some(attempt) = self.next_retry() {
+            tracing::info!(
+                target: BROWSER_MANAGER,
+                event_id = 309,
+                "Retrying the browser launch in {delay} (attempt {attempt})"
+            );
+            sleep(delay.limit().unwrap_or(Duration::MAX)).await;
+            // A conversion may have launched the browser in the meantime.
+            if self.next_retry().is_none() {
+                return;
+            }
+            // Leased like warm-up: a launch already under way is waited for, not duplicated. A
+            // launch that fails has logged and traced why.
+            delay = match self.warm_up().await {
+                Ok(()) => first_delay,
+                Err(_) => TimeSpan::from_ticks(
+                    (delay.ticks() * 2).min(self.tuning.max_launch_retry_delay.ticks()),
+                ),
+            };
+        }
+    }
+
+    /// The number of the next attempt, or `None` when retrying is over. The loop ends in the same
+    /// lock that decides it, so a launch that fails afterwards starts a new one.
+    fn next_retry(&self) -> Option<u32> {
+        let mut state = self.lock();
+        if state.shutdown.is_none() && state.failure.is_some() {
+            return Some(state.failed_launches + 1);
+        }
+        state.retrying = None;
+        None
+    }
+
+    /// Cleans up after a browser that exited or disconnected on its own.
+    fn terminated(self: &Arc<Self>, generation: u32) {
+        let browser = {
+            let mut state = self.lock();
+            let is = |entry: &Entry| entry.browser.generation() == generation;
+            let entry = match state.retired.iter().position(is) {
+                Some(index) => Some(state.retired.swap_remove(index)),
+                None => state.current.take_if(|entry| is(entry)),
+            };
+            // Otherwise the engine closed it.
+            let Some(entry) = entry else { return };
+            // Conversions still running on it fail on their own as the connection closes. Kill
+            // whatever is left of the process right away.
+            self.close(Arc::clone(&entry.browser));
+            entry.browser
+        };
+        tracing::warn!(
+            target: BROWSER_MANAGER,
+            event_id = 303,
+            "Browser {generation} (process {}) exited or disconnected unexpectedly; the next conversion starts a new one",
+            browser.process_id()
+        );
+        self.metrics.browser_crashed();
+        self.released.notify_waiters();
+    }
+
+    /// Closes a browser that is in neither `current` nor `retired` any more.
+    fn close(&self, browser: Arc<BrowserInstance>) {
+        let Some(runtime) = self.runtime.get() else {
+            return;
+        };
+        let (generation, process_id) = (browser.generation(), browser.process_id());
+        let disposed = runtime.spawn(async move { browser.dispose().await });
+        self.closing.spawn_on(
+            async move {
+                match disposed.await {
+                    Ok(()) => tracing::info!(
+                        target: BROWSER_MANAGER,
+                        event_id = 304,
+                        "Browser {generation} (process {process_id}) closed"
+                    ),
+                    Err(error) => tracing::warn!(
+                        target: BROWSER_MANAGER,
+                        event_id = 305,
+                        exception = %error,
+                        "Closing browser {generation} failed"
+                    ),
+                }
+            },
+            runtime,
+        );
+    }
+
+    async fn shut_down_core(self: Arc<Self>) {
+        // Nothing may start a browser from now on.
+        self.retry_stopping.cancel();
+        let retrying = self.lock().retrying.take();
+        if let Some(retrying) = retrying {
+            drop(retrying.await);
+        }
+
+        let drain = self.options.browser.shutdown_timeout.limit();
+        if timeout(drain.unwrap_or(Duration::MAX), self.drained())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                target: BROWSER_MANAGER,
+                event_id = 306,
+                "Shutdown stopped waiting for {} running conversion(s); closing the browser",
+                self.lock().in_flight()
+            );
+        }
+
+        self.stopping.cancel();
+        let launch = {
+            let mut state = self.lock();
+            if let Some(timer) = state.idle_timer.take() {
+                timer.abort();
+            }
+            state.launch.clone()
+        };
+        if let Some(launch) = launch {
+            // A launch that finishes now closes its own browser, because shutdown has started.
+            let _ = launch.await;
+        }
+
+        {
+            let mut state = self.lock();
+            let current = state.current.take();
+            for entry in state.retired.drain(..).chain(current) {
+                self.close(entry.browser);
+            }
+        }
+        self.closing.close();
+        self.closing.wait().await;
+    }
+
+    /// Completes when no conversion holds a browser.
+    async fn drained(&self) {
+        loop {
+            let mut released = std::pin::pin!(self.released.notified());
+            released.as_mut().enable();
+            if self.lock().in_flight() == 0 {
+                return;
+            }
+            released.await;
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn in_flight(&self) -> usize {
+        self.current
+            .iter()
+            .chain(&self.retired)
+            .map(|entry| entry.in_flight)
+            .sum()
+    }
+}
+
+fn fail_launch(span: &Span, error: &EngineError) {
+    span.record("error.type", error.type_name());
+    telemetry::failed(span, &error.to_string());
+}
+
+async fn close_when_idle(manager: Weak<BrowserManager>, since: Instant, idle_timeout: Duration) {
+    let mut look_at = Some(since + idle_timeout);
+    while let Some(at) = look_at {
+        sleep_until(at).await;
+        look_at = manager
+            .upgrade()
+            .and_then(|manager| manager.close_if_idle(idle_timeout));
+    }
+}
+
+/// A conversion's hold on the browser it runs in; dropping it releases it.
+pub(crate) struct BrowserLease {
+    manager: Arc<BrowserManager>,
+    browser: Arc<BrowserInstance>,
+}
+
+impl Drop for BrowserLease {
+    fn drop(&mut self) {
+        self.manager.release(self.browser.generation());
+    }
+}
+
+#[cfg(test)]
+impl BrowserManager {
+    pub(crate) fn current(&self) -> Option<Arc<BrowserInstance>> {
+        let state = self.lock();
+        state
+            .current
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.browser))
+    }
+
+    /// The number of browsers launched so far.
+    pub(crate) fn launches(&self) -> u32 {
+        self.lock().generation
+    }
+
+    pub(crate) fn leases(&self) -> usize {
+        self.lock().in_flight()
+    }
+}
