@@ -54,16 +54,21 @@ internal abstract class BenchmarkTarget(
     name.ToLowerInvariant() switch
     {
       "atli" => new AtliTarget(port),
+      // The variants of rust/EXPERIMENT.md. They take Atli's request; atli-b is atli's own image
+      // under a second name, the A/A control.
+      "atli-b" or "atli-jit" or "rust" => new AtliTarget(port, name.ToLowerInvariant()),
       "gotenberg" => new GotenbergTarget(port),
-      _ => throw new ArgumentException($"Unknown target '{name}'. Known targets: atli, gotenberg."),
+      _ => throw new ArgumentException(
+        $"Unknown target '{name}'. Known targets: atli, gotenberg, atli-b, atli-jit, rust."
+      ),
     };
 }
 
 /// <summary>
 /// Atli.Reports.Server: <c>POST /convert</c> with a JSON body.
 /// </summary>
-internal sealed class AtliTarget(int port)
-  : BenchmarkTarget("atli", "atli", new Uri($"http://localhost:{port}/"), "health/ready")
+internal sealed class AtliTarget(int port, string name = "atli")
+  : BenchmarkTarget(name, name, new Uri($"http://localhost:{port}/"), "health/ready")
 {
   // The image points the engine at its browser through this variable, so the version always comes
   // from the browser the server actually runs.

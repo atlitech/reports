@@ -8,10 +8,14 @@ namespace Atli.Reports.Benchmarks.Load.Infrastructure;
 /// <param name="CpuUsageMicroseconds">Total CPU time the container has used (<c>cpu.stat usage_usec</c>).</param>
 /// <param name="MemoryPeakBytes">Peak memory charged to the container, page cache included (<c>memory.peak</c>).</param>
 /// <param name="OomKills">Processes the kernel OOM killer has killed in the container (<c>memory.events oom_kill</c>).</param>
+/// <param name="ServerCpuTicks">CPU time of the server process alone, without its browser, in 1/100 s.</param>
+/// <param name="ServerPeakRssKilobytes">The server process's highest resident memory (<c>VmHWM</c>).</param>
 internal sealed record CgroupCounters(
   long? CpuUsageMicroseconds,
   long? MemoryPeakBytes,
-  int? OomKills
+  int? OomKills,
+  long? ServerCpuTicks = null,
+  long? ServerPeakRssKilobytes = null
 );
 
 /// <summary>
@@ -32,7 +36,19 @@ internal sealed class DockerHost(
   /// The compose profiles that hold the targets. Every command names them all, so <c>ps</c> and
   /// <c>down</c> see every target; <c>up</c> still starts only the service it names.
   /// </summary>
-  private static readonly string[] Profiles = ["--profile", "atli", "--profile", "gotenberg"];
+  private static readonly string[] Profiles =
+  [
+    "--profile",
+    "atli",
+    "--profile",
+    "gotenberg",
+    "--profile",
+    "atli-b",
+    "--profile",
+    "atli-jit",
+    "--profile",
+    "rust",
+  ];
 
   public string ProjectName => projectName;
 
@@ -85,7 +101,12 @@ internal sealed class DockerHost(
       container,
       "echo cpu $(grep '^usage_usec' /sys/fs/cgroup/cpu.stat 2>/dev/null | cut -d' ' -f2); "
         + "echo peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null); "
-        + "echo oom $(grep '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2)"
+        + "echo oom $(grep '^oom_kill ' /sys/fs/cgroup/memory.events 2>/dev/null | cut -d' ' -f2); "
+        // The server is init's first child; later ones are orphans of the browser that init adopted.
+        + "server=$(grep -l '^PPid:[[:space:]]*1$' /proc/[0-9]*/status 2>/dev/null | cut -d/ -f3 | sort -n | head -n 1); "
+        + "if [ -n \"$server\" ]; then "
+        + "echo ticks $(( $(sed 's/.*) //' /proc/$server/stat | cut -d' ' -f12,13 | tr ' ' '+') )); "
+        + "echo rss $(grep '^VmHWM' /proc/$server/status | tr -cd '0-9'); fi"
     );
     if (output is null)
     {
@@ -95,6 +116,8 @@ internal sealed class DockerHost(
     long? cpu = null;
     long? peak = null;
     int? oom = null;
+    long? serverTicks = null;
+    long? serverRss = null;
     foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
     {
       var parts = line.Split(' ', 2, StringSplitOptions.TrimEntries);
@@ -114,10 +137,16 @@ internal sealed class DockerHost(
         case "oom":
           oom = (int)value;
           break;
+        case "ticks":
+          serverTicks = value;
+          break;
+        case "rss":
+          serverRss = value;
+          break;
       }
     }
 
-    return new CgroupCounters(cpu, peak, oom);
+    return new CgroupCounters(cpu, peak, oom, serverTicks, serverRss);
   }
 
   public static async Task<ContainerState?> InspectStateAsync(string container)

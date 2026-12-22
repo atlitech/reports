@@ -10,7 +10,7 @@ const string Usage = """
   Commands:
     run [options]                 Start each target in Docker, drive it, write results.
       --mode <label>              Label recorded in the results (quick, full, custom).
-      --targets atli,gotenberg    Targets to measure.
+      --targets atli,gotenberg    Targets to measure; also atli-b, atli-jit, rust (rust/EXPERIMENT.md).
       --fixtures a,b              Fixtures: invoice, long-table, chart, assets.
       --concurrency 1,4,16,64     Closed-loop worker counts.
       --warmup <s> --duration <s> Warm-up and measured window per cell.
@@ -18,6 +18,7 @@ const string Usage = """
       --keep-going                Measure higher concurrency levels even after a level produced no PDF.
       --cpus <n> --memory <size>  Limits for each target container (compose cpus/mem_limit).
       --atli-image <ref> --gotenberg-image <ref>
+      --atli-jit-image <ref> --rust-image <ref>
       --atli-port <n> --gotenberg-port <n>
       --compose-file <path> --project-name <name>
       --out <dir> --name <base>   Results directory and file base name.
