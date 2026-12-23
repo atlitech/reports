@@ -7,7 +7,7 @@ use std::{path::Path, process::Command, time::Duration};
 use reports_core::{
     ConversionErrorKind as Kind, HealthStatus, PageOrientation, PaperSize, PdfOptions, TimeSpan,
 };
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use super::support::{
@@ -22,13 +22,14 @@ use crate::{
     options::MemoryLimits,
 };
 
-async fn chrome() -> Option<MutexGuard<'static, ()>> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+async fn chrome() -> Option<SemaphorePermit<'static>> {
+    // More would be slow enough to look like failures.
+    static TWO_AT_A_TIME: Semaphore = Semaphore::const_new(2);
     if find(BrowserKind::Chrome).is_none() {
         eprintln!("SKIPPED: no Chrome or Chromium is installed.");
         return None;
     }
-    Some(ONE_AT_A_TIME.lock().await)
+    TWO_AT_A_TIME.acquire().await.ok()
 }
 
 macro_rules! need_chrome {
