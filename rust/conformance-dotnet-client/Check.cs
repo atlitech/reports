@@ -118,6 +118,9 @@ await using (Client hasty = new(server, $"hasty.{Secret}"))
 await using (Client app = new(server, $"app.{Secret}"))
 await using (Client impatient = new(server, $"app.{Secret}", retries: 0))
 {
+  // The request that ran out of time has its answer before its page is closed. Only then is the slot free: without this
+  // the next document could be refused, and come back after the one that is to find the server busy.
+  await app.ConvertAsync(Html);
   var holder = app.ConvertAsync(Html, endless);
   await Task.Delay(300);
   Expect(

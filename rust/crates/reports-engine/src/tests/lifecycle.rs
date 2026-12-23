@@ -521,8 +521,8 @@ async fn an_unused_browser_is_closed_when_idle() {
     engine.shutdown().await;
 }
 
-#[test]
-fn only_old_profiles_that_nobody_has_locked_are_left_over() {
+#[tokio::test]
+async fn only_old_profiles_that_nobody_has_locked_are_left_over() {
     use crate::browser::delete_leftover_profiles;
 
     let directory = tempfile::Builder::new()
@@ -570,11 +570,12 @@ fn only_old_profiles_that_nobody_has_locked_are_left_over() {
         ["file", "new", "used"].map(|name| format!("reports-engine-profile-{name}"))
     );
     drop(used);
-    delete_leftover_profiles(directory.path());
-    assert_eq!(
-        left(),
-        ["file", "new"].map(|name| format!("reports-engine-profile-{name}"))
-    );
+    // A process that another test starts at this moment has a copy of the lock for as long.
+    eventually("the used one is deleted too", || {
+        delete_leftover_profiles(directory.path());
+        left() == ["file", "new"].map(|name| format!("reports-engine-profile-{name}"))
+    })
+    .await;
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 5);
 }
 

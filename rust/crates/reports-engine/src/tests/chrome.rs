@@ -22,19 +22,25 @@ use crate::{
     options::MemoryLimits,
 };
 
-async fn chrome() -> Option<SemaphorePermit<'static>> {
-    // More would be slow enough to look like failures.
-    static TWO_AT_A_TIME: Semaphore = Semaphore::const_new(2);
+/// How many tests may use Chrome at once. More would be slow enough to look like failures.
+const AT_ONCE: u32 = 2;
+
+/// Waits for its turn, of which a test that looks at every process of Chrome needs all.
+async fn chrome(turns: u32) -> Option<SemaphorePermit<'static>> {
+    static TURNS: Semaphore = Semaphore::const_new(AT_ONCE as usize);
     if find(BrowserKind::Chrome).is_none() {
         eprintln!("SKIPPED: no Chrome or Chromium is installed.");
         return None;
     }
-    TWO_AT_A_TIME.acquire().await.ok()
+    TURNS.acquire_many(turns).await.ok()
 }
 
 macro_rules! need_chrome {
     () => {
-        let Some(_chrome) = chrome().await else {
+        need_chrome!(1);
+    };
+    ($turns:expr) => {
+        let Some(_chrome) = chrome($turns).await else {
             return;
         };
     };
@@ -838,7 +844,7 @@ async fn over_a_web_socket_a_message_that_is_too_long_harms_everybody() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_that_needs_too_much_memory_fails_alone() {
     const LIMIT: i64 = 400 * 1024 * 1024;
-    need_chrome!();
+    need_chrome!(AT_ONCE);
     let engine = TestEngine::new(|options, _| {
         // As the share of a container can be. Applied as it is, it would crash every page.
         options.browser.max_process_memory = Some(LIMIT + 4096);
@@ -901,7 +907,7 @@ async fn a_document_that_needs_too_much_memory_fails_alone() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_main_process_has_a_limit_of_its_own_and_nothing_dumps_its_memory() {
-    need_chrome!();
+    need_chrome!(AT_ONCE);
     let options = BrowserOptions {
         no_sandbox: std::env::var_os("REPORTS_TEST_SANDBOX").is_none(),
         disable_dev_shm_usage: true,

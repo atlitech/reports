@@ -50,6 +50,7 @@ is misspelled, is a warning in the log. Where [DIFFERENCES.md](DIFFERENCES.md) d
 | What | Command | Needs |
 | --- | --- | --- |
 | Format, lint, and all tests | `rust/check.sh`, or for one crate `rust/check.sh -p reports-server`; with `--quick` first, without the tests that start Chrome | Rust and [Bun](https://bun.sh) 1.5.0; tests with a browser pass without one and say so |
+| The engine on Linux, with an image's Chrome | `rust/check-linux.sh reports-server-rust` | Docker |
 | What clients see, against an image | `bun rust/conformance/run.ts --server rust --image reports-server-rust` | Docker and Bun |
 | The .NET client, against an image | `rust/conformance-dotnet-client/run.sh reports-server-rust` | Docker and the .NET SDK |
 | The image itself | `.github/scripts/smoke-test-rust-image.sh reports-server-rust` | Docker |
