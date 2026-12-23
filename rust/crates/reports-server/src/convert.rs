@@ -20,7 +20,7 @@ use http::{HeaderValue, Method, header, request::Parts};
 use http_body::Frame;
 use reports_core::{
     ConversionError, ConversionErrorKind, ConvertRequest, Converter, PdfSink,
-    problem::{CLIENT_CLOSED_REQUEST, Problem},
+    problem::{CLIENT_CLOSED_REQUEST, Problem, TraceId},
 };
 use reports_gateway::TenantLease;
 use tokio::{
@@ -48,7 +48,7 @@ const BUFFERED_CHUNKS: usize = 1;
 type Places = (Lease, Option<TenantLease>);
 
 pub(crate) async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     if parts.method != Method::POST {
         return problems::respond(problems::method_not_allowed("POST"), &parts);
     }
@@ -57,7 +57,9 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, request: Request) -> Res
         return problems::respond(Problem::new(415), &parts);
     };
 
-    let mut audit = Audit::start();
+    let trace = problems::trace_id(&parts.extensions, &parts.headers);
+    parts.extensions.insert(trace.clone());
+    let mut audit = Audit::start(trace);
     match convert(&app, &parts, body, intake, &mut audit).await {
         Ok(started) => started.into_response(audit),
         Err(problem) => {
@@ -404,6 +406,8 @@ impl std::error::Error for Aborted {}
 /// The log line of a conversion request, written when it is over: who, how it ended, how long. It
 /// leaves out HTML, URLs, credentials, error messages, and anything else about the document.
 struct Audit {
+    /// What a problem's `traceId` says too, so that one leads to the other.
+    trace: TraceId,
     caller: Arc<str>,
     started: Instant,
     /// `None` until the response is complete; a request dropped before that was abandoned.
@@ -411,8 +415,9 @@ struct Audit {
 }
 
 impl Audit {
-    fn start() -> Self {
+    fn start(trace: TraceId) -> Self {
         Self {
+            trace,
             caller: Arc::from("anonymous"),
             started: Instant::now(),
             status: None,
@@ -425,10 +430,11 @@ impl Drop for Audit {
         tracing::info!(
             target: "Atli.Reports.Server",
             event_id = 20,
-            "Reports conversion caller {} completed with status {} in {} ms.",
+            "Reports conversion caller {} completed with status {} in {} ms. Trace {}.",
             self.caller,
             self.status.unwrap_or(CLIENT_CLOSED_REQUEST),
             Milliseconds(self.started.elapsed()),
+            self.trace.0,
         );
     }
 }

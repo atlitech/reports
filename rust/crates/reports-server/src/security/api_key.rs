@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest};
 use http::HeaderMap;
@@ -49,41 +49,49 @@ impl ApiKeys {
     pub(super) fn authenticate(&self, headers: &HeaderMap) -> Option<Caller> {
         let mut values = headers.get_all(&HEADER_NAME).iter();
         let value = values.next()?;
-        let caller = if values.next().is_none() {
+        let verified = if values.next().is_none() {
             self.verify(value.as_bytes())
         } else {
-            None
+            Err("There is more than one.".into())
         };
-        if caller.is_none() {
-            tracing::info!(
-                target: LOG_TARGET,
-                event_id = 7,
-                "{SCHEME} was not authenticated. Failure message: Invalid API credential."
-            );
-        }
-        caller
+        // Only the log says why; the client hears the same whatever it was.
+        verified
+            .inspect_err(|why| {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    event_id = 7,
+                    "{SCHEME} was not authenticated. Failure message: Invalid API credential. {why}"
+                );
+            })
+            .ok()
     }
 
     /// Checks `<id>.<secret>`: an ID of 1 to 64 characters and a secret of at least 43.
-    fn verify(&self, credential: &[u8]) -> Option<Caller> {
+    fn verify(&self, credential: &[u8]) -> Result<Caller, Cow<'static, str>> {
+        const MALFORMED: Cow<'static, str> = Cow::Borrowed("It does not have the form of one.");
         if credential.len() > 1024 {
-            return None;
+            return Err(MALFORMED);
         }
-        let separator = credential.iter().position(|&byte| byte == b'.')?;
+        let separator = credential.iter().position(|&byte| byte == b'.');
+        let separator = separator.ok_or(MALFORMED)?;
         if !(1..=64).contains(&separator) || credential.len() - separator - 1 < 43 {
-            return None;
+            return Err(MALFORMED);
         }
         let key = self
             .0
             .iter()
-            .find(|key| key.id.as_bytes() == &credential[..separator])?;
-        let expired = || key.expires_at.is_some_and(|at| at <= Timestamp::now());
-        if !key.enabled || expired() {
-            return None;
+            .find(|key| key.id.as_bytes() == &credential[..separator])
+            // What was sent instead of an ID may be a secret.
+            .ok_or("Its key is not configured.")?;
+        if !key.enabled {
+            return Err(format!("The key '{}' is disabled.", key.id).into());
+        }
+        if let Some(at) = key.expires_at.filter(|at| *at <= Timestamp::now()) {
+            return Err(format!("The key '{}' expired at {at}.", key.id).into());
         }
         let actual = digest::digest(&digest::SHA256, credential);
         verify_slices_are_equal(actual.as_ref(), &key.hash)
-            .ok()
             .map(|()| key.caller.clone())
+            .map_err(|_| format!("The secret is not that of the key '{}'.", key.id).into())
     }
 }

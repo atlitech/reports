@@ -102,6 +102,22 @@ async fn serve(config: &Config, exporting: bool) -> Result<(), StartupError> {
     if exporting {
         telemetry::started_listening();
     }
+    for key in ["ReportsEngine", "ReportsServer"]
+        .iter()
+        .flat_map(|section| config.unread(section))
+    {
+        tracing::warn!(
+            target: "Atli.Reports.Server",
+            event_id = 22,
+            "The setting {key} has no effect: it is misspelled, unknown to this server, or not used with the other settings."
+        );
+    }
+    tracing::info!(
+        target: "Atli.Reports.Server",
+        event_id = 21,
+        "Reports server {} (Rust)",
+        env!("CARGO_PKG_VERSION")
+    );
     tracing::info!(target: LIFETIME, "Application started. Press Ctrl+C to shut down.");
     tracing::info!(target: LIFETIME, "Hosting environment: {}", settings::environment(config));
     tracing::info!(target: LIFETIME, "Content root path: {}", settings::content_root(config).display());

@@ -152,3 +152,24 @@ costs less than it gains.
 Two tests failed there over WebSocket, and showed a race that was there before: when a document killed a browser younger than
 ten seconds, its conversion could end before the engine noticed the death. The engine then took it for a browser that dies by
 itself, and the pod was unready until the next one worked. A conversion that returns a dead browser now says so.
+
+### Round 6 (2026-12-23)
+
+Speed is good enough; this round is about running it. One reviewer looked for more races like the one above and proved each
+with a failing test, another read everything as the person who would be on call.
+
+| Change | Why |
+| --- | --- |
+| Four races are gone: a document that kills the browser during a check, a recycled browser that opens no page, the idle time of a new browser, and requests that arrive while the server stops | The first two made a healthy pod unready for a second or more, the last lost requests without a drain delay |
+| The log says why a key or a token was refused, warns of settings without effect, and ends each audit line with the trace | "401" and "error sending request" were all there was |
+| `atli_reports_browser_failures_total` and `target_info` | A browser that opened no page was in no metric, and nothing said which version answered |
+| Metrics are on in the manifests, with six alerts and what to do about each | Nothing would have called anybody |
+| `deploy/beside-dotnet` | The manifests have the .NET server's names, so applying them would have replaced it |
+| `minReadySeconds`, and a limit per caller above the queue's | A bad version could finish its rollout. `Atli.Reports.Client` retries the queue's 503, not the limit's 429 |
+| `check.sh` runs its parts side by side | One minute instead of two for the same tests |
+
+Left alone: a PDF is finished only when its page is closed, which takes up to 30 s if Chrome hangs just then. No document is
+known to cause it.
+
+For the owner to decide: publishing the image, whether `Atli.Reports.Client` should retry `429` too, and whether a server
+that cannot reach the identity provider should answer `503` instead of `401`. The recommendation is yes for all three.

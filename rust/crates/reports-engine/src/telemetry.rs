@@ -211,6 +211,7 @@ pub(crate) struct Metrics {
     browser_launches: Counter<u64>,
     browser_crashes: Counter<u64>,
     browser_recycles: Counter<u64>,
+    browser_failures: Counter<u64>,
 }
 
 impl Metrics {
@@ -317,6 +318,11 @@ impl Metrics {
                     "Browser processes replaced because of their age or conversion count.",
                 )
                 .build(),
+            browser_failures: meter
+                .u64_counter("atli.reports.browser.failures")
+                .with_unit("{failure}")
+                .with_description("Attempts in which no browser started or opened a page.")
+                .build(),
         }
     }
 
@@ -371,6 +377,11 @@ impl Metrics {
 
     pub(crate) fn browser_crashed(&self) {
         self.browser_crashes.add(1, &[]);
+    }
+
+    pub(crate) fn browser_failed(&self, reason: &'static str) {
+        self.browser_failures
+            .add(1, &[KeyValue::new("reason", reason)]);
     }
 
     pub(crate) fn browser_recycled(&self, reason: &'static str) {

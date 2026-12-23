@@ -1,0 +1,29 @@
+# The Rust server beside the .NET one of deploy/kubernetes, in the same namespace and with the same API keys: a Service
+# of its own (reports-rust), so that one caller after another can move to it, and back.
+#   kubectl -n <namespace> apply -k rust/deploy/beside-dotnet
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../kubernetes
+nameSuffix: -rust
+# Without a label of its own, each Service would send requests to the pods of both. The places are named one by one,
+# because includeSelectors would also change which clients the network policy lets in.
+labels:
+  - pairs:
+      app: reports-rust
+    fields:
+      - {kind: Deployment, path: spec/selector/matchLabels}
+      - {kind: Deployment, path: spec/template/metadata/labels}
+      - {kind: Deployment, path: "spec/template/spec/topologySpreadConstraints[]/labelSelector/matchLabels"}
+      - {kind: Service, version: v1, path: spec/selector}
+      - {kind: PodDisruptionBudget, path: spec/selector/matchLabels}
+      - {kind: NetworkPolicy, path: spec/podSelector/matchLabels}
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: OTEL_SERVICE_NAME
+          value: reports-rust

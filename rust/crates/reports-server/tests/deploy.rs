@@ -70,8 +70,7 @@ fn a_caller_may_fill_a_pod_and_chrome_opens_no_port() {
     assert_eq!(transport, Some("Pipe"));
     let concurrency = &engine.concurrency;
     let per_caller = "ReportsServer:Limits:MaxConcurrentRequestsPerCaller";
-    assert_eq!(
-        config.parse(per_caller).unwrap(),
-        Some(concurrency.max_concurrent_conversions + concurrency.max_queue_length)
-    );
+    // The queue has to be what refuses: not every client retries the 429 of this limit.
+    let pod = concurrency.max_concurrent_conversions + concurrency.max_queue_length;
+    assert!(config.parse::<i32>(per_caller).unwrap().unwrap() > pod);
 }

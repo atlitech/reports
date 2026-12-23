@@ -11,7 +11,7 @@ use reports_core::{
 
 /// The request's trace ID in `traceparent` form: the tracer's span when traces are exported, else
 /// a new span in the caller's trace, or in a trace of its own.
-fn trace_id(extensions: &Extensions, headers: &HeaderMap) -> TraceId {
+pub(crate) fn trace_id(extensions: &Extensions, headers: &HeaderMap) -> TraceId {
     if let Some(trace) = extensions.get::<TraceId>() {
         return trace.clone();
     }

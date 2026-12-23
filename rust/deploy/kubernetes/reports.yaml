@@ -15,6 +15,8 @@ spec:
   # No replicas: the autoscaler owns the number, and a value here would reset it on every apply. Without
   # hpa.yaml, set it to 2 or more.
   revisionHistoryLimit: 3
+  # A new version whose browser dies young shows it within 10 s. Until then the old pods stay.
+  minReadySeconds: 15
   strategy:
     rollingUpdate:
       maxUnavailable: 0
@@ -63,11 +65,10 @@ spec:
           ports:
             - name: http
               containerPort: 8080
-            # Metrics for Prometheus: uncomment this, the two variables below, and the ingress rule at the
-            # end. The port is not in the Service, so clients of the server do not reach it; scrape the
-            # pods, for example with a PodMonitor.
-            # - name: metrics
-            #   containerPort: 9464
+            # Metrics for Prometheus. Not in the Service, so clients of the server do not reach it; ../monitoring
+            # scrapes the pods.
+            - name: metrics
+              containerPort: 9464
           envFrom:
             - secretRef:
                 name: reports-auth
@@ -94,18 +95,19 @@ spec:
             # free once the conversion has given its page back, which takes longer only when Chrome hangs.
             - name: ReportsEngine__ConversionTimeout
               value: "00:00:30"
-            # Running plus queued: one application may use all of a pod. With several, give each less, so
-            # that no one can fill the queue alone: for example 4, or per caller with
+            # More than running plus queued: one application may use all of a pod, and what is too much then gets
+            # the queue's 503, which every client of ours retries, not this limit's 429. With several, give each
+            # less, so that no one can fill the queue alone: for example 4, or per caller with
             # ReportsServer__Callers__0__CallerId and ReportsServer__Callers__0__Limits__MaxConcurrentRequestsPerCaller.
             - name: ReportsServer__Limits__MaxConcurrentRequestsPerCaller
-              value: "9"
+              value: "16"
             # After SIGTERM, keep accepting until every node has stopped sending new connections here.
             - name: HostOptions__DrainDelay
               value: "00:00:05"
-            # - name: OTEL_METRICS_EXPORTER
-            #   value: prometheus
-            # - name: OTEL_EXPORTER_PROMETHEUS_HOST
-            #   value: "0.0.0.0"
+            - name: OTEL_METRICS_EXPORTER
+              value: prometheus
+            - name: OTEL_EXPORTER_PROMETHEUS_HOST
+              value: "0.0.0.0"
           resources:
             requests:
               cpu: "1"
@@ -196,13 +198,13 @@ spec:
         - protocol: TCP
           port: 8080
     # Prometheus, by the namespace it runs in.
-    # - from:
-    #     - namespaceSelector:
-    #         matchLabels:
-    #           kubernetes.io/metadata.name: monitoring
-    #   ports:
-    #     - protocol: TCP
-    #       port: 9464
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9464
   # API keys and self-contained documents need no egress. JWT signing keys, an OTLP collector, and approved
   # assets each need a narrow rule; do not add unrestricted egress.
   egress: []

@@ -7,8 +7,13 @@ many small pods. They need Kubernetes 1.33, metrics-server, and on every node th
 ```bash
 scripts/create-reports-api-key.sh
 kubectl -n <namespace> create secret generic reports-auth --from-env-file=.reports-secrets/server.env
-kubectl -n <namespace> apply -f rust/deploy/kubernetes/     # after setting the image
+kubectl -n <namespace> apply -k rust/deploy/kubernetes          # after setting the image
+kubectl -n <namespace> apply -f rust/deploy/monitoring/prometheus.yaml   # with the Prometheus operator
 ```
+
+**While the .NET server runs in the same namespace**, apply [`beside-dotnet`](beside-dotnet/kustomization.yaml) instead of
+`kubernetes`. The names in `kubernetes` are those of the .NET manifests, so it would replace that server. `beside-dotnet`
+adds a second one, `reports-rust`, with a Service, an autoscaler, and a name in metrics of its own.
 
 Pods that call the server need the label `reports-client: "true"`.
 
@@ -19,9 +24,9 @@ are per pod, and a Service spreads connections, not work.
 
 | CPU request, limit | Memory | `/tmp` | Conversions at once | Queue | Per caller | For |
 | --- | --- | --- | --- | --- | --- | --- |
-| 500m, 1 | 512Mi | 128Mi | 1 | 4 | 5 | Documents of a few pages. The 49-page table does not fit: it needs 1Gi |
-| **1, 2** | **1Gi** | **128Mi** | **1** | **8** | **9** | **The default: everything in `benchmarks/fixtures`** |
-| 2, 3 | 2Gi | 256Mi | 2 | 8 | 10 | Many long documents, or fewer pods |
+| 500m, 1 | 512Mi | 128Mi | 1 | 4 | 8 | Documents of a few pages. The 49-page table does not fit: it needs 1Gi |
+| **1, 2** | **1Gi** | **128Mi** | **1** | **8** | **16** | **The default: everything in `benchmarks/fixtures`** |
+| 2, 3 | 2Gi | 256Mi | 2 | 8 | 16 | Many long documents, or fewer pods |
 
 **If documents may be hostile**, set `ReportsEngine__Browser__MaxProcessMemory` to `629145600` (600 MiB) in the 1Gi pod.
 Then nothing we tried got it killed. The price is long documents: the 49-page table needs more than 700 MiB and fails.
@@ -41,7 +46,8 @@ the work, because the kernel kept dropping Chrome's program from memory and read
 | `ReportsEngine__MaxSignalWait` | 8 s | A document that waits for a signal holds the only slot. Shorter than the queue's 10 s, so that whoever waits behind it still gets a turn |
 | `ReportsEngine__ConversionTimeout` | 30 s | The longest a conversion takes before its client gets a `504`, waiting for the slot included. When Chrome hangs, the slot is free only once the page is given up. Below the 90 s of a whole request and the 100 s after which many HTTP clients give up, so that they hear why. The slowest fixture takes 2 s on one CPU; raise it for documents that need more |
 | `ReportsEngine__Browser__Transport` | `Pipe` | The default, said explicitly: Chrome opens no port, and exits with the server |
-| Per caller | Running + queued | One application may use a whole pod. With several, give each less, so that none can fill the queue |
+| Per caller | More than running + queued | One application may use a whole pod, and hears the queue's `503` when it is full. `Atli.Reports.Client` retries that, but not the `429` of this limit. With several applications, give each less, so that none can fill the queue, and have them retry `429` |
+| `minReadySeconds` | 15 s | A rollout replaces an old pod only when the new one has stayed ready for longer than the 10 s in which a browser that dies counts as broken |
 | `startupProbe` | Every second | Ready 1.2 s after the container starts, instead of 4.7 with a probe every 5 s |
 | `HostOptions__DrainDelay` | 5 s | A pod still gets new connections after it was told to stop, until every node knows |
 | Grace period | 100 s | The 5 s, 80 s for `HostOptions__ShutdownTimeout`, and at most 12 after it: 5 for Chrome to close, 5 for the last telemetry to a collector that does not answer, and 2 for the log and the exit. Change them together |
@@ -50,6 +56,24 @@ the work, because the kernel kept dropping Chrome's program from memory and read
 | Disruption budget | `maxUnavailable: 1` | `minAvailable: 1` would let a node upgrade remove all pods but one |
 | Topology spread | A preference | On a full cluster, two pods on one node are better than one pod |
 | `enableServiceLinks` | `false` | Keeps the namespace's Services out of the environment |
+
+## When something is wrong
+
+[`monitoring/prometheus.yaml`](monitoring/prometheus.yaml) has the scrape rule and these alerts. Prometheus has to run in the
+namespace `monitoring`, or the network policy keeps it out.
+
+| Alert | Look at | Usual reasons |
+| --- | --- | --- |
+| `ReportsPodsUnavailable` | `kubectl describe pod`, then the log | No seccomp profile on the node: the container is not created. No sandbox or a missing library: the log has Chrome's own words |
+| `ReportsOutOfMemory` | Which caller sent what: the audit lines before the restart | A document with several very large canvases, or a pod that is too small for its documents |
+| `ReportsConversionsFail` | The `outcome` of `atli_reports_conversion_duration_seconds_count` | `Timeout`: documents too slow for `ConversionTimeout`, or a busy node. `RenderFailed`: often one caller's new template |
+| `ReportsRefusesWork` | `reason` of the two `rejections` metrics | `queue_full`, `queue_timeout`: too few pods. `caller_limit`: one caller sends more at once than it may |
+| `ReportsAtMaximum` | `kubectl describe hpa` | Raise `maxReplicas`, if the cluster has room |
+| `ReportsBrowserFails` | `/health/details` (needs the permission `reports.diagnostics`) | `launch`, `sandbox`, or `page`: it starts but opens no page |
+
+Every conversion leaves one line in the log with its caller, status, time, and trace. The trace is the `traceId` in the
+problem that the client got, so either leads to the other. A `401` says in the log, and only there, why: which key expired,
+or that the clocks differ. A setting without effect is a warning at the start.
 
 ### Tenants that distrust each other
 
@@ -112,7 +136,8 @@ Not enabled: `release.yml` publishes the .NET image only. To publish this one be
    `server-image.sh` work with any Dockerfile and image.
 2. **`release.yml`** calls it a second time, with the permissions the first call has (`packages`, `id-token`,
    `attestations`, and `artifact-metadata: write`) in the `release` environment, and `publish` waits for both. The
-   attestation, SBOM, and provenance come with the called workflow.
+   attestation, SBOM, and provenance come with the called workflow. The SBOM will probably miss the Rust crates, because
+   the binary is stripped: `cargo auditable` would keep their list in it.
 3. **`server-image-refresh.yml`** rebuilds a release with a newer Chrome by passing `CHROME_VERSION`. This image also
    needs `CHROME_SHA256_AMD64` and `CHROME_SHA256_ARM64` from `main`'s Dockerfile, or its build fails. It must also run
    when `rust/Dockerfile` changes.

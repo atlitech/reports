@@ -268,6 +268,69 @@ async fn other_processes_cannot_read_the_servers_memory_or_environment() {
     server.terminate().await;
 }
 
+/// What an operator needs to know, and what a client does not hear.
+#[tokio::test]
+async fn the_log_says_why_a_request_or_a_setting_does_not_work() {
+    let secret = "s".repeat(43);
+    let hash = format!("{}=", "A".repeat(43));
+    let keys = [
+        "--ReportsServer:Authentication:Mode=ApiKey".to_owned(),
+        "--ReportsServer:Authentication:ApiKeys:0:Id=old".into(),
+        format!("--ReportsServer:Authentication:ApiKeys:0:Hash={hash}"),
+        "--ReportsServer:Authentication:ApiKeys:0:CallerId=app".into(),
+        "--ReportsServer:Authentication:ApiKeys:0:Permissions:0=reports.convert".into(),
+        "--ReportsServer:Authentication:ApiKeys:0:ExpiresAt=2000-01-01T00:00:00Z".into(),
+        "--ReportsEngine:Browser:WarmUpOnStartup=false".into(),
+        "--ReportsEngine:Concurency:MaxQueueLength=7".into(),
+    ];
+    let server = Process::start(&keys.each_ref().map(String::as_str)).await;
+    let convert = async |server: &Process, header: &str, value: &str| {
+        let request = server.client.post(format!("{}/convert", server.url));
+        let request = request.header("Content-Type", "application/json");
+        let response = request.header(header, value).body("{}").send().await;
+        support::problem(response.unwrap(), 401, "Unauthorized").await
+    };
+    let problem = convert(&server, "X-Reports-Api-Key", &format!("old.{secret}")).await;
+    let trace = problem["traceId"].as_str().unwrap();
+    assert!(!problem.to_string().contains("expired"));
+    convert(&server, "X-Reports-Api-Key", &format!("new.{secret}")).await;
+    let output = server.terminate().await;
+    for part in [
+        "Invalid API credential. The key 'old' expired at 2000-01-01T00:00:00Z.\n",
+        "Invalid API credential. Its key is not configured.\n",
+        "warn: Atli.Reports.Server[22]\n      The setting ReportsEngine:Concurency:MaxQueueLength has no effect",
+        &format!(" ms. Trace {trace}.\n"),
+    ] {
+        assert!(output.contains(part), "{part:?} is not in\n{output}");
+    }
+    assert_eq!(output.matches("has no effect").count(), 1, "{output}");
+    assert!(!output.contains(&secret));
+
+    let server = Process::start(&[
+        "--ReportsServer:Authentication:Mode=JwtBearer",
+        "--ReportsServer:Authentication:Jwt:Authority=https://127.0.0.1:1",
+        "--ReportsServer:Authentication:Jwt:Audience=reports",
+        "--ReportsEngine:Browser:WarmUpOnStartup=false",
+    ])
+    .await;
+    convert(&server, "Authorization", "Bearer x").await;
+    // {"alg":"RS256"}
+    convert(
+        &server,
+        "Authorization",
+        "Bearer eyJhbGciOiJSUzI1NiJ9.e30.eA",
+    )
+    .await;
+    let output = server.terminate().await;
+    for part in [
+        "Failure message: The token is malformed.\n",
+        "Failure message: The identity provider's metadata is not available.\n",
+        "onnection refused",
+    ] {
+        assert!(output.contains(part), "{part:?} is not in\n{output}");
+    }
+}
+
 /// Skipped without an installed Chrome, as the engine's own tests are.
 #[tokio::test]
 async fn converts_with_the_real_engine_and_logs_as_dotnet_does() {

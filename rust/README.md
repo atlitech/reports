@@ -42,7 +42,8 @@ cargo run --package reports-server -- --ReportsServer:Authentication:Mode=None -
 `Mode=None` lets everybody convert. [docs/security.md](../docs/security.md) says how to use API keys or tokens, and
 [docs/engine/server.md](../docs/engine/server.md) describes the endpoints and settings. A setting is an environment
 variable (`ReportsEngine__ConversionTimeout`) or an argument (`--ReportsEngine:ConversionTimeout=00:00:30`). One that
-cannot work stops the start and is named with its value and what is allowed.
+cannot work stops the start and is named with its value and what is allowed; one that does nothing, for example because it
+is misspelled, is a warning in the log. Where [DIFFERENCES.md](DIFFERENCES.md) disagrees with those documents, it is right.
 
 ## Test
 

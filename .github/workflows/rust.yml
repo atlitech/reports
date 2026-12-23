@@ -80,8 +80,13 @@ jobs:
           echo "$KUBECONFORM_SHA256  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C "$RUNNER_TEMP/tools" kubeconform
           for version in 1.33.0 1.36.0; do
-            kubeconform -strict -summary -kubernetes-version "$version" rust/deploy/kubernetes/*.yaml
+            for manifests in kubernetes beside-dotnet; do
+              kubectl kustomize "rust/deploy/$manifests" > "$RUNNER_TEMP/$manifests.yaml"
+              kubeconform -strict -summary -kubernetes-version "$version" "$RUNNER_TEMP/$manifests.yaml"
+            done
           done
+          # Nothing may keep the .NET server's name, or one would get the other's requests.
+          if grep -nE '^  name: reports$|app: reports$' "$RUNNER_TEMP/beside-dotnet.yaml"; then exit 1; fi
 
   check:
     if: github.event_name != 'schedule'

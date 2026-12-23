@@ -55,7 +55,8 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   or takes more than 2 s. A browser that exits within 10 s, while no document uses it, is a failed launch as well. The engine
   tries again after 1 s, then up to every 10 s, so an unready pod recovers without a request. .NET counts failed
   conversions, so three bad documents make it unready, and it never replaces a browser that runs but opens no page.
-  `conversion_health` still shows the recent conversions, but is always healthy.
+  `conversion_health` still shows the recent conversions, but is always healthy, whatever
+  [server.md](../docs/engine/server.md) says of it.
 - **C** On Linux, Chrome's processes have a memory limit, so that a document ends its page, or at worst the browser, before the
   kernel ends the pod. See [Memory](#memory).
 - **C** Documents send no multicast. With .NET, `new RTCPeerConnection()` joins a multicast group and announces a name for
@@ -170,6 +171,10 @@ Without a limit of the container there is none for Chrome either. The table is f
 
 ## Telemetry and OpenAPI
 
+- The log says why an API key or a token was refused, where .NET says only that it was, or nothing. The audit line of
+  a conversion ends with its trace, the `traceId` of its problem. A setting under `ReportsEngine` or `ReportsServer` that
+  the server did not read is a warning at the start.
+- `OTEL_METRICS_EXPORTER` may be `otlp` or `prometheus`. Anything else, `none` too, stops the start.
 - Logged errors have no stack trace. There are no `System.Runtime` or Kestrel metrics, and all spans
   share one instrumentation scope.
 - The OpenAPI document is the .NET server's own output, embedded, instead of generated from types.

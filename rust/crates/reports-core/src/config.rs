@@ -1,7 +1,12 @@
 //! Layered configuration with .NET's rules: case-insensitive `Section:Key` paths from a JSON file,
 //! environment variables (`Section__Key`), and `--Section:Key=value` arguments, last one wins.
 
-use std::{any::type_name, collections::BTreeMap, str::FromStr};
+use std::{
+    any::type_name,
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use serde_json::Value;
 
@@ -28,6 +33,8 @@ pub enum ConfigError {
 pub struct Config {
     /// Lower-case path to the path as written and its value.
     values: BTreeMap<String, (String, String)>,
+    /// The lower-case paths that somebody asked for.
+    read: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Config {
@@ -97,9 +104,23 @@ impl Config {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
+        let key = key.to_lowercase();
+        let value = self.values.get(&key).map(|(_, value)| value.as_str())?;
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.insert(key);
+        Some(value)
+    }
+
+    /// The paths under `section`, as written, that have a value nobody asked for: misspelled, or without
+    /// effect together with the other settings.
+    pub fn unread(&self, section: &str) -> Vec<&str> {
+        let prefix = format!("{}:", section.to_lowercase());
+        let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
         self.values
-            .get(&key.to_lowercase())
-            .map(|(_, value)| value.as_str())
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix) && !read.contains(*path))
+            .map(|(_, (written, _))| written.as_str())
+            .collect()
     }
 
     /// Whether the key or anything under it has a value.
@@ -249,6 +270,17 @@ mod tests {
             TimeSpan::from_secs(45)
         );
         assert!(!config.flag("ReportsEngine:Browser:Headless", true).unwrap());
+    }
+
+    #[test]
+    fn values_that_nobody_asks_for_are_known() {
+        let mut config = Config::default();
+        config.set("App:Size", "1");
+        config.set("App:Siez", "2");
+        config.set("Other:Size", "3");
+        assert_eq!(config.clone().get("app:size"), Some("1"));
+        assert_eq!(config.get("App:Colour"), None);
+        assert_eq!(config.unread("App"), ["App:Siez"]);
     }
 
     #[test]

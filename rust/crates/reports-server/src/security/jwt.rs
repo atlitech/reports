@@ -34,6 +34,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const CLOCK_SKEW_SECONDS: u64 = 30;
 
+/// Not ASP.NET Core's category, which is silent at the default level.
+const LOG_TARGET: &str = "Atli.Reports.Server.Security.JwtBearer";
+
 /// Fetches identity metadata.
 pub trait MetadataSource: Send + Sync + 'static {
     fn fetch(&self, url: String) -> BoxFuture<'static, Result<Vec<u8>, String>>;
@@ -73,9 +76,15 @@ impl MetadataSource for HttpsMetadata {
                 }
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(body)
             };
-            fetch.await.map_err(|error| error.to_string())
+            fetch.await.map_err(|error| with_causes(&*error))
         })
     }
+}
+
+/// The error and what caused it: DNS, a refused connection, and TLS all look the same without.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let causes = std::iter::successors(error.source(), |error| error.source());
+    causes.fold(error.to_string(), |text, cause| format!("{text}: {cause}"))
 }
 
 /// What the provider published: its issuer name and signing keys.
@@ -115,10 +124,13 @@ pub(super) struct JwtBearer {
     metadata: Arc<Metadata>,
 }
 
+/// Why a token is refused, for the log.
+type Reason = &'static str;
+
 enum Invalid {
     /// The keys or the issuer do not match; newer metadata might.
-    Provider,
-    Token,
+    Provider(Reason),
+    Token(Reason),
 }
 
 impl JwtBearer {
@@ -137,28 +149,48 @@ impl JwtBearer {
     }
 
     pub(super) async fn authenticate(&self, headers: &HeaderMap) -> Option<Caller> {
+        // Only the log says why; the client hears the same whatever it was.
+        self.check(headers)
+            .await
+            .inspect_err(|why| {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    event_id = 7,
+                    "Bearer was not authenticated. Failure message: {why}"
+                );
+            })
+            .ok()
+    }
+
+    async fn check(&self, headers: &HeaderMap) -> Result<Caller, Reason> {
+        const NO_TOKEN: Reason = "The request has no single bearer token.";
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let value = values.next()?.to_str().ok()?;
+        let value = values.next().and_then(|value| value.to_str().ok());
         if values.next().is_some() {
-            return None;
+            return Err(NO_TOKEN);
         }
-        let (scheme, token) = value.split_once(' ')?;
+        let (scheme, token) = value
+            .and_then(|value| value.split_once(' '))
+            .ok_or(NO_TOKEN)?;
         if !scheme.eq_ignore_ascii_case("Bearer") {
-            return None;
+            return Err(NO_TOKEN);
         }
         let token = token.trim();
         // A token that is not one costs no metadata request.
-        let header = decode_header(token).ok()?;
-        let provider = self.metadata.provider().await?;
+        let header = decode_header(token).map_err(|_| "The token is malformed.")?;
+        let provider = self.metadata.provider().await;
+        let provider = provider.ok_or("The identity provider's metadata is not available.")?;
         let claims = match self.validate(token, &header, &provider) {
             Ok(claims) => claims,
-            Err(Invalid::Token) => return None,
-            Err(Invalid::Provider) => {
-                let provider = self.metadata.newer_than(&provider).await?;
-                self.validate(token, &header, &provider).ok()?
+            Err(Invalid::Token(reason)) => return Err(reason),
+            Err(Invalid::Provider(reason)) => {
+                let provider = self.metadata.newer_than(&provider).await.ok_or(reason)?;
+                self.validate(token, &header, &provider)
+                    .map_err(|(Invalid::Provider(reason) | Invalid::Token(reason))| reason)?
             }
         };
         self.caller(&claims)
+            .ok_or("The token does not name one valid caller.")
     }
 
     fn validate(
@@ -187,12 +219,16 @@ impl JwtBearer {
                 Ok(data) => return Ok(data.claims),
                 Err(error) => match error.kind() {
                     ErrorKind::InvalidSignature => {}
-                    ErrorKind::InvalidIssuer => return Err(Invalid::Provider),
-                    _ => return Err(Invalid::Token),
+                    ErrorKind::InvalidIssuer => {
+                        return Err(Invalid::Provider("The token is from another issuer."));
+                    }
+                    kind => return Err(Invalid::Token(reason_for(kind))),
                 },
             }
         }
-        Err(Invalid::Provider)
+        Err(Invalid::Provider(
+            "None of the identity provider's keys signed the token.",
+        ))
     }
 
     /// The caller the token names. Only the configured claims matter; whatever else the token
@@ -217,6 +253,16 @@ impl JwtBearer {
             id: caller.into(),
             permissions: permissions.into(),
         })
+    }
+}
+
+const fn reason_for(kind: &ErrorKind) -> Reason {
+    match kind {
+        ErrorKind::ExpiredSignature => "The token has expired, or the clocks differ.",
+        ErrorKind::ImmatureSignature => "The token is not valid yet, or the clocks differ.",
+        ErrorKind::InvalidAudience => "The token is for another audience.",
+        ErrorKind::MissingRequiredClaim(_) => "The token lacks its expiry, audience, or issuer.",
+        _ => "The token is invalid.",
     }
 }
 

@@ -94,6 +94,14 @@ async fn scrape(
 
 fn render(metrics: &ResourceMetrics) -> String {
     let mut text = String::with_capacity(16 << 10);
+    // Which server this is, as OpenTelemetry tells Prometheus: its name, version, and so on.
+    text.push_str("# HELP target_info The server's own attributes.\n# TYPE target_info gauge\n");
+    let attributes: Vec<_> = metrics
+        .resource()
+        .iter()
+        .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
+        .collect();
+    sample(&mut text, "target_info", "", attributes.iter(), None, 1);
     for metric in metrics
         .scope_metrics()
         .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
@@ -229,6 +237,11 @@ mod tests {
         let text = TextExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(text.reader())
+            .with_resource(
+                opentelemetry_sdk::Resource::builder_empty()
+                    .with_attribute(KeyValue::new("service.name", "reports"))
+                    .build(),
+            )
             .build();
         let meter = provider.meter("test");
         let attributes = [KeyValue::new("process.type", "a\"b\\c")];
@@ -250,6 +263,7 @@ mod tests {
         provider.force_flush().unwrap();
         let text = text.0.lock().unwrap().clone();
         for expected in [
+            "# TYPE target_info gauge\ntarget_info{service_name=\"reports\"} 1\n",
             "# TYPE a_count_total counter\na_count_total{process_type=\"a\\\"b\\\\c\"} 3\n",
             "# TYPE a_level gauge\na_level -2\n",
             "# HELP a_wait_seconds Waits.\n# TYPE a_wait_seconds histogram\na_wait_seconds_bucket{le=\"0.5\"} 1\n\

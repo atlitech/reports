@@ -625,6 +625,11 @@ impl BrowserManager {
             }
             state.failed_attempts += 1;
             state.failure = Some(BrowserFailure { reason, kind });
+            self.metrics.browser_failed(match kind {
+                FailureKind::Launch => "launch",
+                FailureKind::Sandbox => "sandbox",
+                FailureKind::Page => "page",
+            });
             self.start_checking(state);
         }
     }

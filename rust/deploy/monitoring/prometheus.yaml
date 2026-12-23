@@ -1,0 +1,71 @@
+# What to scrape and when to wake somebody, for the Prometheus operator. The first rules need kube-state-metrics.
+# ../README.md says what to look at when one of them fires. Both servers' names are matched, reports and reports-rust;
+# the .NET server has none of the atli_reports_ metrics here.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: reports
+spec:
+  selector:
+    matchExpressions:
+      - {key: app, operator: In, values: [reports, reports-rust]}
+  podMetricsEndpoints:
+    - port: metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: reports
+spec:
+  groups:
+    - name: reports
+      rules:
+        - alert: ReportsPodsUnavailable
+          expr: kube_deployment_status_replicas_unavailable{deployment=~"reports(-rust)?"} > 0
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: "{{ $value }} pod(s) of {{ $labels.deployment }} have not been ready for 5 minutes."
+        # Kubernetes ends the whole container, so the server's own count of memory kills starts again at zero.
+        - alert: ReportsOutOfMemory
+          expr: >-
+            increase(kube_pod_container_status_restarts_total{container="reports"}[15m]) > 0
+            and on (namespace, pod, container)
+            kube_pod_container_status_last_terminated_reason{container="reports", reason="OOMKilled"} == 1
+          labels: {severity: warning}
+          annotations:
+            summary: "The kernel ended {{ $labels.pod }} because it ran out of memory. Its documents were lost."
+        # What the document or its sender did is not in it: InvalidRequest, PolicyDenied, SignalTimeout, Canceled, Busy.
+        - alert: ReportsConversionsFail
+          expr: >-
+            sum by (namespace, service_name) (rate(atli_reports_conversion_duration_seconds_count{outcome=~"RenderFailed|Timeout|BrowserUnavailable"}[10m])
+            * on (namespace, pod) group_left (service_name) target_info)
+            / sum by (namespace, service_name) (rate(atli_reports_conversion_duration_seconds_count[10m])
+            * on (namespace, pod) group_left (service_name) target_info) > 0.05
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the conversions of {{ $labels.service_name }} fail."
+        - alert: ReportsRefusesWork
+          expr: >-
+            sum by (namespace) (rate(atli_reports_queue_rejections_total[10m]))
+            + (sum by (namespace) (rate(atli_reports_server_rejections_total[10m])) or 0 * sum by (namespace) (rate(atli_reports_queue_rejections_total[10m])))
+            > 0.1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: "Clients are told to come back {{ $value | humanize }} times a second: too few pods, or one caller asks for too much."
+        - alert: ReportsAtMaximum
+          expr: >-
+            kube_horizontalpodautoscaler_status_current_replicas{horizontalpodautoscaler=~"reports(-rust)?"}
+            >= kube_horizontalpodautoscaler_spec_max_replicas
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: "{{ $labels.horizontalpodautoscaler }} cannot grow any further."
+        - alert: ReportsBrowserFails
+          expr: sum by (namespace, pod, reason) (increase(atli_reports_browser_failures_total[10m])) > 3
+          labels: {severity: warning}
+          annotations:
+            summary: "{{ $labels.pod }} gets no working browser ({{ $labels.reason }}). /health/details and its log say why."
