@@ -283,6 +283,10 @@ fn measure(exporter: &InMemoryMetricExporter, provider: &SdkMeterProvider) -> Me
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one run measured by every instrument"
+)]
 async fn conversions_and_browsers_are_measured() {
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
