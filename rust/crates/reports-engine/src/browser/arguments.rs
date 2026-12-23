@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::BrowserOptions;
+use crate::{BrowserOptions, BrowserTransport};
 
 /// Builds the browser's command line. Extra arguments can override ordinary switches; those that
 /// restrict networking come last, so nothing overrides them.
@@ -10,7 +10,10 @@ pub(super) fn build(
     restrict_network: bool,
 ) -> Vec<String> {
     let mut arguments: Vec<String> = [
-        "--remote-debugging-port=0",
+        match options.transport {
+            BrowserTransport::WebSocket => "--remote-debugging-port=0",
+            BrowserTransport::Pipe => "--remote-debugging-pipe",
+        },
         &format!("--user-data-dir={}", profile_directory.display()),
         "--no-first-run",
         "--no-default-browser-check",
@@ -86,6 +89,17 @@ mod tests {
         assert!(!has(&arguments, "--no-sandbox"));
         assert!(!has(&arguments, "--disable-dev-shm-usage"));
         assert!(!has(&arguments, "--disable-quic"));
+    }
+
+    #[test]
+    fn a_pipe_opens_no_port() {
+        let options = BrowserOptions {
+            transport: BrowserTransport::Pipe,
+            ..BrowserOptions::default()
+        };
+        let arguments = arguments(&options, true);
+        assert!(has(&arguments, "--remote-debugging-pipe"));
+        assert!(!arguments.iter().any(|known| known.contains("-port")));
     }
 
     #[test]

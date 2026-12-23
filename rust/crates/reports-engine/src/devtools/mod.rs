@@ -1,8 +1,9 @@
-//! The `DevTools` protocol over one WebSocket.
+//! The `DevTools` protocol over one WebSocket or pipe.
 
 mod connection;
 pub(crate) mod json;
 mod message;
+mod pipe;
 mod session;
 
 pub(crate) use connection::{Connection, Reply};

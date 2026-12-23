@@ -139,3 +139,27 @@ after launching Chrome, and that the Rust server's bare start was faster.
 
 The allocator run (amendment 6) kept glibc's: against it, mimalloc used 2 to 7% less CPU per request and
 1.8 to 1.9 times the peak memory, and jemalloc the same CPU and 1.3 to 1.6 times the memory.
+
+## Follow-up: a pipe instead of the WebSocket
+
+Written on 2026-12-22, after the first results on GitHub's runners and before any measurement of the pipe.
+
+Chromium also takes DevTools commands over two inherited descriptors (`--remote-debugging-pipe`), with a
+zero byte after each JSON message instead of WebSocket frames. `ReportsEngine:Browser:Transport=Pipe` makes
+the Rust engine use that, over a Unix socket pair. The default stays `WebSocket`, so the comparison with .NET
+does not change.
+
+`rust-pipe` is the `rust` image with that setting, compared with `rust` and its second name `rust-b` in suites
+A, B, and C, by the rules above. In suite B the stub writes to the pipe in the pieces Chromium's source shows:
+at most 64 KiB, and the terminator by itself.
+
+Expected:
+
+1. End to end, no document gets measurably faster: the Rust server is 1 to 4% of the CPU time of a PDF, and
+   the transport only a part of that.
+2. In suite B, large documents cost the server less CPU, because nothing is masked. Large PDFs can cost more,
+   because they arrive in more pieces.
+3. Memory and start-up do not change.
+
+What it is for, apart from speed: no debugging port is open, and Chromium exits when the server's end of the
+pipe closes, even if the server was killed.

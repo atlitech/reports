@@ -13,7 +13,11 @@ use tokio_util::sync::CancellationToken;
 use super::support::{
     HttpServer, LONG, TestEngine, count_pages, eventually, is_pdf, processes_mentioning, title,
 };
-use crate::{BrowserKind, NetworkMode, browser::find, devtools::Connection};
+use crate::{
+    BrowserKind, BrowserOptions, BrowserTransport, NetworkMode,
+    browser::{BrowserProcess, find},
+    devtools::Connection,
+};
 
 async fn chrome() -> Option<MutexGuard<'static, ()>> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
@@ -270,9 +274,7 @@ async fn dropped_conversions_leave_no_page_in_the_browser() {
     }
     eventually("everything is released", || engine.is_idle()).await;
 
-    let probe = Connection::connect(engine.browser().endpoint(), TimeSpan::from_secs(30))
-        .await
-        .unwrap();
+    let probe = engine.browser().probe().await;
     let started = std::time::Instant::now();
     loop {
         let reply = probe
@@ -287,7 +289,6 @@ async fn dropped_conversions_leave_no_page_in_the_browser() {
         assert!(started.elapsed() < LONG, "{contexts}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    probe.close();
     assert!(is_pdf(&engine.pdf("<p>After</p>").await));
     assert_eq!(engine.browsers().launches(), 1);
     engine.shutdown().await;
@@ -318,9 +319,7 @@ async fn a_crashed_page_fails_fast_and_a_killed_browser_is_replaced() {
     let engine = TestEngine::new(|_, _| {});
     engine.pdf("<p>Start the browser</p>").await;
     let browser = engine.browser();
-    let probe = Connection::connect(browser.endpoint(), TimeSpan::from_secs(30))
-        .await
-        .unwrap();
+    let probe = browser.probe().await;
 
     let crash = async {
         let target = find_page(&probe, "doomed").await;
@@ -549,4 +548,25 @@ async fn local_files_cannot_be_read_through_navigation() {
         }
     }
     engine.shutdown().await;
+}
+
+/// A pipe ends with the process that holds it, however that process ends, and Chromium goes with it. With
+/// a WebSocket it would stay behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_whose_pipe_closes_exits_by_itself() {
+    need_chrome!();
+    let options = BrowserOptions {
+        transport: BrowserTransport::Pipe,
+        no_sandbox: std::env::var_os("REPORTS_TEST_SANDBOX").is_none(),
+        disable_dev_shm_usage: true,
+        startup_timeout: TimeSpan::from_secs(60),
+        ..BrowserOptions::default()
+    };
+    let process = BrowserProcess::launch(&options, true, &CancellationToken::new())
+        .await
+        .unwrap();
+    process.pipe().unwrap().close();
+    let exit = tokio::time::timeout(Duration::from_secs(20), process.exited()).await;
+    process.dispose().await;
+    assert!(exit.is_ok(), "the browser kept running");
 }

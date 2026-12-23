@@ -57,10 +57,12 @@ impl BrowserInstance {
         let connected = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(EngineError::Canceled),
-            connected = timeout(
-                limit,
-                Connection::connect(process.endpoint(), browser.command_timeout),
-            ) => connected
+            connected = timeout(limit, async {
+                match process.pipe() {
+                    Some(connection) => Ok(connection.clone()),
+                    None => Connection::connect(process.endpoint(), browser.command_timeout).await,
+                }
+            }) => connected
                 .unwrap_or(Err(EngineError::Canceled))
                 .map_err(|error| EngineError::unavailable(format!(
                     "Could not connect to the browser's DevTools endpoint: {error}"
@@ -178,8 +180,17 @@ impl BrowserInstance {
         self.process.profile_directory()
     }
 
-    pub(crate) fn endpoint(&self) -> &str {
-        self.process.endpoint()
+    /// A connection for a test to look at the browser with: another one, or the only one a pipe has.
+    pub(crate) async fn probe(&self) -> Connection {
+        match self.process.pipe() {
+            Some(connection) => connection.clone(),
+            None => Connection::connect(
+                self.process.endpoint(),
+                reports_core::TimeSpan::from_secs(30),
+            )
+            .await
+            .unwrap(),
+        }
     }
 
     pub(crate) fn pending_commands(&self) -> usize {

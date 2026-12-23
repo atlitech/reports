@@ -76,6 +76,20 @@ services:
     profiles: [rust]
     image: ${RUST_IMAGE:-rustexp-server:rust}
 
+  # The control of comparisons between two settings of the Rust server.
+  rust-b:
+    <<: *variant
+    profiles: [rust-b]
+    image: ${RUST_IMAGE:-rustexp-server:rust}
+
+  rust-pipe:
+    <<: *variant
+    profiles: [rust-pipe]
+    image: ${RUST_IMAGE:-rustexp-server:rust}
+    environment:
+      <<: *atli-environment
+      ReportsEngine__Browser__Transport: Pipe
+
   gotenberg:
     <<: *limits
     profiles: [gotenberg]

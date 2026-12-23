@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
+memchr = "2.8"
 sha1 = "0.11.0"
 
 [lints]

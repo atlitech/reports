@@ -7,6 +7,8 @@
 //! The engine starts its browser with a minimal environment, so set these through
 //! `ReportsEngine:Browser:EnvironmentVariables`:
 //!
+//! With `--remote-debugging-pipe` it uses descriptors 3 and 4, as Chromium does, and opens no port.
+//!
 //! | Variable | Meaning |
 //! | --- | --- |
 //! | `FAKE_BROWSER_PDF_BYTES` | Size of every PDF (default 65536) |
@@ -19,12 +21,14 @@
 
 use fake_browser::{
     message::{self, Command},
-    pdf, ws,
+    pdf, pipe, ws,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::{self, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{FromRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -66,6 +70,13 @@ fn main() -> io::Result<()> {
     });
     shared.pdf(shared.config.pdf_bytes, USUAL_CHUNK);
 
+    if std::env::args().any(|argument| argument == "--remote-debugging-pipe") {
+        let served = serve_pipe(&shared);
+        if let Err(error) = &served {
+            problem(&format!("the pipe failed: {error}"));
+        }
+        return served;
+    }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     eprintln!(
         "\nDevTools listening on ws://{}/devtools/browser/fake-browser",
@@ -137,7 +148,12 @@ impl Shared {
 
 /// The sending half of the connection, shared with the thread that sends delayed replies.
 #[derive(Clone)]
-struct Outbox(Arc<Mutex<TcpStream>>);
+struct Outbox(Arc<Mutex<Out>>);
+
+enum Out {
+    Socket(TcpStream),
+    Pipe(UnixStream),
+}
 
 impl Outbox {
     fn send(&self, parts: &[&[u8]]) -> io::Result<()> {
@@ -145,8 +161,10 @@ impl Outbox {
     }
 
     fn frame(&self, opcode: u8, parts: &[&[u8]]) -> io::Result<()> {
-        let mut stream = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        ws::write(&mut *stream, opcode, false, parts)
+        match &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Out::Socket(stream) => ws::write(stream, opcode, false, parts),
+            Out::Pipe(stream) => pipe::write(stream, parts),
+        }
     }
 }
 
@@ -193,7 +211,31 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     };
     stream.write_all(&response)?;
 
-    let outbox = Outbox(Arc::new(Mutex::new(stream.try_clone()?)));
+    let outbox = Outbox(Arc::new(Mutex::new(Out::Socket(stream.try_clone()?))));
+    let mut reader = ws::Reader::new(io::BufReader::with_capacity(64 * 1024, stream), HEAD);
+    converse(|message| reader.read(message), outbox, shared)
+}
+
+fn serve_pipe(shared: &Shared) -> io::Result<()> {
+    // SAFETY: a browser started with --remote-debugging-pipe is given these two, and nothing else in this
+    // process has opened or closed a descriptor before this point that could be one of them.
+    #[allow(unsafe_code)]
+    let (commands, replies) = unsafe { (OwnedFd::from_raw_fd(3), OwnedFd::from_raw_fd(4)) };
+    let outbox = Outbox(Arc::new(Mutex::new(Out::Pipe(UnixStream::from(replies)))));
+    let mut reader = io::BufReader::with_capacity(256 * 1024, UnixStream::from(commands));
+    converse(
+        |message| pipe::read(&mut reader, HEAD, message),
+        outbox,
+        shared,
+    )
+}
+
+/// Answers messages until there are no more.
+fn converse(
+    mut read: impl FnMut(&mut ws::Message) -> io::Result<bool>,
+    outbox: Outbox,
+    shared: &Shared,
+) -> io::Result<()> {
     let (delayed, due) = mpsc::channel();
     let timer = outbox.clone();
     thread::spawn(move || send_when_due(&due, &timer));
@@ -207,10 +249,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         last_id: 0,
         started: Instant::now(),
     };
-    let mut reader = ws::Reader::new(io::BufReader::with_capacity(64 * 1024, stream), HEAD);
     let mut message = ws::Message::default();
     let served = loop {
-        match reader.read(&mut message) {
+        match read(&mut message) {
             Ok(true) => {}
             Ok(false) => break Ok(()),
             Err(error) => break Err(error),

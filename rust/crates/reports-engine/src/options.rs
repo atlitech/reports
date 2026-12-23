@@ -38,6 +38,17 @@ impl BrowserKind {
     }
 }
 
+/// How the engine talks to the browser. The .NET engine knows only the WebSocket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserTransport {
+    /// A WebSocket to a port the browser opens on the loopback interface.
+    #[default]
+    WebSocket,
+    /// A socket pair only the two processes have. No port is open, and the browser exits when the
+    /// engine's end closes, even if the engine's process was killed.
+    Pipe,
+}
+
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -45,6 +56,7 @@ impl BrowserKind {
 )]
 pub struct BrowserOptions {
     pub kind: BrowserKind,
+    pub transport: BrowserTransport,
     /// `None` searches the standard install locations of `kind`.
     pub executable_path: Option<PathBuf>,
     pub headless: bool,
@@ -139,6 +151,7 @@ impl Default for BrowserOptions {
     fn default() -> Self {
         Self {
             kind: BrowserKind::Chrome,
+            transport: BrowserTransport::WebSocket,
             executable_path: None,
             headless: true,
             no_sandbox: false,
@@ -287,6 +300,14 @@ impl BrowserOptions {
                 "Browser:Kind",
                 &[("Chrome", BrowserKind::Chrome), ("Edge", BrowserKind::Edge)],
                 defaults.kind,
+            )?,
+            transport: section.choice(
+                "Browser:Transport",
+                &[
+                    ("WebSocket", BrowserTransport::WebSocket),
+                    ("Pipe", BrowserTransport::Pipe),
+                ],
+                defaults.transport,
             )?,
             executable_path: section
                 .get("Browser:ExecutablePath")

@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     env, io,
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    os::unix::{fs::PermissionsExt, net::UnixStream, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
@@ -12,7 +12,11 @@ use std::{
     time::Duration,
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use command_fds::{CommandFdExt, FdMapping};
+use rustix::{
+    net::sockopt,
+    process::{Pid, Signal, kill_process_group},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::{Child, Command},
@@ -23,20 +27,26 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::{arguments, environment, finder};
 use crate::{
-    BrowserOptions, error::EngineError, format::seconds, telemetry::category::BROWSER_PROCESS,
+    BrowserOptions, BrowserTransport, devtools::Connection, error::EngineError, format::seconds,
+    telemetry::category::BROWSER_PROCESS,
 };
 
 /// The prefix of every profile directory the engine creates in the temporary directory.
 const PROFILE_DIRECTORY_PREFIX: &str = "atli-reports-";
 
 const ENDPOINT_MARKER: &str = "DevTools listening on ";
+/// Where Chromium expects its debugging pipe: it reads commands from the first and writes to the second.
+const PIPE_FDS: [i32; 2] = [3, 4];
+/// What to ask for as the pipe's buffer in each direction. Linux gives as much of it as
+/// `net.core.wmem_max` allows; macOS starts from 8 KiB, which would cut every message to pieces.
+const PIPE_BUFFER_SIZE: usize = 1024 * 1024;
 const OUTPUT_TAIL_LINES: usize = 10;
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A browser process the engine launched, with its temporary profile directory.
 ///
-/// The process reports its `DevTools` endpoint on standard error. Standard output and error are
+/// The process reports its `DevTools` endpoint on standard error, unless it has a pipe. Standard output and error are
 /// drained for its whole life, so a chatty browser never blocks on a full pipe.
 ///
 /// The browser leads a process group of its own. Killing the group reaches every process of the
@@ -47,6 +57,8 @@ pub(crate) struct BrowserProcess {
     id: u32,
     profile_directory: PathBuf,
     endpoint: String,
+    /// The connection to a browser that was given a pipe.
+    pipe: Option<Connection>,
     exit: watch::Receiver<Option<i32>>,
     output: Arc<Output>,
     /// Whether the process is dead and its profile deleted, as far as that is possible.
@@ -69,7 +81,21 @@ impl BrowserProcess {
             .tempdir()
             .map_err(|error| EngineError::Unexpected(error.to_string()))?;
 
-        let mut child = Command::new(&executable)
+        let failed = |error: io::Error| {
+            EngineError::unavailable(describe_start_failure(&executable, &error))
+        };
+        let mut command = Command::new(&executable);
+        let pipe = match options.transport {
+            BrowserTransport::WebSocket => None,
+            BrowserTransport::Pipe => {
+                let (stream, mappings) = open_pipe().map_err(failed)?;
+                command
+                    .fd_mappings(mappings)
+                    .map_err(|error| failed(io::Error::other(error)))?;
+                Some(Connection::over_pipe(stream, options.command_timeout))
+            }
+        };
+        let child = command
             .args(arguments::build(
                 options,
                 profile_directory.path(),
@@ -81,10 +107,16 @@ impl BrowserProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .spawn()
-            .map_err(|error| {
-                EngineError::unavailable(describe_start_failure(&executable, &error))
-            })?;
+            .spawn();
+        // The command holds the browser's end of the pipe. While it is open here too, the pipe would not
+        // end with the browser.
+        drop(command);
+        let mut child = child.map_err(|error| {
+            if let Some(connection) = &pipe {
+                connection.close();
+            }
+            failed(error)
+        })?;
 
         let output = Arc::new(Output::default());
         let id = child.id().unwrap_or_default();
@@ -96,6 +128,7 @@ impl BrowserProcess {
             id,
             profile_directory: profile_directory.keep(),
             endpoint: String::new(),
+            pipe,
             exit,
             output,
             disposed: AtomicBool::new(false),
@@ -135,7 +168,12 @@ impl BrowserProcess {
         self.id
     }
 
-    /// The browser's `DevTools` WebSocket address.
+    /// The connection to the browser, when that is a pipe.
+    pub(crate) const fn pipe(&self) -> Option<&Connection> {
+        self.pipe.as_ref()
+    }
+
+    /// The browser's `DevTools` WebSocket address. Empty when it has a pipe.
     pub(crate) fn endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -156,12 +194,24 @@ impl BrowserProcess {
         }
     }
 
+    /// Completes once the browser takes commands. Never, if it does not get there.
+    async fn reachable(&self) {
+        let Some(connection) = &self.pipe else {
+            return self.output.endpoint_reported.cancelled().await;
+        };
+        // A browser with a pipe reports nothing, so ask it something.
+        let version = connection.message("Browser.getVersion");
+        if connection.send(version).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn wait_for_endpoint(&self, options: &BrowserOptions) -> Result<String, EngineError> {
         let limit = options.startup_timeout.limit().unwrap_or(Duration::MAX);
         let reported = timeout(limit, async {
             tokio::select! {
                 biased;
-                () = self.output.endpoint_reported.cancelled() => None,
+                () = self.reachable() => None,
                 code = self.exited() => Some(code),
             }
         });
@@ -172,6 +222,9 @@ impl BrowserProcess {
                 self.output.describe()
             )));
         };
+        if exit_code.is_none() && self.pipe.is_some() {
+            return Ok(String::new());
+        }
         if exit_code.is_some() {
             // Give the pumps a moment to read the browser's last words, which explain the exit.
             let _ = timeout(Duration::from_millis(500), self.output.pumps.wait()).await;
@@ -201,6 +254,9 @@ impl BrowserProcess {
     /// Kills the process tree, waits for the browser to exit, and only then deletes the profile
     /// directory, which its processes would otherwise keep writing to. Repeating it does no harm.
     pub(crate) async fn dispose(&self) {
+        if let Some(connection) = &self.pipe {
+            connection.close();
+        }
         let killed = self.kill();
         if timeout(EXIT_TIMEOUT, self.exited()).await.is_err() {
             let error = killed.map_or_else(
@@ -270,6 +326,9 @@ impl Drop for BrowserProcess {
         if *self.disposed.get_mut() {
             return;
         }
+        if let Some(connection) = &self.pipe {
+            connection.close();
+        }
         let _ = self.kill();
         for _ in 0..5 {
             if remove_directory(&self.profile_directory).is_ok() {
@@ -278,6 +337,31 @@ impl Drop for BrowserProcess {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// A socket pair for the browser's debugging pipe: the engine's end, and the browser's as its two
+/// descriptors. Chromium only reads, writes, and shuts them down, so they need not be pipes, whose
+/// buffers are smaller.
+fn open_pipe() -> io::Result<(tokio::net::UnixStream, Vec<FdMapping>)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    for end in [&ours, &theirs] {
+        // A smaller buffer is slower, not wrong.
+        let _ = sockopt::set_socket_send_buffer_size(end, PIPE_BUFFER_SIZE);
+        let _ = sockopt::set_socket_recv_buffer_size(end, PIPE_BUFFER_SIZE);
+    }
+    ours.set_nonblocking(true)?;
+    let [reads, writes] = PIPE_FDS;
+    let mappings = vec![
+        FdMapping {
+            parent_fd: theirs.try_clone()?.into(),
+            child_fd: reads,
+        },
+        FdMapping {
+            parent_fd: theirs.into(),
+            child_fd: writes,
+        },
+    ];
+    Ok((tokio::net::UnixStream::from_std(ours)?, mappings))
 }
 
 fn find_executable(options: &BrowserOptions) -> Result<PathBuf, EngineError> {

@@ -56,10 +56,13 @@ internal abstract class BenchmarkTarget(
       "atli" => new AtliTarget(port),
       // The variants of rust/EXPERIMENT.md. They take Atli's request; atli-b is atli's own image
       // under a second name, the A/A control.
-      "atli-b" or "atli-jit" or "rust" => new AtliTarget(port, name.ToLowerInvariant()),
+      "atli-b" or "atli-jit" or "rust" or "rust-b" or "rust-pipe" => new AtliTarget(
+        port,
+        name.ToLowerInvariant()
+      ),
       "gotenberg" => new GotenbergTarget(port),
       _ => throw new ArgumentException(
-        $"Unknown target '{name}'. Known targets: atli, gotenberg, atli-b, atli-jit, rust."
+        $"Unknown target '{name}'. Known targets: atli, gotenberg, atli-b, atli-jit, rust, rust-b, rust-pipe."
       ),
     };
 }
