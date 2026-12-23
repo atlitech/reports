@@ -52,9 +52,9 @@ RUN find crates -name '*.rs' -exec touch {} + \
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS browser
 ARG TARGETARCH
 # Keep these plain ARG <name>=<value> lines: .github/scripts/chrome-headless-shell.sh rewrites them.
-ARG CHROME_VERSION=158.0.8127.91
-ARG CHROME_SHA256_AMD64=95fd6e7f5c7244545102abd33ae7a01b58d84e19e646416a5a50f34d13c92a01
-ARG CHROME_SHA256_ARM64=8d7a9a98ef485a4bf084381a46f54feb19636b7c7eb6d30ddac631ac2397d680
+ARG CHROME_VERSION=159.0.8154.112
+ARG CHROME_SHA256_AMD64=698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802
+ARG CHROME_SHA256_ARM64=c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
