@@ -1,7 +1,7 @@
 name: chrome-headless-shell update
 
 # Daily, proposes the newest stable chrome-headless-shell for the server image. When Chrome for
-# Testing's stable channel is newer than the version src/Atli.Reports.Server/Dockerfile pins (never
+# Testing's stable channel is newer than the version rust/Dockerfile pins (never
 # older), and both downloads the image needs (linux64 and linux-arm64) exist, it commits the new pin
 # on top of main to the automation/chrome-headless-shell branch, replacing what the branch had, and
 # opens a pull request for it, or updates the one that is open. Merging it runs
@@ -154,7 +154,7 @@ jobs:
           title="build(server): chrome-headless-shell $FROM → $TO"
           body="$(
             cat <<BODY
-          Chrome for Testing's stable channel is at chrome-headless-shell \`$TO\`. This pins it in \`src/Atli.Reports.Server/Dockerfile\`, replacing \`$FROM\`.
+          Chrome for Testing's stable channel is at chrome-headless-shell \`$TO\`. This pins it in \`rust/Dockerfile\`, replacing \`$FROM\`.
 
           - **Downloads:** the \`linux64\` and \`linux-arm64\` builds the image uses exist ([Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/), [versions with downloads](https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json)).
           - **Release notes:** [Chrome Releases posts that mention $TO](https://chromereleases.googleblog.com/search?q=$TO).

@@ -5,10 +5,17 @@ import sys
 
 
 def select(paths):
+    server = any(p.startswith(('rust/', 'deploy/', 'benchmarks/fixtures/', 'src/Atli.Reports.Client/', '.github/')) and
+                 not (p.startswith('rust/') and p.endswith('.md')) or
+                 p in ('scripts/create-reports-api-key.sh', '.devcontainer/tools/chrome-headless-shell-install.sh')
+                 for p in paths)
     runtime = any(p.startswith(('src/', 'examples/', '.github/', 'deploy/', 'scripts/')) or p in
                   ('Directory.Build.props', 'Directory.Packages.props', 'global.json', 'Atli.Reports.slnx')
                   or p.startswith('tests/Atli.Reports.AppHost.Tests/') for p in paths)
-    return {'runtime': runtime,
+    return {'server': server,
+            # The example AppHost runs the server too.
+            'aspire': runtime or server,
+            'runtime': runtime,
             'devcontainer': any(p.startswith('.devcontainer/') for p in paths),
             'benchmark': 'benchmarks/load/compose.yaml' in paths}
 

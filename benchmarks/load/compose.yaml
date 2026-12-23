@@ -29,7 +29,7 @@ services:
     image: ${ATLI_IMAGE:-atli-reports-server:bench}
     build:
       context: ../..
-      dockerfile: src/Atli.Reports.Server/Dockerfile
+      dockerfile: rust/Dockerfile
     ports: &atli-ports
       - "127.0.0.1:${ATLI_PORT:-18080}:8080"
     # Chromium's sandbox needs this profile: Docker's default plus user namespaces
@@ -47,7 +47,7 @@ services:
       # of caller authentication/quotas so concurrency measures engine capacity, not admission.
       ReportsServer__Authentication__Mode: None
       ReportsServer__Limits__MaxConcurrentRequestsPerCaller: "128"
-      # Engine knobs bind from ReportsEngine__* (see src/Atli.Reports.Server/appsettings.json, which
+      # Engine knobs bind from ReportsEngine__* (see rust/crates/reports-server/appsettings.json, which
       # already sets WarmUpOnStartup, Headless, DisableDevShmUsage, a 30 s CommandTimeout, a 60 s
       # ConversionTimeout, and a queue of 100 with a 30 s QueueTimeout; the Dockerfile sets the
       # chrome-headless-shell ExecutablePath). Chromium's sandbox stays on. None are changed for the

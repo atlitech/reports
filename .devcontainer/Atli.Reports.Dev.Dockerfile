@@ -10,7 +10,7 @@ RUN su vscode -c "/bin/bash /tmp/node_bun-install.sh" 2>&1
 # Install chrome-headless-shell (as root: it installs system packages), the version the server image
 # pins unless the CHROME_VERSION build argument says otherwise. The files keep their repository
 # layout, which is how the install script finds the pin.
-COPY src/Atli.Reports.Server/Dockerfile /tmp/atli/src/Atli.Reports.Server/Dockerfile
+COPY rust/Dockerfile /tmp/atli/rust/Dockerfile
 COPY .github/scripts/chrome-headless-shell.sh /tmp/atli/.github/scripts/chrome-headless-shell.sh
 COPY .devcontainer/tools/chrome-headless-shell-install.sh /tmp/atli/.devcontainer/tools/chrome-headless-shell-install.sh
 ARG CHROME_VERSION=

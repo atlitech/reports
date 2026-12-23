@@ -63,7 +63,7 @@ From the repository root:
 
 ```bash
 scripts/create-reports-api-key.sh
-docker compose -f src/Atli.Reports.Server/docker-compose.yml up --build
+docker compose -f deploy/docker-compose.yml up --build
 curl --config .reports-secrets/client.curl http://localhost:8080/convert \
   -H 'Content-Type: application/json' \
   -d '{"html":"<!doctype html><h1>Hello, PDF</h1>"}' --output hello.pdf
@@ -110,7 +110,7 @@ ReportsServer__Authentication__Jwt__TenantsPermission=reports.tenants
 ReportsServer__Authentication__Jwt__CallerIdClaimType=sub
 ```
 
-The standard ASP.NET Core JWT bearer handler validates the issuer, audience, signing key,
+The server validates the issuer, audience, signing key,
 signature, expiration, and lifetime (30 seconds of clock tolerance), using HTTPS metadata and
 signing-key discovery. The caller must also have the required permission. A valid token without
 that permission gets `403`; a missing or invalid credential gets `401`, never a login redirect.
@@ -224,8 +224,8 @@ the profile lets processes hold belong to an unprivileged range of host user IDs
 | Where | How |
 | --- | --- |
 | Docker | `docker run --security-opt seccomp=deploy/seccomp/chromium.json ...` |
-| Docker Compose | `security_opt: ["seccomp=<path to deploy/seccomp/chromium.json>"]`, as in [`docker-compose.yml`](../src/Atli.Reports.Server/docker-compose.yml) |
-| Kubernetes | A `Localhost` profile installed on every node, and `hostUsers: false` (Kubernetes 1.33+, containerd 2.0+ or CRI-O 1.25+, Linux 6.3+); see [the example](../deploy/kubernetes/reports.yaml) |
+| Docker Compose | `security_opt: ["seccomp=<path to deploy/seccomp/chromium.json>"]`, as in [`docker-compose.yml`](../deploy/docker-compose.yml) |
+| Kubernetes | A `Localhost` profile installed on every node, and `hostUsers: false` (Kubernetes 1.33+, containerd 2.0+ or CRI-O 1.25+, Linux 6.3+); see [what a node needs](../deploy/README.md#what-a-node-needs) |
 | Aspire, local runs | `AddReportsServer` passes the profile to Docker or Podman |
 | Aspire deployment targets | Configure the profile on the target, or opt out explicitly; see [the Aspire guide](aspire.md#deploy) |
 | Azure Container Apps | No seccomp setting; [the template](../deploy/azure/reports.bicep) opts out explicitly. Whether its runtime permits user namespaces is unverified. |
@@ -269,7 +269,7 @@ bind from `ReportsServer`; environment variables use `__` separators.
 | --- | --- | --- |
 | `MaxConcurrentRequests` | 128 | All admitted conversions in this server process, uploads and streams included |
 | `Limits:MaxConcurrentRequestsPerCaller` | 4 | Concurrent admitted requests per authenticated caller |
-| `Limits:MaxRequestBodyBytes` | 10485760 | Request bytes; a tighter Kestrel limit still wins |
+| `Limits:MaxRequestBodyBytes` | 10485760 | Request bytes; a tighter `Kestrel:Limits:MaxRequestBodySize` still wins |
 | `Limits:RequestTimeout` | `00:01:30` | Body reading, engine queue, rendering, and response streaming |
 
 `Callers:0:CallerId` plus `Callers:0:Limits:*` overrides individual limits, inheriting unspecified
@@ -295,14 +295,15 @@ needs a supported credential helper; production JWT conversions use the applicat
 
 For teams deploying the ordinary container without Aspire, checked-in examples are available:
 
-- [Kubernetes](../deploy/kubernetes/reports.yaml): two replicas, private ClusterIP service, explicit
-  uppercase HTTP startup/readiness/liveness probes, disruption budget, read-only root, writable
+- [Kubernetes](../deploy/kubernetes/reports.yaml): small pods that scale out and in, private ClusterIP service, explicit
+  startup/readiness/liveness probes, disruption budget, read-only root, writable
   bounded `/tmp`, non-root execution, no capabilities, no service-account token, denied egress, and
   the `Localhost` seccomp profile Chromium's sandbox needs, which you install on every node first,
   and a user namespace of the pod's own (`hostUsers: false`).
   Label authorized calling pods `reports-client=true` in the same namespace and supply the API key.
-  The cluster CNI must actually enforce NetworkPolicy. The optional [HPA](../deploy/kubernetes/hpa.yaml)
-  requires metrics-server and representative load testing.
+  The cluster CNI must actually enforce NetworkPolicy. The [HPA](../deploy/kubernetes/hpa.yaml)
+  requires metrics-server and representative load testing. [deploy/README.md](../deploy/README.md) has the reason for
+  every value, other sizes, and what to do when an alert fires.
 - [Azure Container Apps](../deploy/azure/reports.bicep): an existing environment, internal ingress,
   API-key verifier secret, two minimum replicas, HTTP scaling, and explicit probes/deadlines. Image,
   environment, caller, and verifier are parameters. It provisions no broad managed identity.
@@ -317,7 +318,7 @@ a particular public tag has shipped. The 2 CPU / 4 GiB resource limits are start
 not a throughput guarantee. Load-test actual reports and monitor queue wait, failures, CPU, and memory.
 
 For Kubernetes, install the seccomp profile on every node that can run the pod, at
-`/var/lib/kubelet/seccomp/atli-reports/chromium.json` (the manifest's header explains why it is a
+`/var/lib/kubelet/seccomp/atli-reports/chromium.json` ([deploy/README.md](../deploy/README.md#what-a-node-needs) explains why it is a
 `Localhost` profile and what it means for Ubuntu 23.10+ nodes). Generate credentials, then create
 `reports-auth` in your selected namespace from the server file. Remove diagnostics permission for an
 ordinary application key first:
@@ -325,7 +326,7 @@ ordinary application key first:
 ```bash
 kubectl --namespace <namespace> create secret generic reports-auth \
   --from-env-file=.reports-secrets/server.env
-kubectl --namespace <namespace> apply -f deploy/kubernetes/reports.yaml
+kubectl --namespace <namespace> apply -k deploy/kubernetes
 ```
 
 The Kubernetes example uses API keys and self-contained assets so it needs no outbound connections.
@@ -378,11 +379,11 @@ and container and sandbox runtimes, and incident-response procedures.
 
 ## Validation
 
-The test suites cover API-key verification/rotation/expiry, real JWT validation and permission
+The test suites, those of the Rust server and [`rust/conformance`](../rust/conformance/README.md) against its image, cover API-key verification/rotation/expiry, real JWT validation and permission
 checks, forged identity claims, admission/cancellation/deadlines, client credential transport,
 network policy/address validation, asset limits and redirects, browser environment reduction, and
 real Chromium network sentinels. `.github/scripts/smoke-test-server-image.sh` checks the actual
-NativeAOT image with authentication, a read-only filesystem, minimal capabilities, anonymous
+image with authentication, a read-only filesystem, minimal capabilities, anonymous
 probe privacy, and a browser environment canary. Under `deploy/seccomp/chromium.json` it checks that
 no browser process runs with `--no-sandbox` and that renderers run outside the browser's user namespace;
 under Docker's default profile, that the server fails closed with the remedy in its health details
@@ -391,7 +392,7 @@ the profile allows, and that it answers `clone3` with `ENOSYS`. `chromium-seccom
 verifies the profile against its pinned upstream and refuses one that allows `clone3` or unfiltered
 namespace syscalls.
 `smoke-test-server-jwt.py` validates real HTTPS
-discovery, RSA signatures, token lifetime, audience/issuer, and permissions in the NativeAOT image.
+discovery, RSA signatures, token lifetime, audience/issuer, and permissions in the image.
 `validate-kubernetes-security.sh` creates and removes a disposable kind cluster to exercise
 authenticated conversions, Chromium's sandbox under the `Localhost` profile inside the pod's own
 user namespace, the seccomp probe in each pod, probes, blocked external assets, and rolling restarts. The default
@@ -400,7 +401,7 @@ without a load/scaling test. These checks do not prove hostile-browser containme
 customer's cloud network policy. The Azure template is compile-validated; it has not been deployed
 to a live Azure subscription by this test suite.
 
-References: [ASP.NET JWT authentication](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/configure-jwt-bearer-authentication),
+References:
 [ACA service authorization](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra),
 [Kubernetes service accounts](https://kubernetes.io/docs/concepts/security/service-accounts/),
 [OWASP SSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html).

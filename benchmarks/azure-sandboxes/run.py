@@ -263,13 +263,11 @@ def write_requests(work, credentials):
 def build_context(work):
     context = work / "context"
     context.mkdir()
-    paths = ["global.json", "Directory.Build.props", "Directory.Packages.props", ".editorconfig",
-             "src/Atli.Reports.Engine", "src/Atli.Reports.Client", "src/Atli.Reports.Hosting",
-             "src/Atli.Reports.Server"]
+    paths = ["rust/Dockerfile", "rust/Cargo.toml", "rust/Cargo.lock", "rust/crates"]
     archive = subprocess.run(["git", "-C", str(REPO), "archive", "HEAD", *paths],
                              capture_output=True, check=True).stdout
     subprocess.run(["tar", "-x", "-C", str(context)], input=archive, check=True)
-    shutil.copy(context / "src/Atli.Reports.Server/Dockerfile", context / "Dockerfile")
+    shutil.copy(context / "rust/Dockerfile", context / "Dockerfile")
     return context
 
 

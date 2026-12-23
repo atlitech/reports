@@ -2,7 +2,7 @@
 # Installs chrome-headless-shell from Chrome for Testing, the browser the Atli Reports server image
 # ships and the README recommends, with the libraries and fonts it needs. Runs as root.
 #
-# The version is the one the server image pins (src/Atli.Reports.Server/Dockerfile, read through
+# The version is the one the server image pins (rust/Dockerfile, read through
 # .github/scripts/chrome-headless-shell.sh), so the dev container tests against the same browser.
 # Both files are looked up relative to this script, as in the repository. CHROME_VERSION overrides
 # it: a version such as 154.0.8037.92, or `stable` for Chrome for Testing's current stable release

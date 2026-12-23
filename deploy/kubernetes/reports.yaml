@@ -1,51 +1,26 @@
-# Private, self-hosted deployment for application-owned templates. This is not a hostile-HTML
-# sandbox. Before applying, create reports-auth from scripts/create-reports-api-key.sh's server.env,
-# select the namespace, and replace the image with a tested immutable image from your registry.
+# The Reports server as many small pods: 1 CPU each, one conversion at a time, scaled by hpa.yaml.
+# ../README.md has the reason for every value and the values for pods of 0.5 and 2 CPUs.
 #
-# Chromium runs with its own sandbox, which needs unprivileged user namespaces. The pod therefore
-# uses the seccomp profile deploy/seccomp/chromium.json (Docker's default plus those namespaces; see
-# deploy/seccomp/README.md) instead of RuntimeDefault, which denies them. Install the file on every
-# node that can run the pod, under the kubelet's seccomp root:
-#   /var/lib/kubelet/seccomp/atli-reports/chromium.json
-# for example with your node provisioning, or by copying it onto each node. Without it the kubelet
-# cannot create the container ("cannot load seccomp profile"); under RuntimeDefault the browser
-# cannot start and /health/details says why. The file is already resolved for containers without
-# capabilities, because containerd reads Localhost profiles as plain OCI seccomp and ignores
-# Docker's conditional rules. The profile lets every process in the pod, not only Chromium, create
-# user and network namespaces with capabilities inside them, which widens the kernel surface open
-# to a compromised server; deploy/seccomp/README.md ("What the profile allows") explains the trade.
-#
-# The pod also runs in a user namespace of its own (hostUsers: false): its user IDs map to an
-# unprivileged range on the node, not to the node's own. The capabilities the profile lets a process
-# hold in the namespaces it creates then belong to that range, which narrows what a compromised
-# server or browser process could do with them; kernel code they reach stays exposed. Chromium nests
-# its sandbox's namespaces inside the pod's. This needs Kubernetes 1.33 or later (on by default;
-# GA in 1.36), containerd 2.0+ or CRI-O 1.25+, and Linux 6.3+ on the node for the idmapped mounts
-# volumes need. A node that cannot run it fails to start the pod (validated only in kind); remove
-# the line on such clusters. Where the UserNamespacesSupport feature is off (before 1.33, unless
-# enabled), the API server drops the field and the pod runs with the node's users, so check that
-# `kubectl get pod -o jsonpath='{.spec.hostUsers}'` prints false.
-#
-# Ubuntu 23.10+ and 24.04 nodes also restrict unprivileged user namespaces through AppArmor
-# (kernel.apparmor_restrict_unprivileged_userns=1), for AppArmor-unconfined processes. Containers
-# under Docker's default AppArmor profile keep the sandbox there (verified in CI on Ubuntu 24.04
-# with Docker 28.0.4); pods under containerd's default profile on Ubuntu nodes were not tested. If
-# the browser fails closed on such a node, check its AppArmor profile first. Pods that run
-# AppArmor-unconfined need the sysctl set to 0 on the node; kind clusters are one case, because
-# containerd inside a kind node applies no AppArmor profile. Only for trusted HTML on nodes that
-# cannot allow user namespaces, use RuntimeDefault and set ReportsEngine__Browser__NoSandbox=true
-# instead.
+# Before applying: select the namespace, replace the image with an immutable one from your registry, and
+#   - create the secret reports-auth from scripts/create-reports-api-key.sh's server.env;
+#   - install deploy/seccomp/chromium.json on every node, as
+#     /var/lib/kubelet/seccomp/atli-reports/chromium.json. Chromium's sandbox needs it, and without it the
+#     kubelet cannot create the container. ../README.md explains this, what hostUsers: false needs from
+#     a node, and AppArmor on Ubuntu nodes.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: reports
 spec:
-  replicas: 2
+  # No replicas: the autoscaler owns the number, and a value here would reset it on every apply. Without
+  # hpa.yaml, set it to 2 or more.
   revisionHistoryLimit: 3
+  # A new version whose browser dies young shows it within 10 s. Until then the old pods stay.
+  minReadySeconds: 15
   strategy:
     rollingUpdate:
       maxUnavailable: 0
-      maxSurge: 1
+      maxSurge: 25%
   selector:
     matchLabels:
       app: reports
@@ -55,44 +30,93 @@ spec:
         app: reports
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 90
-      # The pod runs in a user namespace of its own (see above).
+      # Otherwise every Service of the namespace adds variables to the server's environment.
+      enableServiceLinks: false
       hostUsers: false
+      # DrainDelay (5 s) + HostOptions__ShutdownTimeout (80 s, its default) + up to 12 s to close Chrome, send the
+      # last telemetry, and exit. An idle pod is gone right after the DrainDelay.
+      terminationGracePeriodSeconds: 100
       securityContext:
         runAsNonRoot: true
         runAsUser: 1654
         runAsGroup: 1654
-        fsGroup: 1654
-        # deploy/seccomp/chromium.json, installed on the node (see above).
         seccompProfile:
           type: Localhost
           localhostProfile: atli-reports/chromium.json
+      # A preference, not a rule: on a full cluster, a pod next to another is better than none.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: &pods
+            matchLabels:
+              app: reports
+          # Counts the pods of one version only, so that a rolling update spreads too.
+          matchLabelKeys: [pod-template-hash]
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: *pods
+          matchLabelKeys: [pod-template-hash]
       containers:
         - name: reports
-          image: atli-reports-server:security
+          image: reports-server-rust:local
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 8080
+            # Metrics for Prometheus. Not in the Service, so clients of the server do not reach it; ../monitoring
+            # scrapes the pods.
+            - name: metrics
+              containerPort: 9464
           envFrom:
             - secretRef:
                 name: reports-auth
           env:
             - name: ReportsEngine__Network__Mode
               value: Disabled
+            # The defaults, said here so that a change of theirs does not change this deployment: over a pipe Chrome
+            # opens no port, and exits with the server.
+            - name: ReportsEngine__Browser__Transport
+              value: Pipe
             - name: ReportsEngine__Concurrency__MaxConcurrentConversions
-              value: "2"
+              value: "1"
             - name: ReportsEngine__Concurrency__MaxQueueLength
               value: "8"
-            - name: ReportsEngine__Browser__ShutdownTimeout
-              value: "00:01:10"
+            # Short, so that a client hears 503 with Retry-After in time to try another pod.
+            - name: ReportsEngine__Concurrency__QueueTimeout
+              value: "00:00:10"
+            # A document that waits for its signal holds the only slot without using it. Shorter than the queue's
+            # patience, so that whoever waits behind it still gets a turn here.
+            - name: ReportsEngine__MaxSignalWait
+              value: "00:00:08"
+            # The longest a conversion may take before its client hears a 504, the wait for the slot included. Well
+            # below the 90 s that a request may take and the 100 s after which many HTTP clients give up. The slot is
+            # free once the conversion has given its page back, which takes longer only when Chrome hangs.
+            - name: ReportsEngine__ConversionTimeout
+              value: "00:00:30"
+            # More than running plus queued: one application may use all of a pod, and what is too much then gets
+            # the queue's 503, which every client of ours retries, not this limit's 429. With several, give each
+            # less, so that no one can fill the queue alone: for example 4, or per caller with
+            # ReportsServer__Callers__0__CallerId and ReportsServer__Callers__0__Limits__MaxConcurrentRequestsPerCaller.
+            - name: ReportsServer__Limits__MaxConcurrentRequestsPerCaller
+              value: "16"
+            # After SIGTERM, keep accepting until every node has stopped sending new connections here.
+            - name: HostOptions__DrainDelay
+              value: "00:00:05"
+            - name: OTEL_METRICS_EXPORTER
+              value: prometheus
+            - name: OTEL_EXPORTER_PROMETHEUS_HOST
+              value: "0.0.0.0"
           resources:
             requests:
               cpu: "1"
               memory: 1Gi
+            # One conversion uses up to 1.3 CPUs for moments. Room above the request makes an invoice take 34 ms
+            # instead of 57, and costs nothing on a node that is busy: there, the request is what counts.
             limits:
               cpu: "2"
-              memory: 4Gi
+              memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -105,30 +129,30 @@ spec:
             httpGet:
               path: /health/live
               port: http
-              scheme: HTTP
-            periodSeconds: 5
-            failureThreshold: 24
+            periodSeconds: 1
             timeoutSeconds: 3
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /health/ready
               port: http
-              scheme: HTTP
-            periodSeconds: 5
+            periodSeconds: 2
             timeoutSeconds: 3
             failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /health/live
               port: http
-              scheme: HTTP
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
       volumes:
+        # Chromium's profile, its shared memory, and every PDF until it is sent. In memory it is faster than
+        # a node's disk and leaves nothing behind, but it counts towards the memory limit.
         - name: temporary
           emptyDir:
-            sizeLimit: 512Mi
+            medium: Memory
+            sizeLimit: 128Mi
 ---
 apiVersion: v1
 kind: Service
@@ -148,7 +172,9 @@ kind: PodDisruptionBudget
 metadata:
   name: reports
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
+  # A pod that is not ready serves nobody, so it must not keep a node from being drained.
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app: reports
@@ -171,6 +197,14 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-  # The API-key profile and self-contained documents need no network egress. JWT signing-key
-  # discovery and OTLP export require narrowly scoped extra rules; do not add unrestricted egress.
+    # Prometheus, by the namespace it runs in.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9464
+  # API keys and self-contained documents need no egress. JWT signing keys, an OTLP collector, and approved
+  # assets each need a narrow rule; do not add unrestricted egress.
   egress: []

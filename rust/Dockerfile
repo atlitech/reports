@@ -6,8 +6,11 @@
 # Build arguments:
 #   ALLOCATOR            The global allocator: system (the default), mimalloc, or jemalloc.
 #   CHROME_VERSION       The chrome-headless-shell version from Chrome for Testing, with the SHA-256 of its two
-#   CHROME_SHA256_AMD64  downloads. .github/scripts/chrome-headless-shell.sh writes all three, here and the version in
-#   CHROME_SHA256_ARM64  src/Atli.Reports.Server/Dockerfile. To build another version, pass its checksums as well.
+#   CHROME_SHA256_AMD64  downloads. .github/scripts/chrome-headless-shell.sh writes all three.
+#   CHROME_SHA256_ARM64  To build another version, pass its checksums as well.
+#
+# It needs nothing of BuildKit, and builds for AMD64 if nothing says otherwise: Azure builds it for Container Apps
+# Sandboxes, with a builder of its own.
 #
 # The base images are pinned by the digest of their multi-arch index; Dependabot updates them.
 
@@ -35,7 +38,7 @@ COPY --from=manifests /src ./
 RUN if [ "$ALLOCATOR" = jemalloc ]; then apt-get update && apt-get install -y --no-install-recommends make; fi
 RUN cargo build --release --locked -p reports-server --no-default-features --features "$ALLOCATOR"
 COPY rust/crates/ crates/
-# The link is for provisioning services up to 0.26.2, which start the image by the .NET server's name.
+# The link is the name by which provisioning services start the image, the one the .NET server had.
 # Cargo compares modification times, and the checkout's can be older than the stand-ins'.
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked -p reports-server --no-default-features --features "$ALLOCATOR" \
@@ -58,7 +61,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
-    case "$TARGETARCH" in \
+    case "${TARGETARCH:-amd64}" in \
       amd64) platform=linux64; sha256="$CHROME_SHA256_AMD64" ;; \
       arm64) platform=linux-arm64; sha256="$CHROME_SHA256_ARM64" ;; \
       *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
@@ -129,7 +132,7 @@ RUN set -eu; \
     chmod 711 /usr/bin/tini; \
     rm -r /tmp/no-mesa /tmp/no-mesa.deb /var/lib/apt/lists/*; \
     useradd --uid 1654 --user-group --no-create-home --no-log-init app
-COPY --link --from=browser /chrome /
+COPY --from=browser /chrome /
 # Fail the image build when the browser or a library it bundles needs a shared library that is not
 # installed; otherwise it only shows when the browser first starts, as failed conversions.
 RUN set -eu; \

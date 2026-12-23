@@ -129,7 +129,7 @@ create its sandbox fails to launch with an error that says so; see
 - [Atli Reports README](https://github.com/atlitech/reports#readme): quick starts and benchmarks
 - [Engine architecture](https://github.com/atlitech/reports/blob/main/docs/engine/architecture.md):
   lifecycle, isolation, concurrency, streaming, and telemetry
-- [Atli.Reports.Server](https://github.com/atlitech/reports/blob/main/docs/engine/server.md): the
+- [The Reports server](https://github.com/atlitech/reports/blob/main/docs/engine/server.md): the
   engine as an HTTP service in a container
 - [Atli.Reports.Client](https://www.nuget.org/packages/Atli.Reports.Client): the same
   `IHtmlToPdfConverter`, converting on that server

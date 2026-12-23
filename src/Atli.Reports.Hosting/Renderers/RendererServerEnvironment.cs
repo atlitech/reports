@@ -12,7 +12,10 @@ public static class RendererServerEnvironment
   /// <summary>The caller identity the renderer gives the gateway in its logs and limits.</summary>
   public const string GatewayCallerId = "gateway";
 
-  /// <summary>The server image's entrypoint; Sandboxes do not run the image's own.</summary>
+  /// <summary>
+  /// The server image's entrypoint; Sandboxes do not run the image's own. The name is the one the server
+  /// had until 0.26, and still a link to it in the image: so renderers from older disk images start too.
+  /// </summary>
   public static IReadOnlyList<string> Entrypoint { get; } =
   ["/usr/bin/tini", "--", "/app/Atli.Reports.Server"];
 

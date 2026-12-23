@@ -46,7 +46,7 @@ Output and build:
 
 Environment:
   ATLI_IMAGE              Atli image tag (default atli-reports-server:bench, built from
-                          src/Atli.Reports.Server/Dockerfile)
+                          rust/Dockerfile)
   ATLI_JIT_IMAGE          Image of the atli-jit target (default rustexp-bench:atli-jit)
   RUST_IMAGE              Image of the rust target (default rustexp-server:rust)
   GOTENBERG_IMAGE         Gotenberg image (default: the pinned Chromium image digest)
@@ -179,7 +179,7 @@ echo "Host load average: $(host_load)"
 if [ "$suite" != micro ]; then
   if has_target atli || has_target atli-b; then
     if [ "$build" = 1 ]; then
-      echo "Building $atli_image from src/Atli.Reports.Server/Dockerfile..."
+      echo "Building $atli_image from rust/Dockerfile..."
       compose build atli
     elif ! docker image inspect "$atli_image" >/dev/null 2>&1; then
       echo "$atli_image does not exist; run without --no-build." >&2

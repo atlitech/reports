@@ -10,8 +10,6 @@
 # namespaces through AppArmor (Ubuntu 23.10+, kernel.apparmor_restrict_unprivileged_userns=1)
 # Chromium cannot create its sandbox in them; set the sysctl to 0 for the test.
 #
-# Environment: MANIFESTS (default deploy/kubernetes) is the directory, relative to the repository, with the
-# reports.yaml and hpa.yaml to validate; the Rust server's are in rust/deploy/kubernetes.
 set -euo pipefail
 umask 077
 
@@ -21,7 +19,7 @@ kind_bin="${KIND_BIN:-kind}"
 # hostUsers: false pods (kubernetes-sigs/kind#4178).
 node_image="kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-manifests="$repo/${MANIFESTS:-deploy/kubernetes}"
+manifests="$repo/deploy/kubernetes"
 work="$(mktemp -d "${TMPDIR:-/tmp}/atli-kubernetes-validation.XXXXXX")"
 cluster="atli-reports-security-$(date +%s)-$$"
 cluster_owned=false

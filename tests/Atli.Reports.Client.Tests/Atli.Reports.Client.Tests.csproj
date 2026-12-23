@@ -18,6 +18,5 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Atli.Reports.Blazor\Atli.Reports.Blazor.csproj" />
     <ProjectReference Include="..\..\src\Atli.Reports.Client\Atli.Reports.Client.csproj" />
-    <ProjectReference Include="..\..\src\Atli.Reports.Server\Atli.Reports.Server.csproj" />
   </ItemGroup>
 </Project>

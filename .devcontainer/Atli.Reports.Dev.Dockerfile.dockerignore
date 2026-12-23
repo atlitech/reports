@@ -2,4 +2,4 @@
 *
 !.devcontainer/tools/
 !.github/scripts/chrome-headless-shell.sh
-!src/Atli.Reports.Server/Dockerfile
+!rust/Dockerfile

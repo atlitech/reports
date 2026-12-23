@@ -1,7 +1,8 @@
 # Atli Reports Server
 
-`Atli.Reports.Server` is a small NativeAOT HTTP service over `Atli.Reports.Engine`. It ships as a
-container image. Configure authentication before starting it; see [Security and production deployment](../security.md). The default document network policy rejects external assets.
+The Reports server converts HTML to PDF over HTTP. It is written in Rust ([`rust/`](../../rust/README.md)) and ships as a
+container image. Up to 0.26.2 the image was a .NET server with the same API and settings; [what differs](../../rust/DIFFERENCES.md)
+is written down, and so is [how to run it on Kubernetes](../../deploy/README.md). Configure authentication before starting it; see [Security and production deployment](../security.md). The default document network policy rejects external assets.
 
 ## `POST /convert`
 
@@ -17,8 +18,7 @@ The body is JSON: `{"html": "...", "options": {...}}`. The options mirror `PdfOp
   is a `400`.
 - `generateTaggedPdf` asks for (`true`) or against (`false`) a tagged, accessible PDF. Omitted or
   null uses the explicit `true` default; the browser always receives the resolved choice.
-- `waitTimeoutSeconds` defaults to 30 and is at most 4294967 (about 49 days, the longest wait .NET
-  timers support). With `waitForSignal` set, `-0.001` (`Timeout.InfiniteTimeSpan`) waits until the
+- `waitTimeoutSeconds` defaults to 30 and is at most 4294967 (about 49 days). With `waitForSignal` set, `-0.001` (`Timeout.InfiniteTimeSpan`) waits until the
   request is canceled, and other negative values are a `400`. A value beyond ±4294967, or one that
   is not a finite number (`"NaN"`, `"Infinity"`), is a `400` either way.
 - The body must be one JSON object sent as `application/json`. Malformed JSON, a missing `html`, a
@@ -86,20 +86,20 @@ endpoints are left out: they serve probes, not clients.
 - `GET /health/live`: the server is up and answering. It runs no engine check: restarting the
   process does not repair a browser that cannot start, and a browser that is slow to start under
   load must not get a working server killed.
-- `GET /health/ready`: the server can take conversions. It answers `200` when both of its checks
+- `GET /health/ready`: the server can take conversions. It answers `200` when its checks
   are healthy and `503` otherwise:
-  - `browser`: whether the engine can launch its browser. Unhealthy while the most recent launch
-    has failed (the browser exited at once, for example because a shared library is missing or
-    Chromium could not create its sandbox, or did not report its DevTools endpoint within
-    `Browser:StartupTimeout`), with the reason, until a launch succeeds. Healthy while the browser
+  - `browser`: whether the browser starts and opens pages. Unhealthy from the moment a launch fails (the
+    browser exited at once, for example because a shared library is missing or Chromium could not
+    create its sandbox) or a page does not open, with the reason, until a page opens. A document that
+    ends its browser does not count, if the next browser works. Healthy while the browser
     runs. Before the first launch (when
     `Browser:WarmUpOnStartup` is off) and after the browser closed (idle, recycled, crashed), healthy
     as long as the executable the next launch would start exists.
-  - `conversion_health`: unhealthy when recent conversions mostly failed (busy, canceled, and
-    invalid requests do not count).
+  - `conversion_health`: how recent conversions went, for your information. It is always healthy:
+    documents that fail say something about the documents.
 
-A failed launch does not keep the server out of rotation for good. The engine retries the launch in
-the background, after 1 second and then doubling up to 30 seconds, until one succeeds, so readiness
+A failed launch does not keep the server out of rotation for good. The server tries again in
+the background, after 1 second and then doubling up to 10 seconds, until a page opens, so readiness
 recovers on its own once the cause is fixed, without waiting for a conversion. A retry never runs
 beside a conversion's own launch: only one launch runs at a time. Shutdown stops the retries at
 once. Each attempt is an `atli.reports.browser.launch` span (with
@@ -153,12 +153,15 @@ the seccomp profile [`deploy/seccomp/chromium.json`](../../deploy/seccomp/README
 this change set it to `true`. `ReportsEngine__Browser__NoSandbox=true` opts out, only for trusted HTML
 or on a platform that cannot permit unprivileged user namespaces.
 
-Authenticated admission defaults to 10 MiB per request and four in-flight requests per caller, with a 90-second whole-request deadline. See [caller limits](../security.md#admission-and-deadlines). A tighter Kestrel limit still applies; the `Kestrel:Limits` section binds as usual:
+Authenticated admission defaults to 10 MiB per request and four in-flight requests per caller, with a 90-second whole-request deadline. See [caller limits](../security.md#admission-and-deadlines). A tighter limit in the `Kestrel:Limits` section still applies. The section keeps the name it had in the .NET server:
 
-- `Kestrel__Limits__MaxRequestBodySize`, in bytes, caps the transport request body (30,000,000 by Kestrel default); admission applies its own tighter 10 MiB default. A larger body is a `413` with problem details.
-- The other `KestrelServerLimits` settings bind the same way, for example
-  `Kestrel__Limits__MaxRequestHeadersTotalSize`, `Kestrel__Limits__KeepAliveTimeout`, or
-  `Kestrel__Limits__Http2__MaxStreamsPerConnection`.
+- `Kestrel__Limits__MaxRequestBodySize`, in bytes, caps the transport request body (30,000,000 by default); admission applies its own tighter 10 MiB default. A larger body is a `413` with problem details.
+- `MaxConcurrentConnections`, `MaxConnectionAge`, `KeepAliveTimeout`, `RequestHeadersTimeout`,
+  `MaxRequestHeadersTotalSize`, and the other limits of HTTP/1.1 connections are set the same way. The
+  server speaks HTTP/1.1 only, so the limits of HTTP/2 and HTTP/3 do nothing.
+
+The server logs a warning at its start for every setting under `ReportsEngine` or `ReportsServer` that has
+no effect, such as a misspelled one.
 
 ## Gateway mode
 
@@ -359,7 +362,7 @@ ReportsServer__Gateway__Records__VaultUri=https://reports-renderers.vault.azure.
 ## Telemetry
 
 The server exports logs, metrics, and traces over OTLP once `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
-Without it, OpenTelemetry is not registered at all. Everything follows the standard OpenTelemetry
+Without it, nothing is measured, unless `OTEL_METRICS_EXPORTER` asks for it. Everything follows the standard OpenTelemetry
 environment variables, which .NET Aspire sets for the resources it runs (they also bind from
 `appsettings.json` and the command line):
 
@@ -368,18 +371,17 @@ environment variables, which .NET Aspire sets for the resources it runs (they al
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector address, for example `http://otel-collector:4317`; switches the export on |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` (default) or `http/protobuf` |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Headers for the collector, for example an API key |
+| `OTEL_METRICS_EXPORTER` | `otlp` (default), or `prometheus`: metrics are then scraped from `/metrics` on port 9464, also without a collector |
+| `OTEL_EXPORTER_PROMETHEUS_HOST` | Where that port listens; `0.0.0.0` in a container |
 | `OTEL_SERVICE_NAME` | Service name; defaults to `atli-reports-server` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, for example `deployment.environment.name=staging` |
-
-Once the export is on, the other standard settings, such as `OTEL_BSP_SCHEDULE_DELAY` or
-`OTEL_METRIC_EXPORT_INTERVAL`, apply as in any OpenTelemetry .NET app.
 
 - **Traces**: every request except the `/health` probes, with the engine's conversion spans
   (`atli.reports.convert` and its stages) below `POST /convert`. See
   [the engine's telemetry](architecture.md#telemetry) for span names and attributes.
-- **Metrics**: ASP.NET Core and Kestrel (`http.server.request.duration` and friends, without the
-  `/health` probes), the .NET runtime (`System.Runtime`: GC, thread pool, exceptions), and the
-  engine (`atli.reports.*`).
+- **Metrics**: requests (`http.server.request.duration` and `http.server.active_requests`, without the
+  `/health` probes), conversions, the queue, the browser, and the pod's CPU and memory
+  (`atli.reports.*`). [Alerts](../../deploy/monitoring/prometheus.yaml) for them are ready to use.
 - **Logs**: whatever the `Logging` configuration lets through, with formatted messages and scopes,
   correlated with the trace that wrote them.
 
@@ -399,7 +401,7 @@ export already wired to the AppHost's dashboard.
 
 ## Container image
 
-From a checkout of the 0.26.2 release, use its Chromium seccomp profile and generate a local API
+From a checkout of the release you run, use its Chromium seccomp profile and generate a local API
 key with the supplied helper (requires OpenSSL). If you already have the generated credential
 files, run the Docker command with your existing `server.env`.
 
@@ -407,13 +409,11 @@ files, run the Docker command with your existing `server.env`.
 scripts/create-reports-api-key.sh
 docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
   --security-opt seccomp=deploy/seccomp/chromium.json \
-  ghcr.io/atlitech/reports-server:0.26.2
+  ghcr.io/atlitech/reports-server:<version>
 ```
 
-- **Build and runtime share Ubuntu 26.04** (`sdk:11.0-resolute-aot`, which carries the NativeAOT
-  toolchain, and `runtime-deps:11.0-resolute`), so the NativeAOT binary runs against the glibc it was
-  linked with. Both are pinned by the digest of their multi-arch index, and Dependabot proposes
-  new digests weekly.
+- **The base images are pinned** by the digest of their multi-arch index: Rust's to build, and Ubuntu
+  26.04 to run. Dependabot proposes new digests.
 - **The browser is `chrome-headless-shell`** from Chrome for Testing (`linux64` or `linux-arm64`),
   which renders and isolates conversions several times faster than the full browser (see
   [architecture.md](architecture.md#isolation)). Its version is pinned; see
@@ -431,9 +431,10 @@ docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
 
 ### The Chrome version
 
-The server Dockerfile pins the browser version in its `ARG CHROME_VERSION` line. Local builds,
+The [server's Dockerfile](../../rust/Dockerfile) pins the browser version in its `ARG CHROME_VERSION` line, and the
+checksums of its downloads below it. Local builds,
 pull request checks, and releases use that default, so builds from the same commit use the same
-browser unless the build argument is overridden. [Server Dockerfile](../../src/Atli.Reports.Server/Dockerfile)
+browser unless the build arguments are overridden.
 
 - **Updates come as pull requests.** A daily workflow
   ([`chrome-headless-shell-bump.yml`](../../.github/workflows/chrome-headless-shell-bump.yml))
@@ -446,7 +447,8 @@ browser unless the build argument is overridden. [Server Dockerfile](../../src/A
 - **Merging a new pin refreshes the published image.**
   [`server-image-refresh.yml`](../../.github/workflows/server-image-refresh.yml) rebuilds the most
   recently published release from its own commit with the approved browser and base-image digests, smoke-tests both
-  architectures, and moves that release's tags to it (see [Published image](#published-image)).
+  architectures, and moves that release's tags to it (see [Published image](#published-image)). Releases up to 0.26.2,
+  the .NET server, are left as they are.
   Older releases are not rebuilt; it can also be run by hand for a given release.
 
 ### Published image
@@ -458,8 +460,8 @@ architecture is smoke-tested and checked for that Chrome version before any tag 
 | Tag | Points at |
 | --- | --- |
 | `<version>-chrome<chrome>-image<hash>` | That exact build, including its base images and OS packages. It never moves. |
-| `<version>`, for example `0.26.2` | That release, with the newest Chrome it was built with. It moves when a browser or base-image refresh rebuilds the release. |
-| `<major>.<minor>`, for example `0.26` | The most recently published release of that line. A version with a pre-release suffix, such as `0.26.0-preview.1`, does not move it. |
+| `<version>`, for example `0.27.0` | That release, with the newest Chrome it was built with. It moves when a browser or base-image refresh rebuilds the release. |
+| `<major>.<minor>`, for example `0.27` | The most recently published release of that line. A version with a pre-release suffix, such as `0.27.0-preview.1`, does not move it. |
 | `latest` | The most recently published release that is not a pre-release, by version or by its GitHub release. |
 
 A refresh moves `<version>`, adds `<version>-chrome<chrome>-image<hash>`, and moves `<major>.<minor>` and
@@ -475,8 +477,8 @@ Each image carries OCI labels (`source`, `version`, `revision`, `licenses`, and
 records the build arguments, Chrome's version among them:
 
 ```bash
-docker buildx imagetools inspect ghcr.io/atlitech/reports-server:0.26.2 --format '{{ json .SBOM }}'
-docker buildx imagetools inspect ghcr.io/atlitech/reports-server:0.26.2 --format '{{ json .Provenance }}'
+docker buildx imagetools inspect ghcr.io/atlitech/reports-server:<version> --format '{{ json .SBOM }}'
+docker buildx imagetools inspect ghcr.io/atlitech/reports-server:<version> --format '{{ json .Provenance }}'
 ```
 
 The multi-arch index also has a GitHub artifact attestation (SLSA build provenance, signed through
@@ -485,7 +487,7 @@ Sigstore) from this repository's image workflow,
 release workflow or, for a refreshed image, by the refresh workflow on `main`:
 
 ```bash
-gh attestation verify oci://ghcr.io/atlitech/reports-server:0.26.2 --repo atlitech/reports
+gh attestation verify oci://ghcr.io/atlitech/reports-server:<version> --repo atlitech/reports
 ```
 
 The attested subject is the multi-arch index, so verify a tag or the index digest
@@ -495,40 +497,28 @@ resolves on one machine.
 ### Building the image
 
 ```bash
-docker build -f src/Atli.Reports.Server/Dockerfile -t atli-reports-server .
+docker build -f rust/Dockerfile -t atli-reports-server .
 scripts/create-reports-api-key.sh
 docker run -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
   --security-opt seccomp=deploy/seccomp/chromium.json atli-reports-server
 ```
 
-That builds the pinned Chrome version. To try another one, pass it as a build argument: a version
-number, or `stable` for Chrome for Testing's current stable release. `stable` is looked up when the
-browser layer is built, so `--no-cache-filter browser` makes Docker look it up again instead of
-reusing an earlier download:
-
-```bash
-docker build -f src/Atli.Reports.Server/Dockerfile -t atli-reports-server \
-  --build-arg CHROME_VERSION=stable --no-cache-filter browser .
-docker run --rm --entrypoint /opt/chrome-headless-shell/chrome-headless-shell atli-reports-server --version
-```
+That builds the pinned Chrome version. For another one, run `.github/scripts/chrome-headless-shell.sh pin <version>`
+first: it writes the version and the checksums of its downloads into the Dockerfile.
 
 The image gives its files fixed modes, so a checkout made under a strict `umask` (such as `077`)
 builds the same image.
 
-`.github/scripts/smoke-test-server-image.sh atli-reports-server` runs the checks CI runs on every
+`.github/scripts/smoke-test-rust-image.sh atli-reports-server` runs the checks CI runs on every
 image change: under the seccomp profile, the server becomes ready, rejects anonymous conversions,
 accepts authenticated conversion and OpenAPI requests, runs as a non-root user under `tini` with a
 read-only root filesystem, omits the application-secret canary from readable browser environments,
 runs Chromium with its sandbox (no `--no-sandbox`, renderers outside the browser's user namespace), and
 shuts down cleanly; under Docker's default profile, it fails closed with the remedy in
-`/health/details` and its log. CI also validates JWT authentication in the NativeAOT image and exercises the Kubernetes
+`/health/details` and its log. CI also validates JWT authentication in the image and exercises the Kubernetes
 deployment in a disposable cluster. See [validation scope](../security.md#validation).
 
 ### Throughput
 
-Measured with 50 one-page documents against a container limited to 2 CPUs and 2 GB (Linux arm64):
-
-| | Sequential | 8 concurrent clients | Left in `/tmp` |
-| --- | --- | --- | --- |
-| Before (a browser per request, Debian Chromium) | 3.0 docs/s, p50 315 ms | 2.2 docs/s, p50 3.5 s | 187 entries after 101 requests |
-| After (shared browser, isolated contexts, `chrome-headless-shell`) | 58.7 docs/s, p50 13 ms | 57.6 docs/s, p50 121 ms | the live profile only |
+[ITERATIONS.md](../../rust/ITERATIONS.md) has what the server achieves in small containers and what changed it, and
+[the comparison with the .NET server](../../benchmarks/results/2026-12-22-rust-vs-dotnet.md) where it started.

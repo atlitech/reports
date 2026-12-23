@@ -19,6 +19,8 @@ on:
     branches: [ "main" ]
     paths:
       - "src/**"
+      - "rust/**"
+      - "!rust/**.md"
       - "examples/**"
       - "tests/Atli.Reports.AppHost.Tests/**"
       - "Directory.Build.props"

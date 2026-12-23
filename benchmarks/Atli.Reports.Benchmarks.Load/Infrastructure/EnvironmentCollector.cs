@@ -13,11 +13,7 @@ internal static class EnvironmentCollector
   /// <summary>
   /// The sources whose last commit identifies the code under test.
   /// </summary>
-  private static readonly string[] EngineSources =
-  [
-    "src/Atli.Reports.Engine",
-    "src/Atli.Reports.Server",
-  ];
+  private static readonly string[] EngineSources = ["src/Atli.Reports.Engine", "rust/crates"];
 
   public static async Task<EnvironmentInfo> CollectAsync(
     string repositoryRoot,

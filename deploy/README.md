@@ -1,24 +1,60 @@
-# Running the Rust server on Kubernetes
+# Running the server on Kubernetes
 
 [`kubernetes/reports.yaml`](kubernetes/reports.yaml) and [`kubernetes/hpa.yaml`](kubernetes/hpa.yaml) run the server as
 many small pods. They need Kubernetes 1.33, metrics-server, and on every node the
-[seccomp profile](../../deploy/seccomp/README.md) of Chromium's sandbox.
+[seccomp profile](seccomp/README.md) of Chromium's sandbox: see [What a node needs](#what-a-node-needs).
 
 ```bash
 scripts/create-reports-api-key.sh
 kubectl -n <namespace> create secret generic reports-auth --from-env-file=.reports-secrets/server.env
-kubectl -n <namespace> apply -k rust/deploy/kubernetes          # after setting the image
-kubectl -n <namespace> apply -f rust/deploy/monitoring/prometheus.yaml   # with the Prometheus operator
+kubectl -n <namespace> apply -k deploy/kubernetes          # after setting the image
+kubectl -n <namespace> apply -f deploy/monitoring/prometheus.yaml   # with the Prometheus operator
 ```
 
-**While the .NET server runs in the same namespace**, apply [`beside-dotnet`](beside-dotnet/kustomization.yaml) instead of
-`kubernetes`. The names in `kubernetes` are those of the .NET manifests, so it would replace that server. `beside-dotnet`
-adds a second one, `reports-rust`, with a Service, an autoscaler, and a name in metrics of its own.
+**While the .NET server (up to 0.26.2) runs in the same namespace**, apply [`beside-dotnet`](beside-dotnet/kustomization.yaml)
+instead of `kubernetes`. The names in `kubernetes` are those its manifests had, so it would replace that server.
+`beside-dotnet` adds a second one, `reports-rust`, with a Service, an autoscaler, and a name in metrics of its own.
 
 Pods that call the server need the label `reports-client: "true"`.
 
 **Clients must retry `429` and `503`** after `Retry-After`. That is how a full pod says "try another one": the limits
 are per pod, and a Service spreads connections, not work.
+
+## What a node needs
+
+Chromium runs with its own sandbox, which needs unprivileged user namespaces. The pod therefore
+uses the seccomp profile deploy/seccomp/chromium.json (Docker's default plus those namespaces; see
+deploy/seccomp/README.md) instead of RuntimeDefault, which denies them. Install the file on every
+node that can run the pod, under the kubelet's seccomp root:
+  /var/lib/kubelet/seccomp/atli-reports/chromium.json
+for example with your node provisioning, or by copying it onto each node. Without it the kubelet
+cannot create the container ("cannot load seccomp profile"); under RuntimeDefault the browser
+cannot start and /health/details says why. The file is already resolved for containers without
+capabilities, because containerd reads Localhost profiles as plain OCI seccomp and ignores
+Docker's conditional rules. The profile lets every process in the pod, not only Chromium, create
+user and network namespaces with capabilities inside them, which widens the kernel surface open
+to a compromised server; deploy/seccomp/README.md ("What the profile allows") explains the trade.
+
+The pod also runs in a user namespace of its own (hostUsers: false): its user IDs map to an
+unprivileged range on the node, not to the node's own. The capabilities the profile lets a process
+hold in the namespaces it creates then belong to that range, which narrows what a compromised
+server or browser process could do with them; kernel code they reach stays exposed. Chromium nests
+its sandbox's namespaces inside the pod's. This needs Kubernetes 1.33 or later (on by default;
+GA in 1.36), containerd 2.0+ or CRI-O 1.25+, and Linux 6.3+ on the node for the idmapped mounts
+volumes need. A node that cannot run it fails to start the pod (validated only in kind); remove
+the line on such clusters. Where the UserNamespacesSupport feature is off (before 1.33, unless
+enabled), the API server drops the field and the pod runs with the node's users, so check that
+`kubectl get pod -o jsonpath='{.spec.hostUsers}'` prints false.
+
+Ubuntu 23.10+ and 24.04 nodes also restrict unprivileged user namespaces through AppArmor
+(kernel.apparmor_restrict_unprivileged_userns=1), for AppArmor-unconfined processes. Containers
+under Docker's default AppArmor profile keep the sandbox there (verified in CI on Ubuntu 24.04
+with Docker 28.0.4); pods under containerd's default profile on Ubuntu nodes were not tested. If
+the browser fails closed on such a node, check its AppArmor profile first. Pods that run
+AppArmor-unconfined need the sysctl set to 0 on the node; kind clusters are one case, because
+containerd inside a kind node applies no AppArmor profile. Only for trusted HTML on nodes that
+cannot allow user namespaces, use RuntimeDefault and set ReportsEngine__Browser__NoSandbox=true
+instead.
 
 ## Pod sizes
 
@@ -83,13 +119,13 @@ context for each conversion keep a document from another's content, but that is 
 between customers: a flaw in Chrome crosses it, and a document that exhausts the pod's memory takes its neighbours along.
 
 - If callers should not see that there are several deployments, put the server's
-  [gateway mode](../../docs/engine/server.md#gateway-mode) in front. It authenticates, finds the tenant's own renderer,
+  [gateway mode](../docs/engine/server.md#gateway-mode) in front. It authenticates, finds the tenant's own renderer,
   and forwards the document to it.
 - Whoever takes HTML from *its* users has as many tenants as users that distrust each other.
 - Limits by caller (`MaxConcurrentRequestsPerCaller`, taking turns in the queue) are for applications of one owner that
   should not crowd each other out. They are fairness, not isolation.
 
-[docs/security.md](../../docs/security.md) has the whole picture.
+[docs/security.md](../docs/security.md) has the whole picture.
 
 ### Scaling on conversions instead
 
@@ -132,7 +168,7 @@ A GitHub release publishes this server as `ghcr.io/atlitech/reports-server`, for
 and an attestation. **Up to 0.26.2 that image is the .NET server; from 0.27.0 on it is this one.** To go back, set the tag to
 `0.26.2`.
 
-1. Set the version in `Directory.Build.props` and in `rust/Cargo.toml`, and run `cargo check` for the lock file.
+1. Set the version in `Directory.Build.props` and in `rust/Cargo.toml`, and run `cargo check` in `rust` for the lock file.
    `release.yml` refuses a tag that is not both.
 2. Publish a GitHub release with that tag. One with a suffix, such as `0.27.0-preview.1`, moves neither `latest` nor
    `0.27`, so nobody gets it without asking for it. The NuGet packages of the same version are published with it.

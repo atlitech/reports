@@ -16,7 +16,6 @@
     <Project Path="src/Atli.Reports.Aspire.Hosting/Atli.Reports.Aspire.Hosting.csproj" />
     <Project Path="src/Atli.Reports.Aspire.Hosting.Azure/Atli.Reports.Aspire.Hosting.Azure.csproj" />
     <Project Path="src/Atli.Reports.Engine/Atli.Reports.Engine.csproj" />
-    <Project Path="src/Atli.Reports.Server/Atli.Reports.Server.csproj" />
     <Project Path="src/Atli.Reports.Blazor.Components/Atli.Reports.Blazor.Components.csproj" />
     <Project Path="src/Atli.Reports.Blazor/Atli.Reports.Blazor.csproj" />
     <Project Path="src/Atli.Reports.Blazor.Tailwind/Atli.Reports.Blazor.Tailwind.csproj" />

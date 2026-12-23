@@ -106,7 +106,7 @@ public static partial class ReportsServerBuilderExtensions
   /// <para>
   /// <c>WithImageTag</c> runs another release of the server. <c>WithDockerfile</c> builds the server
   /// from a clone of the repository instead of pulling it, for example
-  /// <c>.WithDockerfile("../reports", "src/Atli.Reports.Server/Dockerfile")</c>.
+  /// <c>.WithDockerfile("../reports", "rust/Dockerfile")</c>.
   /// </para>
   /// </remarks>
   /// <example>

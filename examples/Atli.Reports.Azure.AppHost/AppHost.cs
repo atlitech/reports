@@ -27,7 +27,7 @@ var provisioner = builder
 
 var gateway = builder
   .AddReportsGateway("reports-gateway")
-  .WithDockerfile("../..", "src/Atli.Reports.Server/Dockerfile")
+  .WithDockerfile("../..", "rust/Dockerfile")
   .WithApiKeyAuthentication("application", reportsKey, reportsKeyHash, "application")
   .WithTenantPrefix("application", "app-")
   .WithProvisioner(provisioner, provisionerKey)
