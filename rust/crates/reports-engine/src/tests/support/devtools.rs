@@ -198,6 +198,18 @@ impl State {
     }
 
     fn answer(&mut self, command: &Command, answer: Answer) {
+        if matches!(answer, Answer::Default) && command.method == "Page.setDocumentContent" {
+            for (event, parameters) in [
+                ("Page.documentOpened", json!({"frame": {"id": "target"}})),
+                ("Page.loadEventFired", json!({"timestamp": 1})),
+            ] {
+                self.send(
+                    command.connection,
+                    json!({"method": event, "params": parameters, "sessionId": command.session})
+                        .to_string(),
+                );
+            }
+        }
         let reply = match answer {
             Answer::Default => json!({"id": command.id, "result": self.default_result(command)}),
             Answer::Result(result) => json!({"id": command.id, "result": result}),
@@ -226,6 +238,7 @@ impl State {
             "Target.createTarget" => json!({"targetId": format!("target-{id}")}),
             "Target.attachToTarget" => json!({"sessionId": format!("session-{id}")}),
             "Browser.getWindowForTarget" => json!({"windowId": id}),
+            "Page.createIsolatedWorld" => json!({"executionContextId": id}),
             "Page.printToPDF" => json!({"stream": format!("pdf-{id}")}),
             "IO.read" => json!({
                 "base64Encoded": true,

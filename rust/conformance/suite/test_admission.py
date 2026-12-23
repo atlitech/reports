@@ -263,8 +263,10 @@ class ConversionTimeoutTests(Case):
         held = self.open_gate()
         server = self.serve({**gate.ENV, "ReportsEngine__Browser__CommandTimeout": "00:00:02"})
         response = server.convert(held.document("held"))
-        pattern = re.compile(r"\AFailed waiting for the page: The browser did not answer [\w.]+ within 2s\.\Z")
-        self.assert_problem(response, 504, "Timeout", LATE, pattern)
+        detail = "Failed waiting for the page: " + either(
+            rust="The document did not finish loading within 2s.", dotnet="The browser did not answer Runtime.evaluate within 2s.",
+            because="It is not the browser that does not answer.")
+        self.assert_problem(response, 504, "Timeout", LATE, detail)
 
 
 class QueueTests(Case):

@@ -20,6 +20,8 @@ pub(super) fn build(
         "--disable-gpu",
         "--hide-scrollbars",
         "--mute-audio",
+        // Nobody scrolls. Like this, a page has loaded once its lazy images and frames have.
+        "--blink-settings=lazyLoadEnabled=false",
         "--disable-background-networking",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
@@ -86,7 +88,8 @@ mod tests {
     fn defaults_run_headless_with_the_sandbox_and_shared_memory() {
         let arguments = arguments(&BrowserOptions::default(), false);
         assert!(has(&arguments, "--headless"));
-        assert!(has(&arguments, "--remote-debugging-port=0"));
+        assert!(has(&arguments, "--remote-debugging-pipe"));
+        assert!(!arguments.iter().any(|known| known.contains("-port")));
         assert!(has(&arguments, "--user-data-dir=/tmp/my profile"));
         assert!(!has(&arguments, "--no-sandbox"));
         assert!(!has(&arguments, "--disable-dev-shm-usage"));
@@ -94,14 +97,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pipe_opens_no_port() {
+    fn a_web_socket_needs_a_port() {
         let options = BrowserOptions {
-            transport: BrowserTransport::Pipe,
+            transport: BrowserTransport::WebSocket,
             ..BrowserOptions::default()
         };
         let arguments = arguments(&options, true);
-        assert!(has(&arguments, "--remote-debugging-pipe"));
-        assert!(!arguments.iter().any(|known| known.contains("-port")));
+        assert!(has(&arguments, "--remote-debugging-port=0"));
+        assert!(!has(&arguments, "--remote-debugging-pipe"));
     }
 
     #[test]

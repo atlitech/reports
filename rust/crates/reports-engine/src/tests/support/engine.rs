@@ -14,7 +14,7 @@ use crate::{
 
 /// An engine with options that suit tests. The browser runs without its sandbox, because the HTML is
 /// trusted and CI machines deny it user namespaces; set `REPORTS_TEST_SANDBOX` to run it with one. Set
-/// `REPORTS_TEST_PIPE` to talk to Chrome over a pipe.
+/// `REPORTS_TEST_PIPE` to talk to Chrome over a pipe, as the server does by default, instead of a WebSocket.
 pub(crate) struct TestEngine(Arc<Engine>);
 
 impl Deref for TestEngine {
@@ -38,13 +38,16 @@ impl TestEngine {
         options.browser.no_sandbox = std::env::var_os("REPORTS_TEST_SANDBOX").is_none();
         options.browser.disable_dev_shm_usage = true;
         options.browser.startup_timeout = TimeSpan::from_secs(60);
+        options.browser.transport = if std::env::var_os("REPORTS_TEST_PIPE").is_some() {
+            BrowserTransport::Pipe
+        } else {
+            BrowserTransport::WebSocket
+        };
         let mut tuning = Tuning::default();
         configure(&mut options, &mut tuning);
         // The scripted browsers have an executable of their own, and speak only WebSocket.
-        if options.browser.executable_path.is_none()
-            && std::env::var_os("REPORTS_TEST_PIPE").is_some()
-        {
-            options.browser.transport = BrowserTransport::Pipe;
+        if options.browser.executable_path.is_some() {
+            options.browser.transport = BrowserTransport::WebSocket;
         }
         Self(Engine::with_tuning(options, tuning, metrics).unwrap())
     }

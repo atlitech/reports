@@ -14,6 +14,7 @@ use crate::{
     NetworkOptions,
     devtools::{Reply, Session},
     error::EngineError,
+    loading::{Asset, Loading},
 };
 
 /// Enforces the network policy on one page: supplies approved assets itself and fails the conversion
@@ -36,6 +37,8 @@ enum Work {
         request_id: String,
         url: Url,
         method: String,
+        /// If it shows in the PDF, which has to wait for it.
+        _awaited: Option<Asset>,
     },
 }
 
@@ -58,7 +61,12 @@ struct Request<'a> {
 }
 
 impl NetworkController {
-    pub(crate) fn start(session: &Session, options: &NetworkOptions, proxy: DenyProxy) -> Self {
+    pub(crate) fn start(
+        session: &Session,
+        options: &NetworkOptions,
+        proxy: DenyProxy,
+        loading: Loading,
+    ) -> Self {
         let policy = Arc::new(AssetPolicy::new(options));
         let broker = Arc::new(AssetBroker::new(options.clone(), policy));
         let (sender, work) = mpsc::unbounded_channel();
@@ -70,11 +78,13 @@ impl NetworkController {
                 "Page.windowOpen" | "Network.webSocketCreated" | "Network.webTransportCreated" => {
                     session.fail(&EngineError::PolicyDenied);
                 }
-                "Fetch.requestPaused" => match judge_request(session, &judge, parameters)? {
-                    // Fails once the page is being disposed, and the request with it.
-                    Some(work) => drop(sender.send(work)),
-                    None => session.fail(&EngineError::PolicyDenied),
-                },
+                "Fetch.requestPaused" => {
+                    match judge_request(session, &judge, &loading, parameters)? {
+                        // Fails once the page is being disposed, and the request with it.
+                        Some(work) => drop(sender.send(work)),
+                        None => session.fail(&EngineError::PolicyDenied),
+                    }
+                }
                 _ => {}
             }
             Ok(())
@@ -112,6 +122,7 @@ impl NetworkController {
 fn judge_request(
     session: &Session,
     broker: &AssetBroker,
+    loading: &Loading,
     parameters: &Bytes,
 ) -> Result<Option<Work>, EngineError> {
     let paused: RequestPaused<'_> = serde_json::from_slice(parameters)
@@ -132,15 +143,16 @@ fn judge_request(
     // Never load an external document: that would allow frame navigation and turn the service into a
     // URL-to-PDF API.
     let method = paused.request.method;
+    let kind = paused.resource_type.as_deref().unwrap_or_default();
     Ok(Url::parse(url)
         .ok()
-        .filter(|url| {
-            paused.resource_type.as_deref() != Some("Document") && broker.may_fetch(url, &method)
-        })
+        .filter(|url| kind != "Document" && broker.may_fetch(url, &method))
         .map(|url| Work::Fetch {
             request_id: paused.request_id.into_owned(),
             url,
             method: method.into_owned(),
+            _awaited: matches!(kind, "Image" | "Stylesheet" | "Font" | "Script")
+                .then(|| loading.asset()),
         }))
 }
 
@@ -180,6 +192,7 @@ async fn finish(session: Session, broker: Arc<AssetBroker>, work: Work) {
             request_id,
             url,
             method,
+            _awaited,
         } => match broker.fetch(url, &method).await {
             Err(_) => false,
             Ok(asset) => {

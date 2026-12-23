@@ -10,7 +10,7 @@ differs on purpose, the test states both expectations and the reason. Each serve
 rust/conformance/run.py --image <image>                        # everything, about a minute
 rust/conformance/run.py --image <image> --server dotnet        # the same for the .NET server
 rust/conformance/run.py --image <image> -k gateway -v          # by test ID; -v shows durations
-rust/conformance/run.py --image <image> --env ReportsEngine__Browser__Transport=Pipe
+rust/conformance/run.py --image <image> --env ReportsEngine__Browser__Transport=WebSocket   # instead of the pipe
 rust/conformance/run.py --command "target/release/reports-server"
 rust/conformance/selfcheck.py --image <image> --other <image of the .NET server>   # proves that the tests can fail
 ```

@@ -232,6 +232,10 @@ impl Connection {
         self.0.closed.clone()
     }
 
+    pub(super) fn command_timeout(&self) -> TimeSpan {
+        self.0.command_timeout
+    }
+
     /// Starts a command for the browser itself.
     pub(crate) fn message(&self, method: &'static str) -> Message {
         self.session_message(method, None)
@@ -522,7 +526,7 @@ impl Connection {
 
     /// Closes the connection if the browser itself no longer answers. A page that hangs does not keep it
     /// from answering.
-    async fn close_if_hung(&self) {
+    pub(super) async fn close_if_hung(&self) {
         let limit = self.0.command_timeout.limit().unwrap_or(PROBE_TIMEOUT);
         for _ in 0..2 {
             let Ok(mut probe) = self.start_command(self.message("Browser.getVersion"), None) else {

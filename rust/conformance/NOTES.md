@@ -7,7 +7,7 @@ prints.
 
 ## Contradictions
 
-### Waiting for load
+### Waiting for load (Rust differs)
 
 `waitForSignal` documents that without it the PDF is printed "once the document has loaded". It is
 not. After `Page.setDocumentContent`, `document.readyState` is `complete` at once, so the engine's
@@ -16,11 +16,33 @@ script (`IsolatedPage.LoadedScript`) returns before the `load` event. What is wa
 | Pending resource | Printed |
 | --- | --- |
 | Script that blocks the parser, web font in use | Once it arrives |
-| Image, style sheet | Once it arrives, but after about 2 seconds without it |
+| Style sheet in the body | Once it arrives, because the wait for fonts includes it |
+| Image, any other style sheet | Once it arrives, but after about 2 seconds without it |
 | Frame, `async` script | At once, without it |
 
-So under `AllowList` or `Unrestricted`, an image slower than 2 seconds is silently missing from a
+The 2 seconds are Chromium's own (`PrintRenderFrameHelper::SetupOnStopLoadingTimeout`): printing waits that long for
+what still loads. So under `AllowList` or `Unrestricted`, an image slower than 2 seconds is silently missing from a
 `200`. The engine's own test passes because its image takes 0.7 seconds.
+
+The Rust server waits for all of these, and answers `504` when the command timeout passes first. Under `AllowList` it
+also waits for what is first asked for after the load event or by the print itself. Under `Unrestricted` it does not see
+these requests, so a background or a style sheet that a script adds after the load event, or a background only for
+print, still has Chromium's 2 seconds.
+
+### Animations (Rust differs)
+
+Whatever an animation or a transition brings in is missing from the PDF nearly always, also when it takes a
+millisecond: printing does not wait for a frame, and the first one shows the beginning. How many of 40 prints showed
+the content, on a quiet machine in two runs (Rust: 40 every time):
+
+| The content appears | .NET |
+| --- | --- |
+| within 1, 50, or 300 ms, in a page, a pseudo-element, a frame, or a shadow tree | 0 to 3 |
+| by a transition that a script starts in the next frame, or when the content comes into view | 12 to 20 |
+| by one that it starts in the frame after | 0 to 4 |
+| when an `animationend` handler runs, by `element.animate`, or in SVG | 0 |
+
+The Rust server takes everything that ends by itself to its end. What repeats for ever or is paused stays as it is.
 
 ### The deadline during an upload (Rust differs)
 
@@ -84,12 +106,12 @@ forwarded. The renderer, if it is this server, refuses it.
   A range past the end is an error only when it leaves no page to print.
 - A `<source media=print>` in a `<picture>` is chosen too late: the picture for the screen is printed,
   or none.
-- An animation that starts with the document (`animation: fade-in 1ms forwards`) may be printed at its
-  first frame. The more there is to lay out, the likelier it has ended.
-- Lazy images do not delay loading, so a document may be printed without them.
+- Lazy images do not delay loading, so a document may be printed without them. (Rust differs.)
 - A policy violation found while the PDF is being sent breaks off the response, after its status 200.
-  One that comes at the last moment, from a `fetch` nobody waits for, `onbeforeprint`, or `autofocus`, may
-  be missed: the request is refused all the same, but the answer is a `200`.
+  One that comes at the last moment, from a frame, a `fetch` nobody waits for, `onbeforeprint`, or `autofocus`, may
+  be missed: the request is refused all the same, but the answer is a `200`. (Rust differs: it asks the page once more
+  after printing, and sends nothing before the answer. What is left is a request that starts while the page prints, such
+  as a `sendBeacon` in `onbeforeprint`: 5 of 900 were reported too late.)
 - On a very busy machine, a violation can end as `500 RenderFailed`, `The page crashed or was closed while
   it was rendering`, instead of `422`.
 - `chrome://crash` does not crash a page: Chromium refuses the navigation. The suite kills the
@@ -113,6 +135,8 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 - **A dialog blocks.** `alert(1)` fails the conversion after the command timeout of 30 seconds.
 - **A silent identity provider holds up everyone in turn.** Requests with a token ask it one after the
   other, 60 seconds each: the second waits 120.
+- **A PDF that does not fit** into `/tmp` is a failed read, `500`, and so is a full `/tmp`. Rust tells them apart: a full
+  one is a `503`, because another server may have room.
 - **Messages of any size.** `fetch` of a `data:` URL of 200 MB, three times, takes the server's process
   from 100 MB to 1.2 GB.
 - **A memory bomb is the kernel's to end.** In a container of 1 GiB it kills a process, here always the
@@ -131,6 +155,9 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 | Expiry of failures after 2 minutes, forgetting known tenants after 10, readiness of a store that fails after it answered (30 seconds) | Too slow for a suite of a minute |
 | Which signal, page, or process a crash inside Chrome comes from | The suite kills the page's process with SIGKILL; other signals wait in Chrome's crash handler for 5 to 30 seconds |
 | That Kubernetes kills the whole container for one process | Docker leaves `memory.oom.group` off; the suite asserts that the kernel had to kill nothing |
+| Content that only the print reveals by an animation (`@media print { p { animation: … } }`), or that is skipped until then (`content-visibility: auto`) | Printed at its beginning by both servers, every time: Chromium starts these when it prints |
+| Closed shadow trees with animations | Out of reach for both servers |
+| A page that calls `window.stop()` while it loads | Rust answers `504` after the command timeout: Chromium then never reports the end of loading |
 | Names looked up for a document (`dns-prefetch`) | Needs a DNS server; checked by hand on 2026-12-23, nothing is asked |
 | Whether frames are drawn or images sent back for nothing | Not visible in the PDF; `bench/` measures it |
 | `499` | No client sees it. The suite checks that a client that leaves frees its slot |

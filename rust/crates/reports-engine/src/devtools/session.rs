@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
+use reports_core::TimeSpan;
 use tokio_util::sync::CancellationToken;
 
 use super::{Connection, Message, Reply};
@@ -87,6 +88,16 @@ impl Session {
     /// Fails the session's pending and future commands with `reason`.
     pub(crate) fn fail(&self, reason: &EngineError) {
         self.0.connection.terminate_session(&self.0.id, reason);
+    }
+
+    /// How long the browser may take for one command.
+    pub(crate) fn command_timeout(&self) -> TimeSpan {
+        self.0.connection.command_timeout()
+    }
+
+    /// Ends the connection, and this session with it, if the browser itself no longer answers.
+    pub(crate) async fn check_browser(&self) {
+        self.0.connection.close_if_hung().await;
     }
 
     /// Stops routing events to the session.

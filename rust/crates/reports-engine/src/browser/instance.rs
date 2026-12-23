@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -16,9 +17,10 @@ use crate::{
     EngineOptions, NetworkMode, NetworkOptions,
     devtools::{Connection, Session},
     error::EngineError,
+    loading::Loading,
     network::{DenyProxy, NetworkController},
     options::Tuning,
-    page::{IsolatedPage, dispose_context},
+    page::{IsolatedPage, PageSetup, create_world, dispose_context},
     telemetry::category::BROWSER_INSTANCE,
 };
 
@@ -86,12 +88,14 @@ impl BrowserInstance {
         Ok(Self {
             generation,
             started: Instant::now(),
-            process,
             pages: PageFactory {
+                // On the same file system as the browser's temporary files.
+                directory: Arc::from(process.profile_directory()),
                 connection: connection.clone(),
                 network: options.network.clone(),
                 pdf_read_chunk_size: tuning.pdf_read_chunk_size,
             },
+            process,
             connection,
             prepared: Mutex::default(),
         })
@@ -214,6 +218,7 @@ struct PageFactory {
     connection: Connection,
     network: NetworkOptions,
     pdf_read_chunk_size: i32,
+    directory: Arc<Path>,
 }
 
 impl PageFactory {
@@ -267,9 +272,11 @@ impl PageFactory {
         let attached: Attached = result(&self.connection.send(attach).await?)?;
 
         let session = self.connection.attach(&attached.session_id, target.id);
-        let network = proxy.map(|proxy| NetworkController::start(&session, &self.network, proxy));
-        let window = match self.set_up(&session, network.as_ref()).await {
-            Ok(window) => window,
+        let loading = Loading::follow(&session);
+        let network = proxy
+            .map(|proxy| NetworkController::start(&session, &self.network, proxy, loading.clone()));
+        let setup = match self.set_up(&session, network.as_ref(), loading).await {
+            Ok(setup) => setup,
             Err(error) => {
                 if let Some(network) = network {
                     network.dispose().await;
@@ -283,18 +290,18 @@ impl PageFactory {
             session,
             Arc::from(context_id),
             self.pdf_read_chunk_size,
-            window,
+            setup,
             network,
         ))
     }
 
-    /// Makes a new page ready for a document of any kind. Returns its window if it may be minimized, which
-    /// is only for documents without networking.
+    /// Makes a new page ready for a document of any kind.
     async fn set_up(
         &self,
         session: &Session,
         network: Option<&NetworkController>,
-    ) -> Result<Option<i32>, EngineError> {
+        loading: Loading,
+    ) -> Result<PageSetup, EngineError> {
         session.subscribe(|session, method, _| {
             // Nobody will answer a dialog, and the page waits until somebody does.
             if method == "Page.javascriptDialogOpening" {
@@ -307,15 +314,23 @@ impl PageFactory {
         if let Some(network) = network {
             network.enable(session).await?;
         }
+        Ok(PageSetup {
+            world: create_world(session, session.target_id()).await?,
+            window: self.window(session).await,
+            loading,
+            directory: Arc::clone(&self.directory),
+        })
+    }
+
+    /// The page's window, which is minimized only for documents without networking. Without it, they only
+    /// take a little longer.
+    async fn window(&self, session: &Session) -> Option<i32> {
         if self.network.mode != NetworkMode::Disabled {
-            return Ok(None);
+            return None;
         }
-        // Without it, documents only take a little longer.
         let window = session.message("Browser.getWindowForTarget");
-        let window = session.send(window).await.ok();
-        Ok(window
-            .and_then(|window| result::<Window>(&window).ok())
-            .map(|window| window.id))
+        let window = session.send(window).await.ok()?;
+        result::<Window>(&window).ok().map(|window| window.id)
     }
 }
 

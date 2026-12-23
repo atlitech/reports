@@ -172,6 +172,10 @@ impl BrowserProcess {
         self.id
     }
 
+    pub(crate) fn profile_directory(&self) -> &Path {
+        &self.profile_directory
+    }
+
     /// The connection to the browser, when that is a pipe.
     pub(crate) const fn pipe(&self) -> Option<&Connection> {
         self.pipe.as_ref()
@@ -643,13 +647,6 @@ fn parse_endpoint(line: &str) -> Option<String> {
 /// empty directory.
 fn is_sandbox_failure(line: &str) -> bool {
     line.contains("No usable sandbox!") || line.contains("sys_chroot(\"/proc/self/fdinfo/\")")
-}
-
-#[cfg(test)]
-impl BrowserProcess {
-    pub(crate) fn profile_directory(&self) -> &Path {
-        &self.profile_directory
-    }
 }
 
 #[cfg(test)]

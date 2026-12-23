@@ -90,7 +90,7 @@ Process = collections.namedtuple("Process", "pid parent state command")
 class Server:
     """One running server. Use it as a context manager, or call `stop()`."""
 
-    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, regardless=None):
+    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, tmpfs=None, regardless=None):
         """`regardless` holds settings that a test is about, which run.py --env does not change."""
         self.name = f"{RUN}-{next(_numbers)}"
         self.env = {
@@ -106,7 +106,7 @@ class Server:
             _live.add(self)
         try:
             if Target.in_docker():
-                self._start_container(mounts, network, hosts or {}, memory)
+                self._start_container(mounts, network, hosts or {}, memory, tmpfs)
             else:
                 self._start_process(mounts)
             if Target.fault is not None and wait:
@@ -120,7 +120,7 @@ class Server:
 
     # Starting
 
-    def _start_container(self, mounts, network, hosts, memory):
+    def _start_container(self, mounts, network, hosts, memory, tmpfs):
         arguments = [
             "run", "--detach", "--name", self.name, "--label", f"{LABEL}={RUN}",
             "--publish", "127.0.0.1::8080", "--security-opt", f"seccomp={SECCOMP}",
@@ -133,6 +133,8 @@ class Server:
             arguments += ["--network", network]
         if memory:  # without swap, as in Kubernetes
             arguments += ["--memory", memory, "--memory-swap", memory]
+        if tmpfs:
+            arguments += ["--tmpfs", tmpfs]
         for source, target in mounts:
             arguments += ["--mount", f"type=bind,source={source},target={target}"]
         for key, value in self.env.items():

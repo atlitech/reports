@@ -3,7 +3,7 @@
 import time
 
 from . import gate, pdf
-from .case import FAILED, LATE, Case, either, only
+from .case import FAILED, LATE, UNAVAILABLE, Case, either, only
 from .server import Target
 
 WEB_SOCKET, PIPE = ({"ReportsEngine__Browser__Transport": name} for name in ("WebSocket", "Pipe"))
@@ -21,9 +21,9 @@ class LargeMessageTests(Case):
 
     cost = 22
 
-    def assert_fails_alone(self, transport, code):
+    def assert_fails_alone(self, code):
         needs_docker(self)
-        server = self.serve({"ReportsEngine__Concurrency__MaxConcurrentConversions": 4}, regardless=transport)
+        server = self.serve({"ReportsEngine__Concurrency__MaxConcurrentConversions": 4}, regardless=PIPE)
         self.assert_converted(server.convert("<p>x"))
         browser, before = server.browser().pid, server.peak_memory()
         # It runs as long as the other one does, and longer.
@@ -41,12 +41,27 @@ class LargeMessageTests(Case):
         self.assertEqual(server.get("/health/ready").status, 200)
 
     def test_a_large_data_url_again_and_again(self):
-        # Over a WebSocket, the browser itself drops messages above 256 MiB.
-        self.assert_fails_alone({}, "const url = 'data:,' + 'x'.repeat(200e6); for (let i = 0; i < 3; i++) fetch(url)")
+        self.assert_fails_alone("const url = 'data:,' + 'x'.repeat(200e6); for (let i = 0; i < 3; i++) fetch(url)")
+
+    def test_over_a_web_socket_it_takes_everybody_along(self):
+        # The price of that setting: such a message can only be skipped on a pipe. The browser is replaced.
+        needs_docker(self)
+        server = self.serve({"ReportsEngine__Concurrency__MaxConcurrentConversions": 4}, regardless=WEB_SOCKET)
+        self.assert_converted(server.convert("<p>x"))
+        browser, before = server.browser().pid, server.peak_memory()
+        neighbour = self.start(server, "<p>x", waitForSignal="never")
+        response = server.convert("<!DOCTYPE html><script>setTimeout(() => fetch('data:,' + 'x'.repeat(80e6)), 500)</script>",
+                                  waitForSignal="never")
+        detail = "Failed waiting for the page: The DevTools connection to the browser was lost."
+        for answer in (response, neighbour.read_response()):
+            self.assert_problem(answer, 503, "BrowserUnavailable", UNAVAILABLE, detail, retry_after=5)
+        self.assertEqual(server.pdf("<title>after</title>").title, "after")
+        self.assertNotEqual(server.browser().pid, browser)
+        self.assertLess(server.peak_memory() - before, 150, "megabytes more at the peak")
 
     def test_one_message_over_half_a_gigabyte(self):
-        # Only the pipe carries it. Each quotation mark takes two bytes in the message.
-        self.assert_fails_alone(PIPE, "fetch('data:,' + '\"'.repeat(275e6))")
+        # A WebSocket does not even carry it: the browser drops messages above 256 MiB. Each quotation mark takes two bytes in the message.
+        self.assert_fails_alone("fetch('data:,' + '\"'.repeat(275e6))")
 
 
 @only("rust", because=UNBOUNDED)

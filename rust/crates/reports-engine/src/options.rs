@@ -47,11 +47,14 @@ impl BrowserKind {
 /// How the engine talks to the browser. The .NET engine knows only the WebSocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BrowserTransport {
-    /// A WebSocket to a port the browser opens on the loopback interface.
-    #[default]
+    /// A WebSocket to a port the browser opens on the loopback interface. A message that is too long to
+    /// store ends the connection, and with it every conversion in the browser; one document with a script
+    /// can cause that.
     WebSocket,
-    /// A socket pair only the two processes have. No port is open, and the browser exits when the
-    /// engine's end closes, even if the engine's process was killed.
+    /// A socket pair only the two processes have. No port is open, a message that is too long fails only
+    /// the document it is about, and the browser exits when the engine's end closes, even if the engine's
+    /// process was killed.
+    #[default]
     Pipe,
 }
 
@@ -160,7 +163,7 @@ impl Default for BrowserOptions {
     fn default() -> Self {
         Self {
             kind: BrowserKind::Chrome,
-            transport: BrowserTransport::WebSocket,
+            transport: BrowserTransport::Pipe,
             executable_path: None,
             headless: true,
             no_sandbox: false,
@@ -583,6 +586,7 @@ mod tests {
         );
         assert!(options.browser.idle_timeout.is_infinite());
         assert!(!options.browser.warm_up_on_startup);
+        assert_eq!(options.browser.transport, BrowserTransport::Pipe);
         assert_eq!(options.network.mode, NetworkMode::Disabled);
     }
 

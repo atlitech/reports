@@ -15,6 +15,10 @@ const READ_SIZE: usize = 64 * 1024;
 /// The longest buffer to keep. A piece of a PDF takes 1.4 MB; the memory for anything longer is given back.
 const KEPT_SIZE: usize = 2 * 1024 * 1024;
 
+/// Up to this length a message is copied out of the buffer. Whoever waits for it would otherwise hold on to
+/// all of the buffer, and the next read would need another one.
+const SMALL_SIZE: usize = 4 * 1024;
+
 /// How much is kept of each end of a message that is too long.
 const END_SIZE: usize = 4 * 1024;
 
@@ -33,7 +37,7 @@ pub(super) struct PipeReader {
 /// What the pipe carried.
 #[derive(Debug)]
 pub(super) enum Received {
-    /// A slice of what was received.
+    /// A slice of what was received, unless it is small.
     Message(Bytes),
     TooLong(Ends),
 }
@@ -60,8 +64,13 @@ impl PipeReader {
     /// The next message. `None` at the end of the stream.
     pub(super) async fn next(&mut self) -> io::Result<Option<Received>> {
         loop {
-            if let Some(mut message) = self.take_message() {
-                let length = message.len();
+            if let Some(length) = self.find_end() {
+                if length <= SMALL_SIZE {
+                    let message = Bytes::copy_from_slice(&self.buffer[..length]);
+                    self.buffer.advance(length + 1);
+                    return Ok(Some(Received::Message(message)));
+                }
+                let mut message = self.take(length);
                 if length > self.max_message_size {
                     let tail = BytesMut::from(&message[length - END_SIZE..]);
                     message.truncate(END_SIZE);
@@ -100,8 +109,9 @@ impl PipeReader {
         self.buffer = BytesMut::from(&self.buffer[length..]);
         self.scanned = END_SIZE;
         loop {
-            if let Some(mut message) = self.take_message() {
-                length += message.len();
+            if let Some(rest) = self.find_end() {
+                let mut message = self.take(rest);
+                length += rest;
                 let tail = message.split_off(message.len() - END_SIZE);
                 return Ok(Some(Received::TooLong(Ends { head, tail, length })));
             }
@@ -115,16 +125,20 @@ impl PipeReader {
         }
     }
 
-    /// The message that ends in the buffer, if one does. Otherwise all of the buffer is scanned.
-    fn take_message(&mut self) -> Option<BytesMut> {
+    /// The length of the message that ends in the buffer, if one does. Otherwise all of the buffer is scanned.
+    fn find_end(&mut self) -> Option<usize> {
         let Some(length) = memchr::memchr(0, &self.buffer[self.scanned..]) else {
             self.scanned = self.buffer.len();
             return None;
         };
-        let mut message = self.buffer.split_to(self.scanned + length + 1);
-        message.truncate(message.len() - 1);
-        self.scanned = 0;
-        Some(message)
+        Some(std::mem::take(&mut self.scanned) + length)
+    }
+
+    /// Takes a message of this length and its terminator out of the buffer.
+    fn take(&mut self, length: usize) -> BytesMut {
+        let mut message = self.buffer.split_to(length + 1);
+        message.truncate(length);
+        message
     }
 
     /// Lets go of the buffer's memory. What it holds of the next message is copied.

@@ -466,6 +466,8 @@ impl Connection<'_> {
             "Page.addScriptToEvaluateOnNewDocument" => {
                 self.reply(command, "{\"identifier\":\"1\"}")
             }
+            // The page's own world is the first.
+            "Page.createIsolatedWorld" => self.reply(command, "{\"executionContextId\":2}"),
             "Page.setDocumentContent" => self.set_content(command, id),
             "Runtime.evaluate" => {
                 if session.debugger {

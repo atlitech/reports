@@ -9,7 +9,7 @@ use tracing::{Instrument, Span};
 
 use crate::{
     browser::{BrowserLease, BrowserManager},
-    document::is_static,
+    document::{Life, life},
     error::{EngineError, canceled, conversion_timeout, signal_timeout},
     health::ConversionTracker,
     limiter::{Admission, Limiter, Permit},
@@ -282,8 +282,9 @@ impl HtmlToPdf {
                 .await?;
         }
         progress.stage = CONTENT_STAGE;
+        let life = life(&html, &options);
         if let Some(window) = page.window()
-            && is_static(&html, &options)
+            && life == Life::None
         {
             page.hold_still(window)
                 .instrument(progress.span.clone())
@@ -300,7 +301,9 @@ impl HtmlToPdf {
             "atli.reports.page.wait",
             atli.reports.page.wait_for = if signal.is_some() { "signal" } else { "load" },
         );
-        wait(page, signal).instrument(progress.span.clone()).await?;
+        wait(page, signal, life)
+            .instrument(progress.span.clone())
+            .await?;
 
         progress.stage = PRINT_STAGE;
         progress.clock.enter("print");
@@ -310,7 +313,9 @@ impl HtmlToPdf {
             atli.reports.pdf.size = tracing::field::Empty,
         );
         let size = page
-            .print(&options, sink, || progress.clock.enter("stream"))
+            .print(&options, sink, signal.is_none(), || {
+                progress.clock.enter("stream");
+            })
             .instrument(progress.span.clone())
             .await?;
         self.metrics.pdf_written(size);
@@ -370,13 +375,18 @@ impl From<EngineError> for Failure {
     }
 }
 
-/// Waits for the signal if there is one, else for the document and its fonts.
-async fn wait(page: &IsolatedPage, signal: Option<(&str, TimeSpan)>) -> Result<(), Failure> {
+/// Waits for the signal if there is one, else until the document has loaded. In either case, what moves in
+/// it is taken to its end: a signal says that the content is there, not which frame of a fade to print.
+async fn wait(
+    page: &IsolatedPage,
+    signal: Option<(&str, TimeSpan)>,
+    life: Life,
+) -> Result<(), Failure> {
     let Some((name, limit)) = signal else {
-        return Ok(page.wait_for_load().await?);
+        return Ok(page.settle(true, life).await?);
     };
     if page.wait_for_signal(limit).await? {
-        return Ok(());
+        return Ok(page.settle(false, life).await?);
     }
     tracing::warn!(
         target: CONVERTER,

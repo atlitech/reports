@@ -11,7 +11,7 @@ use super::support::{
     processes_mentioning,
 };
 use crate::{
-    BrowserOptions, NetworkMode,
+    BrowserOptions, BrowserTransport, NetworkMode,
     browser::BrowserProcess,
     error::{EngineError, SANDBOX_REMEDY},
     options::Tuning,
@@ -31,6 +31,7 @@ fn engine(fake: &FakeBrowser, tune: impl FnOnce(&mut Tuning)) -> TestEngine {
 async fn launch(fake: &FakeBrowser) -> Result<BrowserProcess, EngineError> {
     let options = BrowserOptions {
         executable_path: Some(fake.path()),
+        transport: BrowserTransport::WebSocket,
         ..BrowserOptions::default()
     };
     BrowserProcess::launch(&options, None, true, &CancellationToken::new()).await

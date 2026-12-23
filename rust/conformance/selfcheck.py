@@ -94,6 +94,10 @@ DEFECTS = [
     ("no header", ["--rewrite", '"headerTemplate"=>"headerTemplat_"'], ["DisguisedTests.test_scripts_in_a_header"]),
     ("what is no script is one", ["--rewrite", "text/x=>module"], ["DisguisedTests.test_what_is_no_script"]),
     ("no proxy that refuses requests", ["-e", ENGINE + "Network__Mode=Unrestricted"], ["PortTests.test_the_browser_listens"]),
+    ("lazy images that wait for somebody to scroll", ["-e", ENGINE + "Browser__ExtraArguments__0=--blink-settings=lazyLoadEnabled=true"],
+     ["SlowLoadingTests.test_what_is_slow"]),
+    ("animations that end as they begin", ["--rewrite", "to{visibility:visible}=>to{visibility:hidden }"],
+     ["MovingTests.test_what_ends", "MovingTests.test_after_a_signal"]),
     ("no limit per tenant", ["-e", "ReportsServer__Gateway__MaxConcurrentRequestsPerTenant=50"], ["TenantLimitTests.test_the_gateways_limit"]),
 ]
 
@@ -102,25 +106,30 @@ DEFECTS = [
 DIFFERENT = {
     "test_admission": [
         "CallerLimitTests.test_whether_a_refusal", "CallerLimitTests.test_refused_requests", "DeadlineTests.test_a_steady_upload",
-        "QueueTests.test_a_caller_with_many",
+        "QueueTests.test_a_caller_with_many", "ConversionTimeoutTests.test_the_command_timeout",
     ],
+    "test_convert": ["SlowLoadingTests.test_what_is_slow", "SlowLoadingTests.test_what_never", "LargePdfTests.test_a_pdf_larger"],
     "test_health": [
         "HealthTests.test_failures_of_the_browser", "HealthTests.test_whether_a_signal", "BadDocumentTests.test_a_document_that_closes",
         "BadDocumentTests.test_a_page_that_crashes", "BadDocumentTests.test_a_script_without_end",
         "BadDocumentTests.test_a_signal_that_never", "BadDocumentTests.test_impossible_options", "BadDocumentTests.test_pages_that",
     ],
     "test_neighbours": ["DialogTests.test_a_dialog"],
+    "test_network": ["AllowListTests.test_what_takes_longer"],
     "test_options": [
         "PdfOptionTests.test_enormous_paper", "RejectedOptionTests.test_values_out", "RejectedOptionTests.test_numbers_that_are_not",
     ],
     "test_routes": ["AcceptTests.test_errors_outside", "AcceptTests.test_errors_of_the_endpoint"],
     "test_signal": ["SignalTests.test_a_long_name"],
+    "test_static": ["ScriptFreeTests.test_animations"],
     "test_validation": ["ContentTypeTests.test_unknown_and_quoted"],
 }
 # What only one of them has.
 OWN = {
     "rust": {
-        "test_health": ["FrozenBrowserTests"], "test_neighbours": ["LargeMessageTests", "MemoryTests", "PortTests.test_with_the_pipe"],
+        "test_convert": ["LargePdfTests.test_in_a_full"], "test_health": ["FrozenBrowserTests"],
+        "test_moving": ["MovingTests.test_what_ends", "MovingTests.test_a_page_that_breaks", "MovingTests.test_after_a_signal"],
+        "test_neighbours": ["LargeMessageTests", "MemoryTests", "PortTests.test_with_the_pipe"],
         "test_rollout": ["DrainTests", "ConnectionAgeTests"], "test_security": ["SilentIssuerTests"],
     },
     "dotnet": {"test_health": ["HealthTests.test_failed_conversions_make"]},

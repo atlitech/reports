@@ -2,8 +2,8 @@
 
 A held document loads a script from this listener, which answers only once the test releases it. The
 script blocks the parser, so the conversion runs exactly as long as the test wants, and its request
-proves that the conversion runs. That replaces sleeping and hoping. (An image would not do: see
-"Waiting for load" in NOTES.md.) The server under test must allow it: ENV selects unrestricted
+proves that the conversion runs. That replaces sleeping and hoping. (An image would not do for the
+.NET server: see "Waiting for load" in NOTES.md.) The server under test must allow it: ENV selects unrestricted
 networking. `pages` serves documents of the test's own, for
 navigation and for storage, which need an origin.
 """

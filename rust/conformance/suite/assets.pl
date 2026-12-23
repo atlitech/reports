@@ -20,6 +20,7 @@ my %pages = (
     '/style.css'  => ['text/css', 'body{background:#0f0}'],
     '/image.svg'  => ['image/svg+xml', $svg],
     '/slow.svg'   => ['image/svg+xml', $svg, 1],
+    '/late.svg'   => ['image/svg+xml', $svg, 3],
     '/hang'       => ['text/plain', 'late', 20],
     '/script.js'  => ['text/javascript', 'document.title = "script ran";'],
     '/data.json'  => ['application/json', '{"value":"fetched"}'],

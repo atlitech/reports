@@ -8,7 +8,7 @@ request that was sent although the conversion was refused.
 import pathlib
 import unittest
 
-from .case import DENIED, Case, deviates
+from .case import DENIED, Case, deviates, either
 from .server import LABEL, RUN, Server, Target, docker, wait_for
 
 SCRIPT = pathlib.Path(__file__).with_name("assets.pl")
@@ -108,7 +108,7 @@ ESCAPES = {
     "a refresh": f'<meta http-equiv="refresh" content="0;url={ASSETS}/next">',
     "a form": f'<form action="{ASSETS}/next"></form><script>document.forms[0].submit()</script>',
 }
-# Nothing in the document waits for these, so it might be printed before they are noticed.
+# Nothing in the document waits for these, so .NET might print it before they are noticed.
 SCRIPTED_ESCAPES = {
     "a POST": f'fetch("{ASSETS}/data.json", {{method: "POST"}})',
     "a web socket": 'new WebSocket("ws://assets.test/socket")',
@@ -192,6 +192,21 @@ class AllowListTests(NetworkCase):
         self.assertIn(GREEN, colors)
         self.assertIn(BLUE, colors)
         self.assertEqual(sorted(self.reached()), ["GET /image.svg", "GET /script.js", "GET /style.css"])
+
+    def test_what_takes_longer_than_chromium_waits_is_waited_for(self):
+        images = f'<img src="{ASSETS}/late.svg">'
+        for label, html in {
+            "an image": images,
+            "an image in a frame": f"<iframe srcdoc='{images}'></iframe>",
+            "a style that a script sets late": f"<p id=p>x</p><script>onload = () => p.style.content = 'url({ASSETS}/late.svg)'</script>",
+            # Nothing asks for it before the print does.
+            "a picture only for print": f"<style>@media print{{p::before{{content:url({ASSETS}/late.svg)}}}}</style><p>x",
+        }.items():
+            with self.subTest(label):
+                document = self.server.pdf("<!DOCTYPE html>" + html)
+                colors = [color for color, _ in document.pages[0].fills]
+                either(rust=self.assertIn, dotnet=self.assertNotIn, because="What is missing from a PDF, nobody is told.")(BLUE, colors)
+                self.assertEqual(self.reached(), ["GET /late.svg"])
 
     def test_scripts_may_read_what_is_fetched(self):
         html = (

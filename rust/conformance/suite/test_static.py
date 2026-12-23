@@ -9,7 +9,7 @@ import time
 from urllib.parse import quote
 
 from . import pdf
-from .case import DENIED, Case
+from .case import DENIED, Case, either
 from .server import Target
 from .test_network import ASSETS, REFUSED, NetworkCase
 
@@ -84,7 +84,7 @@ class ScriptFreeTests(Case):
         })
 
     def test_images_nobody_scrolled_to(self):
-        # Loading does not wait for lazy images, so they may be missing from a print, but not from all.
+        # In a browser, loading does not wait for lazy images, so .NET misses some now and then, but not always.
         def lazy(color):
             return f"<img loading=lazy style='display:block' src=\"{square(color)}\">"
 
@@ -101,7 +101,8 @@ class ScriptFreeTests(Case):
                     pages = pdf.Pdf(response.body).pages
                     self.assertEqual([page.text for page in pages], texts)
                     drawn.append(sum(color in (RED, GREEN, BLUE) for page in pages for color, _ in page.fills))
-                self.assertEqual(max(drawn), document.count("<img"), drawn)
+                worst = either(rust=min, dotnet=max, because="An image that is missing is missing for the reader.")
+                self.assertEqual(worst(drawn), document.count("<img"), drawn)
 
     def test_content_that_is_drawn_when_seen(self):
         style = "<style>section{content-visibility:%s;contain-intrinsic-size:1px 40px;break-inside:avoid}div{height:3in}</style>"
@@ -118,16 +119,18 @@ class ScriptFreeTests(Case):
                 animation, body)
 
         self.check({
-            "one that takes days": (animated("1000000s"), ["x"], {"colors": {RED}}),
+            "one that takes days": (animated("1000000s forwards"), ["x"], {"colors": either(
+                rust={GREEN}, dotnet={RED}, because="What an animation reveals belongs to the document, however long it takes.")}),
             "one that has not begun": (animated("1s 1000s; background:#00f"), ["x"], {"colors": {BLUE}}),
             "a paused one": (animated("10s -5s linear paused"), ["x"], {"colors": {(0.5, 0.5, 0)}}),
         })
-        # The document may be printed before a short one ends, but not every time: the clock runs. The
-        # rows give it a little longer.
+        # .NET may print the document before a short one ends, but not every time: the clock runs. The rows
+        # give it a little longer.
         appearing = ("<!DOCTYPE html><style>@keyframes k{from{visibility:hidden}to{visibility:visible}}div{animation:k 1ms forwards}"
                      "</style><div>shown</div>" + "".join(f"<p>row{n}" for n in range(3000)))
         responses = self.convert_all({n: (appearing, {}) for n in range(8)}).values()
-        self.assertTrue(any(pdf.Pdf(response.body).pages[0].text.startswith("shown") for response in responses))
+        enough = either(rust=all, dotnet=any, because="The same document must give the same PDF.")
+        self.assertTrue(enough(pdf.Pdf(response.body).pages[0].text.startswith("shown") for response in responses))
 
     def test_style_sheets_for_print(self):
         self.check({
@@ -265,10 +268,9 @@ RUNS = {
     "open details": f'<details open ontoggle="{CODE}">x</details>',
     "content that comes into view": f'<p style="content-visibility:auto" oncontentvisibilityautostatechange="{CODE}">x',
 }
-# These run it, or ask for something the policy denies, but may be printed before they get to it.
+# These run it, or ask for something the policy denies, but .NET may print them before they get to it.
 TOO_LATE = {
     "srcdoc in srcdoc": f'<iframe srcdoc="{attribute(f"""<iframe srcdoc="{attribute(SCRIPT)}"></iframe>""")}"></iframe>',
-    "a picture for print": '<picture><source media=print srcset="http://assets.test/leak-%d"><img></picture>',
     "a page in a URL": f'<iframe src="data:text/html,{percent(SCRIPT)}"></iframe>',
     "the same in upper case": f'<iframe src="DATA:TEXT/HTML,{percent(SCRIPT)}"></iframe>',
     "SVG in a URL": f'<iframe src="data:image/svg+xml,{percent(SVG_FILE)}"></iframe>',
@@ -280,6 +282,8 @@ TOO_LATE = {
     "focus": f'<input autofocus onfocus="{CODE}">',
     "the print itself": f'<body onbeforeprint="{CODE}">x', "after the print": f'<body onafterprint="{CODE}">x', "a source of a video": f'<video><source src=x: onerror="{CODE}"></video>',
 }
+# Chromium asks for this one some time after the print, or not at all.
+AFTER_THE_PRINT = {"a picture for print": '<picture><source media=print srcset="http://assets.test/leak-%d"><img></picture>'}
 # These look as if they did, and are printed.
 DOES_NOT_RUN = {
     "another type": f'<script type="text/x">{CODE}</script>', "a script without an end": f"<script>{CODE}",
@@ -335,6 +339,9 @@ class DisguisedTests(NetworkCase):
     """No script and no request gets out, whatever the document looks like, and none fails silently."""
 
     cost = 7
+    # .NET prints before the document has loaded, now and then also before the first script of RUNS has run.
+    TOLD = either(
+        rust=["denied"], dotnet=["denied", "printed"], because="Whoever sends a document that breaks the rules should learn it.")
 
     def check(self, documents, *outcomes):
         """Every document has one of the outcomes, "denied" or "printed", and leaves no trace on the network."""
@@ -357,16 +364,19 @@ class DisguisedTests(NetworkCase):
                     self.assert_converted(response)
 
     def test_a_script_in_disguise_is_denied(self):
-        self.check(RUNS, "denied")
+        self.check(RUNS, *self.TOLD)
 
-    def test_a_script_that_may_come_too_late_is_harmless(self):
-        self.check(TOO_LATE, "denied", "printed")
+    def test_a_script_that_may_come_too_late(self):
+        self.check(TOO_LATE, *self.TOLD)
+
+    def test_what_comes_after_the_print_is_harmless(self):
+        self.check(AFTER_THE_PRINT, "denied", "printed")
 
     def test_what_is_no_script_is_printed(self):
         self.check(DOES_NOT_RUN, "printed")
 
     def test_requests_without_a_script_are_denied(self):
-        self.check(ASKS, "denied")
+        self.check(ASKS, *self.TOLD)
 
     def test_what_asks_for_nothing_is_printed(self):
         self.check(ASKS_NOTHING, "printed")

@@ -114,9 +114,11 @@ async fn a_page_loads_before_it_prints() {
         steps,
         [
             "Page.enable",
+            "Page.createIsolatedWorld",
             "Page.setDocumentContent",
             "Runtime.evaluate",
             "Page.printToPDF",
+            "Runtime.evaluate",
             "IO.read",
             "IO.close"
         ]
@@ -152,17 +154,22 @@ async fn the_signal_is_enabled_before_the_content_is_set() {
         .collect();
     let methods: Vec<_> = steps.iter().map(|step| step.method.as_str()).collect();
     assert_eq!(
-        methods[..6],
+        methods[..8],
         [
             "Page.enable",
+            "Page.createIsolatedWorld",
             "Runtime.enable",
             "Runtime.addBinding",
             "Page.addScriptToEvaluateOnNewDocument",
             "Page.setDocumentContent",
+            "Runtime.evaluate",
             "Page.printToPDF"
         ]
     );
-    assert_eq!(steps[3].params["runImmediately"], true);
+    assert_eq!(steps[4].params["runImmediately"], true);
+    // What moves is taken to its end, but nothing is drawn or loaded that the document did not wait for.
+    let settle = steps[6].params["expression"].as_str().unwrap();
+    assert!(settle.ends_with("(0, false)"), "{settle}");
     setup.assert_clean().await;
 }
 
@@ -229,9 +236,9 @@ async fn failures_have_the_kind_and_message_clients_know() {
         ),
         (
             "IO.read",
-            Answer::Error(-32000, "Read failed"),
-            Kind::BrowserUnavailable,
-            "PDF generation failed: The browser could not store the PDF. Its temporary directory may be full.",
+            Answer::Error(-32602, "Invalid stream handle"),
+            Kind::RenderFailed,
+            "PDF generation failed: IO.read failed: Invalid stream handle (-32602)",
         ),
     ] {
         let setup = Setup::new(|options| {
@@ -273,24 +280,233 @@ async fn a_navigation_during_the_load_wait_is_waited_for() {
         Answer::Error(-32000, "Inspected target navigated or closed")
     });
     assert_eq!(setup.convert(PdfOptions::default()).await.unwrap(), PDF);
-    assert_eq!(setup.browser.count("Runtime.evaluate"), 3);
+    // And once more after printing.
+    assert_eq!(setup.browser.count("Runtime.evaluate"), 4);
+    setup.assert_clean().await;
+}
+
+/// Starts a conversion in a page that says nothing by itself of how it loads. Returns the conversion and what
+/// sends an event of the page.
+async fn silent<'a>(
+    setup: &'a Setup,
+    html: &str,
+) -> (
+    tokio::task::JoinHandle<Result<u64, ConversionError>>,
+    impl Fn(&str, serde_json::Value) + 'a,
+) {
+    let browser = &setup.browser;
+    browser.on("Page.setDocumentContent", |_| Answer::Result(json!({})));
+    let (conversion, chunks) =
+        setup
+            .engine
+            .begin(html, PdfOptions::default(), CancellationToken::new());
+    let conversion = tokio::spawn(async move {
+        let _chunks = chunks;
+        conversion.await
+    });
+    let session = browser.received("Page.setDocumentContent").await.session;
+    let emit = move |event: &str, parameters: serde_json::Value| {
+        browser.emit(&json!({
+            "method": format!("Page.{event}"), "params": parameters, "sessionId": session
+        }));
+    };
+    (conversion, emit)
+}
+
+/// The page's main frame, for the first page of a browser.
+fn main_frame(setup: &Setup) -> String {
+    let commands = setup.browser.commands();
+    let content = commands
+        .iter()
+        .find(|command| command.method == "Page.setDocumentContent");
+    content.unwrap().params["frameId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn nothing_is_printed_while_something_loads() {
+    let setup = Setup::new(|_| {}).await;
+    let (conversion, emit) = silent(&setup, "<p>x</p>").await;
+    let page = main_frame(&setup);
+    let steps = [
+        // The blank page's own.
+        ("loadEventFired", json!({"timestamp": 1})),
+        ("frameStoppedLoading", json!({"frameId": page})),
+        ("documentOpened", json!({"frame": {"id": page}})),
+        (
+            "frameAttached",
+            json!({"frameId": "a", "parentFrameId": page}),
+        ),
+        ("frameStartedLoading", json!({"frameId": "a"})),
+        (
+            "frameAttached",
+            json!({"frameId": "b", "parentFrameId": page}),
+        ),
+        ("frameStartedLoading", json!({"frameId": "b"})),
+        // The load event does not wait for frames that a script adds when it comes.
+        ("loadEventFired", json!({"timestamp": 2})),
+        ("frameStoppedLoading", json!({"frameId": "a"})),
+    ];
+    for (event, parameters) in steps {
+        emit(event, parameters);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(setup.browser.count("Runtime.evaluate"), 0, "after {event}");
+    }
+    emit("frameDetached", json!({"frameId": "b", "reason": "remove"}));
+    conversion.await.unwrap().unwrap();
+
+    // Only the frame that is left is looked at, in a world of its own.
+    let worlds: Vec<_> = setup
+        .browser
+        .commands()
+        .into_iter()
+        .filter(|command| command.method == "Page.createIsolatedWorld")
+        .map(|command| command.params["frameId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(worlds[..2], [page, "a".to_owned()]);
+    setup.browser.release("Page.setDocumentContent");
     setup.assert_clean().await;
 }
 
 #[tokio::test]
-async fn a_page_that_breaks_the_load_wait_is_printed_as_it_is() {
-    let (logs, _guard) = Collector::install();
+async fn a_navigation_that_ends_without_a_document_is_an_end_too() {
+    let setup = Setup::new(|_| {}).await;
+    let (conversion, emit) = silent(&setup, "<script>location = 'a.zip'</script>").await;
+    let page = main_frame(&setup);
+    emit("documentOpened", json!({"frame": {"id": page}}));
+    emit("frameStartedLoading", json!({"frameId": page}));
+    emit("frameStoppedLoading", json!({"frameId": page}));
+    conversion.await.unwrap().unwrap();
+    setup.browser.release("Page.setDocumentContent");
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_document_that_does_not_finish_loading_is_a_timeout() {
+    let setup = Setup::new(|options| {
+        options.browser.command_timeout = TimeSpan::from_millis(300);
+    })
+    .await;
+    let (conversion, emit) = silent(&setup, "<p>x</p>").await;
+    emit("documentOpened", json!({"frame": {"id": "page"}}));
+    let error = conversion.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout);
+    assert_eq!(
+        error.message,
+        "Failed waiting for the page: The document did not finish loading within 0.3s."
+    );
+    assert_eq!(setup.engine.tracker().health().document_failures, 1);
+    setup.browser.release("Page.setDocumentContent");
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_browser_that_hangs_while_a_document_loads_is_replaced() {
+    let setup = Setup::new(|options| {
+        options.browser.command_timeout = TimeSpan::from_millis(300);
+    })
+    .await;
+    let (conversion, _emit) = silent(&setup, "<p>x</p>").await;
+    setup.browser.on("Browser.getVersion", |_| Answer::Hold);
+    let error = conversion.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, Kind::BrowserUnavailable);
+    assert_eq!(
+        error.message,
+        "Failed waiting for the page: The browser stopped answering."
+    );
+    setup.browser.forget("Browser.getVersion");
+    setup.browser.release("Page.setDocumentContent");
+    assert_eq!(setup.convert(PdfOptions::default()).await.unwrap(), PDF);
+    assert_eq!(setup.engine.browsers().launches(), 2);
+    setup.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn whatever_an_animation_starts_when_it_ends_is_ended_too_but_not_for_ever() {
+    // How often the page says that it has ended something, and how often it is asked then.
+    for (endings, asked) in [(0, 1), (1, 2), (3, 4), (usize::MAX, 11)] {
+        let setup = Setup::new(|_| {}).await;
+        let mut left = endings;
+        setup.browser.on("Runtime.evaluate", move |_| {
+            let ended = left > 0;
+            left = left.saturating_sub(1);
+            Answer::Result(json!({"result": {"type": "boolean", "value": ended}}))
+        });
+        let html = "<script>1</script>";
+        setup
+            .engine
+            .convert(html, PdfOptions::default())
+            .await
+            .unwrap();
+        let scripts: Vec<_> = setup
+            .browser
+            .commands()
+            .into_iter()
+            .filter(|command| command.method == "Runtime.evaluate")
+            .map(|command| command.params["expression"].as_str().unwrap().to_owned())
+            .collect();
+        // The last one is asked after printing.
+        assert_eq!(scripts.len(), asked + 1);
+        for script in &scripts[..asked] {
+            assert!(script.ends_with("(2, true)"), "{script}");
+        }
+        setup.browser.release("Runtime.evaluate");
+        setup.assert_clean().await;
+    }
+}
+
+#[tokio::test]
+async fn an_error_in_the_engines_own_script_is_a_defect() {
     let setup = Setup::new(|_| {}).await;
     setup.browser.on("Runtime.evaluate", |_| {
         Answer::Result(json!({"exceptionDetails": {
             "text": "Uncaught", "exception": {"description": "TypeError: broken"}
         }}))
     });
-    assert_eq!(setup.convert(PdfOptions::default()).await.unwrap(), PDF);
+    let error = setup.convert(PdfOptions::default()).await.unwrap_err();
+    assert_eq!(error.kind, Kind::RenderFailed);
+    assert_eq!(error.message, "Failed waiting for the page");
+    setup.browser.release("Runtime.evaluate");
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_request_reported_after_the_pdf_still_denies_the_conversion() {
+    let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;
+    let mut asked = 0;
+    setup.browser.on("Runtime.evaluate", move |_| {
+        asked += 1;
+        if asked == 1 {
+            Answer::Default
+        } else {
+            Answer::Hold
+        }
+    });
+    let (conversion, mut chunks) =
+        setup
+            .engine
+            .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+    let conversion = tokio::spawn(conversion);
+    let read = setup.browser.received("IO.read").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(chunks.try_recv().is_err(), "the page has not answered yet");
+    setup.browser.emit(&json!({
+        "method": "Fetch.requestPaused",
+        "params": {
+            "requestId": "late",
+            "request": {"url": "https://example.com/", "method": "GET", "headers": {}},
+            "resourceType": "Fetch"
+        },
+        "sessionId": read.session
+    }));
     assert_eq!(
-        logs.logs(401)[0].name,
-        "Waiting for the page to load failed in the page (TypeError: broken); printing it as it is"
+        conversion.await.unwrap().unwrap_err().kind,
+        Kind::PolicyDenied
     );
+    assert!(chunks.recv().await.is_none(), "nothing was sent");
+    setup.browser.release("Runtime.evaluate");
     setup.assert_clean().await;
 }
 
@@ -820,10 +1036,11 @@ async fn preparation(setup: &Setup, html: &str, options: PdfOptions) -> Vec<Stri
 
 #[tokio::test]
 async fn only_a_static_document_without_networking_goes_without_frames_and_network_events() {
-    const PREPARED: [&str; 4] = [
+    const PREPARED: [&str; 5] = [
         "Page.enable",
         "Network.enable",
         "Fetch.enable",
+        "Page.createIsolatedWorld",
         "Browser.getWindowForTarget",
     ];
     const STILL: [&str; 3] = [
@@ -862,13 +1079,13 @@ async fn only_a_static_document_without_networking_goes_without_frames_and_netwo
             NetworkMode::AllowList,
             "<p>x</p>",
             PdfOptions::default(),
-            PREPARED[..3].to_vec(),
+            PREPARED[..4].to_vec(),
         ),
         (
             NetworkMode::Unrestricted,
             "<p>x</p>",
             PdfOptions::default(),
-            PREPARED[..1].to_vec(),
+            vec![PREPARED[0], PREPARED[3]],
         ),
     ] {
         let setup = Setup::new(|options| {
@@ -881,7 +1098,7 @@ async fn only_a_static_document_without_networking_goes_without_frames_and_netwo
         .await;
         let steps = preparation(&setup, html, options).await;
         assert_eq!(steps, expected, "{mode:?} {html}");
-        if steps.len() > PREPARED.len() && html == "<p>x</p>" && steps[4] == STILL[0] {
+        if steps.len() > PREPARED.len() && html == "<p>x</p>" && steps[5] == STILL[0] {
             let bounds = setup.browser.received("Browser.setWindowBounds").await;
             assert_eq!(bounds.params["bounds"]["windowState"], "minimized");
             assert!(bounds.params["windowId"].is_i64());

@@ -9,6 +9,13 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 - **C** Errors are always problem JSON with a `traceId`. .NET writes plain text, or leaves the ID out,
   when `Accept` excludes JSON.
 - **C** `charset="utf-8"` in quotes works, and an unknown charset is a 415. .NET answers 500 to both.
+- **C** Without a signal, a PDF is printed once the document has loaded: every frame, with its images (lazy ones as well),
+  style sheets, scripts, and fonts. .NET prints an image or a style sheet that takes longer than 2 s without it, and does
+  not wait for frames, scripts marked `async`, or a navigation. Something that never arrives is now a `504 Timeout`,
+  `The document did not finish loading`, after `Browser:CommandTimeout` (30 s), where .NET answers 200 without it. What
+  fails to load, such as a 404, holds nothing up. [NOTES.md](conformance/NOTES.md#waiting-for-load-rust-differs) names
+  what `Unrestricted` still misses. Timers and requests of scripts are not waited for: that is what the
+  signal is for.
 - A renderer record lookup that hits its own 30 s limit is the documented 503. .NET appears to answer 500.
 
 ## Better on purpose
@@ -19,6 +26,18 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   Chromium's own syntax; and paper sides outside 0.01 to 910 inches. Chrome prints nothing larger than that, and a side
   close to zero crashed the whole browser. A page range past the end of the document is still a 500, because only
   printing can tell.
+- **C** What moves is printed at its end: CSS animations and transitions, those of scripts (`element.animate`), and those in
+  SVG, also in frames and open shadow trees. Handlers such as `onanimationend` run first, and what they start is ended as
+  well, up to ten times in a row. What repeats for ever, is paused, or follows the scroll position stays as it is. This
+  holds after a signal, too: a signal says that the content is there, not which frame of a fade to print. .NET prints
+  whatever shows at the moment, nearly always the beginning. It costs style sheets that animate about 2 ms. A document
+  with a script that no signal ends takes about 30 ms longer, and 70 ms if it moves: Chrome draws 60 frames a second, and
+  the wait is for two of them. That is time, not CPU.
+- **C** A document that breaks the network policy is always told so, with a 422 and never a PDF that breaks off. .NET may
+  print it first. The exception is a request that starts while Chrome prints.
+- **C** A PDF that does not fit into the browser's temporary directory is `500 RenderFailed` with a message that says how much
+  room there is. When something else fills the directory, it is `503 BrowserUnavailable`, so that clients try another
+  server. .NET answers 500 to both.
 - **C** A `waitForSignal` longer than 256 characters is a 400.
 - The request deadline includes authentication, so an identity provider that hangs costs a 504 at the deadline. All
   requests that wait share one metadata fetch, which may take 10 s. A failed one is logged as a warning and
@@ -69,7 +88,10 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   one for every page, also with networking disabled; it could do the same.
 - The browser is killed as a process group instead of by walking the process tree, and is also killed if
   the runtime ends without a shutdown.
-- `Browser:Transport=Pipe` is a setting .NET does not have. The default, `WebSocket`, works as .NET does.
+- **C** `Browser:Transport` is a setting .NET does not have. The default is `Pipe`: Chrome opens no port, and exits when the
+  server does. `WebSocket` works as .NET does, at a price: a DevTools message of more than 64 MiB, which a document with a
+  script can cause, ends the connection and every conversion in that browser with a 503. Over a pipe it fails only its
+  document. .NET accepts messages up to 512 MB and stores them.
 - Signal waits longer than 49.7 days work.
 - Operating system error text inside otherwise identical messages can differ.
 - DevTools envelopes are scanned for their routing fields, not fully validated.

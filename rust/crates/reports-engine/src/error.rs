@@ -41,6 +41,12 @@ pub(crate) enum EngineError {
         method: &'static str,
         timeout: TimeSpan,
     },
+    /// The browser's temporary directory, with this many MiB free, has no room for the PDF.
+    #[error("The PDF is too large: the browser's temporary directory has room for {0} MiB.")]
+    PdfTooLarge(u64),
+    /// The page still loads after the time that one command may take.
+    #[error("The document did not finish loading within {}s.", seconds(*.0))]
+    LoadTimeout(TimeSpan),
     #[error(
         "The document requested an external resource or navigation denied by the rendering network policy."
     )]
@@ -94,10 +100,10 @@ impl EngineError {
                 "Atli.Reports.Engine.Chromium.BrowserConnectionClosedException"
             }
             Self::TargetCrashed => "Atli.Reports.Engine.Chromium.TargetCrashedException",
-            Self::Protocol { .. } | Self::InvalidOptions(_) => {
+            Self::Protocol { .. } | Self::InvalidOptions(_) | Self::PdfTooLarge(_) => {
                 "Atli.Reports.Engine.Chromium.Protocol.DevToolsProtocolException"
             }
-            Self::CommandTimeout { .. } => {
+            Self::CommandTimeout { .. } | Self::LoadTimeout(_) => {
                 "Atli.Reports.Engine.Chromium.Protocol.DevToolsTimeoutException"
             }
             Self::PolicyDenied => "Atli.Reports.Engine.Chromium.Network.NetworkPolicyException",
@@ -121,9 +127,11 @@ impl EngineError {
             Self::BrowserUnavailable(_)
             | Self::SandboxUnavailable { .. }
             | Self::ConnectionClosed(_) => Kind::BrowserUnavailable,
-            Self::CommandTimeout { .. } => Kind::Timeout,
+            Self::CommandTimeout { .. } | Self::LoadTimeout(_) => Kind::Timeout,
             Self::InvalidOptions(_) => Kind::InvalidRequest,
-            Self::Protocol { .. } | Self::TargetCrashed => Kind::RenderFailed,
+            Self::Protocol { .. } | Self::TargetCrashed | Self::PdfTooLarge(_) => {
+                Kind::RenderFailed
+            }
         };
         ConversionError::new(kind, format!("{stage}: {self}"))
     }
@@ -192,10 +200,22 @@ mod tests {
                 "PDF generation failed: The browser did not answer Page.printToPDF within 30s.",
             ),
             (
+                EngineError::LoadTimeout(TimeSpan::from_secs(30)),
+                "Failed waiting for the page",
+                Kind::Timeout,
+                "Failed waiting for the page: The document did not finish loading within 30s.",
+            ),
+            (
                 EngineError::TargetCrashed,
                 "Failed waiting for the page",
                 Kind::RenderFailed,
                 "Failed waiting for the page: The page crashed or was closed while it was rendering.",
+            ),
+            (
+                EngineError::PdfTooLarge(120),
+                "PDF generation failed",
+                Kind::RenderFailed,
+                "PDF generation failed: The PDF is too large: the browser's temporary directory has room for 120 MiB.",
             ),
             (
                 EngineError::InvalidOptions("scale is outside of [0.1 - 2] range".into()),

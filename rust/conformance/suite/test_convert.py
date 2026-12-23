@@ -1,11 +1,12 @@
 """POST /convert: the success response, and how the request may travel."""
 
 import random
+import re
 import time
 
 from . import gate, pdf
-from .case import Case, deviates
-from .server import encode, json_headers
+from .case import FAILED, LATE, UNAVAILABLE, Case, deviates, either, only
+from .server import Target, encode, json_headers
 
 # Noise does not compress, so each canvas adds about 7.7 MB to the PDF.
 NOISE = """<!DOCTYPE html><title>noise</title><script>
@@ -247,20 +248,6 @@ class LoadingTests(Case):
         self.assertEqual(document.title, "loaded")
         self.assertIn((0, 0, 1), [color for color, _ in document.pages[0].fills])
 
-    @deviates("waiting for load")
-    def test_gives_up_on_an_image_after_a_few_seconds(self):
-        html = f'<!DOCTYPE html><title>not loaded</title><img src="{self.gate.url}/image-late">' \
-               "<script>onload = () => document.title = 'loaded'</script>"
-        document = self.server.pdf(html)
-        self.assertEqual(document.title, "not loaded")
-        self.assertNotIn((0, 0, 1), [color for color, _ in document.pages[0].fills])
-
-    @deviates("waiting for load")
-    def test_does_not_wait_for_frames(self):
-        html = f'<!DOCTYPE html><title>not loaded</title><iframe src="{self.gate.url}/frame"></iframe>' \
-               "<script>onload = () => document.title = 'loaded'</script>"
-        self.assertEqual(self.server.pdf(html).title, "not loaded")
-
     def test_does_not_wait_for_what_starts_after_load(self):
         document = self.server.pdf(
             "<!DOCTYPE html><title>early</title><script>"
@@ -285,9 +272,9 @@ class LoadingTests(Case):
 
     def test_a_document_that_navigates(self):
         self.gate.pages["second"] = ("text/html", "<!DOCTYPE html><title>second</title><p>second page</p>")
-        # Without a signal the engine may print either document, but it must print one.
         document = self.server.pdf(f"<title>first</title><script>location = '{self.gate.url}/second'</script>")
-        self.assertIn(document.title, ("first", "second"))
+        self.assertIn(document.title, either(
+            rust=["second"], dotnet=["first", "second"], because="A document that is about to be replaced has not loaded."))
 
     def test_a_signal_survives_navigation(self):
         self.gate.pages["second"] = (
@@ -302,6 +289,101 @@ class LoadingTests(Case):
         # The image arrives late, and the signal comes before it.
         html = f'<!DOCTYPE html><title>signaled</title><img src="{self.gate.url}/image-late"><script>done()</script>'
         self.assertEqual(self.server.pdf(html, waitForSignal="done").title, "signaled")
+
+
+class SlowLoadingTests(Case):
+    """Resources that take longer than the two seconds Chromium waits for when it prints."""
+
+    env = {
+        **gate.ENV, "ReportsEngine__Concurrency__MaxConcurrentConversions": 8,
+        "ReportsServer__Limits__MaxConcurrentRequestsPerCaller": 9,
+    }
+    DONE = "document.title = 'complete'"
+    # What each asks the listener for is named after it.
+    DOCUMENTS = {
+        "image": '<img src="{}" onload="{done}">',
+        "image-lazy": '<div style="height:200in"></div><img loading=lazy src="{}" onload="{done}">',
+        "image-in-a-frame": '<iframe srcdoc="<img src={} onload=&quot;parent.{done}&quot;>"></iframe>',
+        "image-added": "<script>onload = () => {{ const i = new Image; i.src = '{}'; i.onload = () => {done}; document.body.append(i) }}</script>",
+        # What arrives is no style sheet, but it has arrived.
+        "style": '<link rel=stylesheet href="{}" onload="{done}" onerror="{done}">',
+        "script": '<script async src="{}" onload="{done}"></script>',
+        "frame": '<iframe src="{}" onload="{done}"></iframe>',
+        "frame-added": "<script>onload = () => {{ const f = document.createElement('iframe'); f.src = '{}'; f.onload = () => {done};"
+                       " document.body.append(f) }}</script>",
+    }
+
+    @deviates("waiting for load")
+    def test_what_is_slow_is_waited_for(self):
+        listener = self.open_gate()
+        started = {}
+        # .NET waits for the fonts of a style sheet in the body, for as long as it takes. So it gets that right.
+        for name, html in self.DOCUMENTS.items():
+            if name in either(rust=[], dotnet=["style"], because="It waits, if for another reason."):
+                continue
+            html = "<!DOCTYPE html><title>incomplete</title><body>" + html.format(f"{listener.url}/{name}", done=self.DONE)
+            started[name] = self.start(self.server, html)
+        for name in started:
+            listener.wait_started(name)
+
+        def waits():
+            deadline = time.monotonic() + 3.5
+            for name, connection in started.items():
+                connection.socket.settimeout(max(deadline - time.monotonic(), 0.05))
+                with self.assertRaises(TimeoutError, msg=f"printed without waiting for {name}"):
+                    connection.read_head()
+                connection.socket.settimeout(60)
+            listener.release(*started)
+            return "complete"
+
+        expected = either(
+            rust=waits, dotnet=lambda: "incomplete", because="A PDF without its images is wrong, and nothing in the answer says so.")()
+        for name, connection in started.items():
+            with self.subTest(name):
+                self.assertEqual(pdf.Pdf(connection.read_response().body).title, expected)
+
+    @deviates("waiting for load")
+    def test_what_never_arrives(self):
+        listener = self.open_gate()
+        server = self.serve({**gate.ENV, "ReportsEngine__Browser__CommandTimeout": "00:00:04"})
+        response = server.convert(f'<!DOCTYPE html><img src="{listener.url}/image">')
+        detail = "Failed waiting for the page: The document did not finish loading within 4s."
+        either(
+            rust=lambda: self.assert_problem(response, 504, "Timeout", LATE, detail),
+            dotnet=lambda: self.assert_converted(response),
+            because="A PDF without its images is wrong, and nothing in the answer says so.",
+        )()
+
+
+class LargePdfTests(Case):
+    """Chromium keeps a PDF in its temporary directory until it has been read."""
+
+    cost = 8
+
+    def setUp(self):
+        if not Target.in_docker():
+            self.skipTest("needs a small temporary directory")
+
+    def test_a_pdf_larger_than_the_directory_is_the_documents_fault(self):
+        server = self.serve({}, tmpfs="/tmp:size=40m")
+        response = server.convert(NOISE % 7)
+        detail = either(
+            rust=re.compile(r"PDF generation failed: The PDF is too large: the browser's temporary directory has room for \d+ MiB\.\Z"),
+            dotnet="PDF generation failed: IO.read failed: Read failed (-32000)",
+            because="The message says what to do about it.")
+        self.assert_problem(response, 500, "RenderFailed", FAILED, detail)
+        self.assertEqual(server.get("/health/ready").status, 200)
+        self.assert_converted(server.convert(NOISE % 1))
+
+    @only("rust", because="The .NET server blames the document for a full disk.")
+    def test_in_a_full_directory_another_server_may_do_better(self):
+        server = self.serve({}, tmpfs="/tmp:size=40m")
+        server.shell("head -c 30m /dev/zero > /tmp/other")
+        response = server.convert(NOISE % 3)
+        detail = "PDF generation failed: The browser could not store the PDF. Its temporary directory is full."
+        self.assert_problem(response, 503, "BrowserUnavailable", UNAVAILABLE, detail, retry_after=5)
+        server.shell("rm /tmp/other")
+        self.assert_converted(server.convert(NOISE % 3))
 
 
 class IsolationTests(Case):

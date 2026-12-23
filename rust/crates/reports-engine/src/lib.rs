@@ -31,6 +31,7 @@ mod error;
 mod format;
 mod health;
 mod limiter;
+mod loading;
 mod network;
 mod options;
 mod page;

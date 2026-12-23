@@ -17,6 +17,7 @@ use crate::{
     BrowserKind, BrowserOptions, BrowserTransport, NetworkMode,
     browser::{BrowserProcess, find},
     devtools::Connection,
+    document::Life,
     error::EngineError,
 };
 
@@ -183,6 +184,339 @@ async fn loading_and_navigation_are_waited_for() {
     engine.shutdown().await;
 }
 
+/// Longer than Chrome itself waits for anything when it prints.
+const SLOW: Duration = Duration::from_millis(2600);
+
+/// A picture that is more than two pages high.
+const TALL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="2500"/>"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whatever_the_document_shows_is_waited_for_however_slow() {
+    need_chrome!();
+    let engine = TestEngine::new(|options, _| {
+        options.network.mode = NetworkMode::Unrestricted;
+        options.concurrency.max_concurrent_conversions = 8;
+    });
+    let server = HttpServer::start().await;
+    let base = server.base_url();
+    let style = "p{height:2500px}";
+    let script = "document.body.append(Object.assign(document.createElement('div'), { style: 'height:2500px' }))";
+    for (path, kind, body) in [
+        ("/image", "image/svg+xml", TALL),
+        ("/style", "text/css", style),
+        ("/script", "text/javascript", script),
+        (
+            "/frame",
+            "text/html",
+            "<script>parent.postMessage(1, '*')</script>",
+        ),
+    ] {
+        server.map_slow(path, kind, body, SLOW);
+    }
+    let image = format!("<img src='{base}/image'>");
+    let documents = [
+        image.clone(),
+        format!("<img loading=lazy src='{base}/image'>"),
+        format!("<div style='height:9000px'></div><img loading=lazy src='{base}/image'>"),
+        format!("<link rel=stylesheet href='{base}/style'><p>x"),
+        format!("<style>@import '{base}/style';</style><p>x"),
+        format!("<body><script async src='{base}/script'></script>"),
+        format!(
+            "<p id=p>x</p><script>onmessage = () => p.style.height = '2500px'</script><iframe src='{base}/frame'></iframe>"
+        ),
+        // What is added when all else has loaded.
+        format!(
+            "<body><script>onload = () => document.body.insertAdjacentHTML('beforeend', `{image}`)</script>"
+        ),
+        format!(
+            "<p id=p>x</p><script>onmessage = () => p.style.height = '2500px';\
+             onload = () => document.body.insertAdjacentHTML('beforeend', `<iframe src='{base}/frame'></iframe>`)</script>"
+        ),
+    ];
+    let pdfs = futures_util::future::join_all(documents.iter().map(|html| engine.pdf(html))).await;
+    for (html, pdf) in documents.iter().zip(pdfs) {
+        let gap = if html.contains("9000px") { 9 } else { 0 };
+        assert!(count_pages(&pdf) > gap + 2, "{html}");
+    }
+
+    // What cannot be had is not waited for.
+    let started = std::time::Instant::now();
+    let missing = format!(
+        "<title>x</title><img src='{base}/missing'><img src='http://127.0.0.1:1/'><link rel=stylesheet href='{base}/missing'>\
+         <iframe src='{base}/missing'></iframe><script>onload = () => document.title = 'loaded'</script>"
+    );
+    assert_eq!(
+        title(&engine.pdf(&missing).await).as_deref(),
+        Some("loaded")
+    );
+    assert!(started.elapsed() < SLOW);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_that_never_finishes_loading_is_a_timeout() {
+    need_chrome!();
+    let engine = TestEngine::new(|options, _| {
+        options.network.mode = NetworkMode::Unrestricted;
+        options.browser.command_timeout = TimeSpan::from_secs(3);
+    });
+    let server = HttpServer::start().await;
+    server.map_gated("/never", "", CancellationToken::new());
+    let html = format!("<img src='{}/never'>", server.base_url());
+    let error = engine
+        .convert(&html, PdfOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout);
+    assert_eq!(
+        error.message,
+        "Failed waiting for the page: The document did not finish loading within 3s."
+    );
+    assert_eq!(engine.browsers().launches(), 1);
+    engine.shutdown().await;
+}
+
+const HIDDEN: &str = "@keyframes show{from{visibility:hidden}to{visibility:visible}}\
+                      @keyframes move{from{translate:9px}to{translate:0}}";
+
+/// Documents in which something moves, and without it.
+fn moving_documents() -> Vec<(String, String)> {
+    let shown = "<p>shown</p>";
+    let style =
+        |animation: &str| format!("<style>{HIDDEN}p{{animation:{animation}}}</style>{shown}");
+    let toggled = |script: &str| {
+        format!(
+            "<style>p{{visibility:hidden;transition:visibility 2s 1s}}.on{{visibility:visible}}</style>\
+             <p id=p>shown</p><script>const on = () => p.className = 'on'; {script}</script>"
+        )
+    };
+    let revealed = |script: &str| {
+        format!(
+            "<style>{HIDDEN}</style><p id=p style='display:none'>shown</p><b id=b></b>\
+             <script>const show = () => p.style.display = ''; {script}</script>"
+        )
+    };
+    let bare = format!("{shown}<b></b>");
+    let framed = |html: &str| {
+        let html = html.replace('&', "&amp;").replace('"', "&quot;");
+        format!("<iframe srcdoc=\"{html}\"></iframe>")
+    };
+    vec![
+        (style("show 1ms forwards"), shown.to_owned()),
+        (style("show 9s both"), shown.to_owned()),
+        (style("show 9s 9s 3 alternate both"), shown.to_owned()),
+        (
+            style("show 9s, move 9s 9s both"),
+            format!("<style>p{{translate:0}}</style>{shown}"),
+        ),
+        (style("show 9s linear reverse backwards"), shown.to_owned()),
+        // What repeats for ever does not keep the rest from ending.
+        (
+            format!("{}<style>i{{animation:move 1s infinite}}</style><i></i>", style("show 9s")),
+            format!("{shown}<i></i>"),
+        ),
+        (
+            format!("<style>{HIDDEN}p::before{{content:'shown';animation:show 9s both}}</style><p></p>"),
+            "<style>p::before{content:'shown'}</style><p></p>".to_owned(),
+        ),
+        (
+            format!("<div><template shadowrootmode=open>{}</template></div>", style("show 9s")),
+            format!("<div><template shadowrootmode=open>{shown}</template></div>"),
+        ),
+        (framed(&style("show 9s")), framed(shown)),
+        (framed(&framed(&style("show 9s"))), framed(&framed(shown))),
+        (
+            "<svg><text y=20 visibility=hidden>shown<set attributeName=visibility to=visible begin=3s /></text></svg>".to_owned(),
+            "<svg><text y=20>shown</text></svg>".to_owned(),
+        ),
+        (toggled("onload = on"), shown.to_owned()),
+        (toggled("requestAnimationFrame(on)"), shown.to_owned()),
+        (toggled("requestAnimationFrame(() => requestAnimationFrame(on))"), shown.to_owned()),
+        (toggled("new IntersectionObserver(on).observe(p)"), shown.to_owned()),
+        (
+            toggled("on(); p.animate([{ visibility: 'hidden' }, { visibility: 'visible' }], 9000)"),
+            shown.to_owned(),
+        ),
+        // One ending is the start of the next.
+        (revealed("b.style.animation = 'move 2s'; b.onanimationend = show"), bare.clone()),
+        (
+            revealed("b.style.animation = 'move 2s'; b.onanimationend = () => b.animate([{}, {}], 2000).onfinish = show"),
+            bare.clone(),
+        ),
+        (
+            revealed(
+                "let n = 0; b.style.animation = 'move 2s'; b.onanimationend = () => {\
+                 if (++n == 6) return show(); b.style.animation = 'none'; b.offsetWidth; b.style.animation = 'move 2s' }",
+            ),
+            bare,
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_moves_is_printed_at_its_end() {
+    need_chrome!();
+    let engine = TestEngine::new(|_, _| {});
+    for (moving, still) in moving_documents() {
+        let [moving_pdf, still_pdf] =
+            [&moving, &still].map(|html| format!("<!DOCTYPE html><title>x</title>{html}"));
+        let (moving_pdf, still_pdf) = tokio::join!(engine.pdf(&moving_pdf), engine.pdf(&still_pdf));
+        assert!(undated(&moving_pdf) == undated(&still_pdf), "{moving}");
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_decides_what_has_loaded_and_what_moves_still_ends() {
+    need_chrome!();
+    let engine = unrestricted();
+    let server = HttpServer::start().await;
+    server.map_gated("/never", "", CancellationToken::new());
+    let image = format!("<img src='{}/never'>", server.base_url());
+    for script in [
+        "p.style.animation = 'show 9s both'; done()",
+        "p.animate([{ visibility: 'hidden' }, {}], 9000).onfinish = () => document.title = 'after'; done()",
+    ] {
+        let html = format!(
+            "<!DOCTYPE html><title>before</title><style>{HIDDEN}</style><p id=p>shown</p>{image}<script>{script}</script>"
+        );
+        let pdf = engine.pdf_with(&html, signal("done")).await;
+        let expected = if script.contains("after") {
+            "after"
+        } else {
+            "before"
+        };
+        assert_eq!(title(&pdf).as_deref(), Some(expected), "{script}");
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_never_ends_does_not_hold_up_the_print() {
+    need_chrome!();
+    let engine = TestEngine::new(|_, _| {});
+    let started = std::time::Instant::now();
+    for html in [
+        format!("<style>{HIDDEN}p{{animation:move 1s infinite}}</style><p>x"),
+        "<p id=p>x</p><script>p.animate([{ opacity: 0 }, {}], { duration: 9, iterations: Infinity })</script>".to_owned(),
+        "<p id=p>x</p><script>(function again() { p.animate([{ opacity: 0 }, {}], 9).onfinish = again })()</script>".to_owned(),
+        "<script>(function again() { requestAnimationFrame(again) })()</script>".to_owned(),
+        "<p id=p>x</p><script>p.animate([{ opacity: 0 }, {}], 9000).playbackRate = 0</script>".to_owned(),
+        "<svg><rect width=9 height=9><animate attributeName=x to=9 dur=1s repeatCount=indefinite /></rect></svg>".to_owned(),
+        "<script>setInterval(() => document.body.append('x'), 10)</script>".to_owned(),
+    ] {
+        assert!(is_pdf(&engine.pdf(&html).await), "{html}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // Nor does it move: a paused animation shows where it is.
+    let html = "<style>@keyframes k{to{margin-left:100px}}p{animation:k 10s -5s linear paused both}</style><p>x";
+    let still = "<style>p{margin-left:50px}</style><p>x";
+    let (paused, still) = tokio::join!(engine.pdf(html), engine.pdf(still));
+    assert_eq!(undated(&paused), undated(&still));
+    engine.shutdown().await;
+}
+
+/// The engine's own scripts share the document with the page's, but nothing that these could replace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cannot_break_the_wait() {
+    need_chrome!();
+    let engine = unrestricted();
+    let server = HttpServer::start().await;
+    server.map_slow("/image", "image/svg+xml", TALL, Duration::from_millis(500));
+    let image = format!("<img src='{}/image'>", server.base_url());
+    let moving = format!("<style>{HIDDEN}p{{animation:show 9s}}</style><p>shown</p>{image}");
+    let still = engine
+        .pdf(&format!(
+            "<!DOCTYPE html><title>x</title><p>shown</p>{image}"
+        ))
+        .await;
+    assert!(count_pages(&still) > 2);
+    for (label, damage) in [
+        ("nothing", ""),
+        (
+            "globals",
+            "Promise = setTimeout = requestAnimationFrame = DocumentTimeline = undefined",
+        ),
+        (
+            "prototypes",
+            "for (const [kind, name] of [[Document, 'getAnimations'], [Animation, 'finish'], [Document, 'querySelectorAll'],\
+             [Array, 'some'], [Array, 'filter'], [Array, 'flatMap'], [Promise, 'then'], [AnimationEffect, 'getComputedTiming']])\
+             kind.prototype[name] = () => { throw 'broken' }",
+        ),
+        (
+            "the document",
+            "for (const name of ['fonts', 'images', 'getAnimations', 'querySelectorAll', 'readyState'])\
+             Object.defineProperty(document, name, { value: { ready: new Promise(() => 0) } })",
+        ),
+        (
+            "iteration",
+            "Array.prototype[Symbol.iterator] = null; Object.prototype.then = () => { throw 'broken' }",
+        ),
+    ] {
+        let html = format!("<!DOCTYPE html><title>x</title><script>{damage}</script>{moving}");
+        let pdf = engine.pdf(&html).await;
+        assert!(undated(&pdf) == undated(&still), "{label}");
+    }
+    // Elements whose names hide the document's own properties.
+    let names = "<form name=fonts></form><form name=images></form><form name=getAnimations></form><form name=querySelectorAll></form>";
+    let hidden = |document: &str| {
+        document.replace(
+            "<title>x</title>",
+            &format!("<title>x</title><div style='display:none'>{names}</div>"),
+        )
+    };
+    let html = hidden(&format!("<!DOCTYPE html><title>x</title>{moving}"));
+    let expected = hidden(&format!(
+        "<!DOCTYPE html><title>x</title><p>shown</p>{image}"
+    ));
+    let (pdf, expected) = tokio::join!(engine.pdf(&html), engine.pdf(&expected));
+    assert!(count_pages(&pdf) > 2);
+    assert_eq!(undated(&pdf), undated(&expected));
+    engine.shutdown().await;
+}
+
+/// Whatever a document asks for before it is printed is reported, also if nothing waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_violation_is_lost() {
+    need_chrome!();
+    let engine = TestEngine::new(|_, _| {});
+    let socket = "new WebSocket('ws://example.com/')";
+    let requests = [
+        socket,
+        "fetch('http://example.com/').catch(() => 0)",
+        "navigator.sendBeacon('http://example.com/', 'x')",
+        "new Image().src = 'http://example.com/'",
+        "document.head.append(Object.assign(document.createElement('link'), { rel: 'preload', as: 'image', href: 'http://example.com/' }))",
+    ];
+    let occasions = [
+        "{}",
+        "onload = () => { {} }",
+        "onload = () => queueMicrotask(() => { {} })",
+        "requestAnimationFrame(() => { {} })",
+        "document.fonts.ready.then(() => { {} })",
+    ];
+    // While it prints, the page itself reports a WebSocket. Requests take another way through the browser,
+    // and may be overtaken by the PDF.
+    let late = [
+        "onbeforeprint = () => { {} }",
+        "onafterprint = () => { {} }",
+    ];
+    let documents = requests
+        .iter()
+        .flat_map(|request| occasions.map(|occasion| occasion.replace("{}", request)))
+        .chain(late.map(|occasion| occasion.replace("{}", socket)));
+    for script in documents {
+        let html = format!("<p>x<script>{script}</script>");
+        let error = engine
+            .convert(&html, PdfOptions::default())
+            .await
+            .expect_err(&script);
+        assert_eq!(error.kind, Kind::PolicyDenied, "{script}");
+    }
+    engine.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn options_the_browser_rejects_fail_the_conversion_and_write_nothing() {
     need_chrome!();
@@ -328,7 +662,7 @@ async fn a_script_in_a_still_page_fails_it_and_reaches_nothing() {
         page.hold_still(page.window().unwrap()).await.unwrap();
         let loaded = async {
             page.set_content(html.clone()).await?;
-            page.wait_for_load().await
+            page.settle(true, Life::None).await
         };
         let loaded = loaded.await;
         // Both are the answer to a broken rule; which is first depends on the document.
@@ -419,6 +753,30 @@ async fn a_message_of_hundreds_of_megabytes_harms_only_its_document() {
     );
     assert_eq!(title(&modest).as_deref(), Some("modest"));
     assert_eq!(engine.browsers().launches(), 1);
+    engine.shutdown().await;
+}
+
+/// The price of `Browser:Transport=WebSocket`: a message that is too long ends the connection all documents
+/// share. A new browser takes the next ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_a_web_socket_a_message_that_is_too_long_harms_everybody() {
+    need_chrome!();
+    let engine = TestEngine::new(|options, _| {
+        options.browser.transport = BrowserTransport::WebSocket;
+        options.browser.max_process_memory = Some(0);
+        options.concurrency.max_concurrent_conversions = 2;
+    });
+    engine.pdf("<p>Start</p>").await;
+    let greedy = "<script>setTimeout(() => fetch('data:,' + 'x'.repeat(80e6)), 1000)</script>";
+    let (greedy, modest) = tokio::join!(
+        engine.convert(greedy, signal("never")),
+        engine.convert("<p>modest</p>", signal("never"))
+    );
+    for error in [greedy.unwrap_err(), modest.unwrap_err()] {
+        assert_eq!(error.kind, Kind::BrowserUnavailable, "{error}");
+    }
+    assert!(is_pdf(&engine.pdf("<p>After</p>").await));
+    assert_eq!(engine.browsers().launches(), 2);
     engine.shutdown().await;
 }
 

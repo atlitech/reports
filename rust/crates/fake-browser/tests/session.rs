@@ -246,7 +246,9 @@ fn has_no_dialog_to_close() {
 fn tells_a_debugger_of_every_script() {
     let mut browser = Browser::launch(&[]);
     let session = browser.open_page();
-    let expression = "{\"expression\":\"1\"}";
+    let (reply, _) = browser.send("Page.createIsolatedWorld", &session, "{\"frameId\":\"F\"}");
+    assert!(reply.contains("{\"executionContextId\":2}"), "{reply}");
+    let expression = "{\"expression\":\"1\",\"contextId\":2}";
     let (_, events) = browser.send("Runtime.evaluate", &session, expression);
     assert_eq!(events, [""; 0]);
     let (reply, _) = browser.send("Debugger.enable", &session, "{}");
