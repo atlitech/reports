@@ -2,7 +2,8 @@
 # A web server for the network policy tests. It runs in a container at a public-looking address,
 # because the server under test refuses to fetch assets from private ones, and in the image under
 # test, because that image is there already and has Perl but no Python. It prints one line per
-# request: "<method> <path> <header=value;...>".
+# request, "<method> <path> <header=value;...>", and "connection" for each connection, which may never
+# carry one.
 use strict;
 use warnings;
 use IO::Socket::INET;
@@ -41,6 +42,7 @@ my %redirects = ('/to-image' => '/image.svg', '/to-elsewhere' => 'http://other.t
 
 while (1) {
     my $client = $listener->accept or next;
+    print "connection\n";
     my $child = fork;
     if ($child) { close $client; next }
     my $head = '';

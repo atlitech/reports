@@ -3,15 +3,15 @@
 use std::fmt::Write as _;
 
 use axum::{body::Body, response::Response};
-use http::{Extensions, HeaderMap, HeaderValue, header};
+use http::{Extensions, HeaderMap, HeaderValue, header, request::Parts};
 use reports_core::{
-    ConversionError,
-    problem::{Problem, TraceId, conversion_problem},
+    ConversionError, ConversionErrorKind,
+    problem::{Problem, TraceId},
 };
 
 /// The request's trace ID in `traceparent` form: the tracer's span when traces are exported, else
 /// a new span in the caller's trace, or in a trace of its own.
-pub(crate) fn trace_id(extensions: &Extensions, headers: &HeaderMap) -> TraceId {
+fn trace_id(extensions: &Extensions, headers: &HeaderMap) -> TraceId {
     if let Some(trace) = extensions.get::<TraceId>() {
         return trace.clone();
     }
@@ -65,25 +65,33 @@ fn parse_traceparent(value: &str) -> Option<(&str, &str)> {
     valid.then_some((trace, flags))
 }
 
-pub(crate) fn respond(problem: Problem, trace: &TraceId) -> Response {
-    problem.into_response(Some(trace)).map(Body::from)
+/// The response to the request with this head. Only here does a problem get its trace ID.
+pub(crate) fn respond(problem: Problem, request: &Parts) -> Response {
+    let trace = trace_id(&request.extensions, &request.headers);
+    problem.into_response(&trace).map(Body::from)
 }
 
-pub(crate) fn conversion(error: &ConversionError, trace: &TraceId) -> Response {
-    conversion_problem(error, Some(trace)).map(Body::from)
+pub(crate) fn method_not_allowed(allowed: &'static str) -> Problem {
+    Problem::new(405).header(header::ALLOW, HeaderValue::from_static(allowed))
 }
 
-/// The response to a bug: no details, and nothing a cache may keep.
-pub(crate) fn internal_error(trace: &TraceId) -> Response {
-    let mut response = respond(Problem::new(500), trace);
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache,no-store"),
-    );
-    headers.insert(header::EXPIRES, HeaderValue::from_static("-1"));
-    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    response
+/// The request's deadline passed.
+pub(crate) fn late() -> Problem {
+    Problem::from(&ConversionError::new(
+        ConversionErrorKind::Timeout,
+        "The request exceeded the caller's time limit.",
+    ))
+}
+
+/// A bug: no details, and nothing a cache may keep.
+pub(crate) fn internal_error() -> Problem {
+    Problem::new(500)
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache,no-store"),
+        )
+        .header(header::EXPIRES, HeaderValue::from_static("-1"))
+        .header(header::PRAGMA, HeaderValue::from_static("no-cache"))
 }
 
 #[cfg(test)]

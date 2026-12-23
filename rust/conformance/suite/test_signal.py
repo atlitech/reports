@@ -1,8 +1,9 @@
 """waitForSignal and waitTimeoutSeconds."""
 
+import re
 import time
 
-from .case import NO_SIGNAL, Case
+from .case import NO_SIGNAL, Case, either
 
 RANGE = (
     "waitTimeoutSeconds must be between 0 and 4294967 seconds (about 49 days), "
@@ -64,6 +65,20 @@ class SignalTests(Case):
         for name in ("", " ", "\t\n", "\u00a0"):
             with self.subTest(repr(name)):
                 self.assert_invalid(self.server.convert("<p>x", waitForSignal=name), "The signal name must not be blank.")
+
+    def test_a_long_name(self):
+        def document(name):
+            return f"<!DOCTYPE html><title>t</title><script>window['{name}']()</script>"
+
+        for name in ("s" * 256, "é" * 256):
+            with self.subTest(name[0]):
+                self.assertEqual(self.server.pdf(document(name), waitForSignal=name).title, "t")
+        response = self.server.convert(document("s" * 257), waitForSignal="s" * 257)
+        either(
+            rust=lambda: self.assert_invalid(response, re.compile("signal", re.I)),
+            dotnet=lambda: self.assert_converted(response),
+            because="The name goes into error messages and logs; no real one is this long.",
+        )()
 
     def test_a_negative_timeout(self):
         for seconds in (-1, -0.002, -0.0004, -4294967):

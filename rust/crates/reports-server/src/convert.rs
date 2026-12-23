@@ -1,14 +1,10 @@
 //! `POST /convert`: authenticate, admit, read, convert, stream.
 
 use std::{
-    borrow::Cow,
     fmt,
     panic::AssertUnwindSafe,
     pin::{Pin, pin},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -20,13 +16,13 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::FutureExt as _;
-use http::{HeaderValue, Method, StatusCode, header, request::Parts};
-use http_body::{Body as _, Frame};
+use http::{HeaderValue, Method, header, request::Parts};
+use http_body::Frame;
 use reports_core::{
-    ConversionError, ConversionErrorKind, ConvertRequest,
-    problem::{CLIENT_CLOSED_REQUEST, Problem, TraceId},
+    ConversionError, ConversionErrorKind, ConvertRequest, Converter, PdfSink,
+    problem::{CLIENT_CLOSED_REQUEST, Problem},
 };
-use serde_json::json;
+use reports_gateway::TenantLease;
 use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, Sleep},
@@ -35,228 +31,158 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
 
 use crate::{
-    app::App,
-    body::{self, ContentType, ReadError},
+    app::{App, Backend},
+    body::Upload,
     connection::ConnectionState,
-    options, problems,
-    request::{self, ConvertBody},
-    security::{Denied, Permission, Refusal},
+    ending::Ending,
+    intake::Intake,
+    problems,
+    security::{Denied, Lease, Permission, Refusal},
 };
 
 /// PDF chunks between the converter and the socket. The converter waits when the client is slower, so
 /// this bounds the memory of a slow download.
 const BUFFERED_CHUNKS: usize = 1;
 
+/// The request's places in the limits of the caller and of its tenant.
+type Places = (Lease, Option<TenantLease>);
+
 pub(crate) async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     if parts.method != Method::POST {
-        return App::method_not_allowed(&parts, "POST");
+        return problems::respond(problems::method_not_allowed("POST"), &parts);
     }
     // Before authentication, and without an audit line, as ASP.NET Core's routing does it.
-    let content_type = ContentType::of(&parts.headers);
-    if content_type == ContentType::Other {
-        let trace = problems::trace_id(&parts.extensions, &parts.headers);
-        return problems::respond(Problem::new(415), &trace);
-    }
+    let Some(intake) = Intake::of(&parts.headers) else {
+        return problems::respond(Problem::new(415), &parts);
+    };
 
     let mut audit = Audit::start();
-    let result = respond(&app, &mut parts, body, content_type, &mut audit).await;
-    match result {
-        Ok(response) => response(audit),
-        Err(response) => {
-            audit.status = Some(response.status().as_u16());
-            response
+    match convert(&app, &parts, body, intake, &mut audit).await {
+        Ok(started) => started.into_response(audit),
+        Err(problem) => {
+            audit.status = Some(problem.status);
+            problems::respond(problem, &parts)
         }
     }
 }
 
-/// Everything before the first PDF byte. `Err` is a finished response.
-async fn respond(
+/// Everything before the first PDF byte.
+async fn convert(
     app: &App,
-    parts: &mut Parts,
+    parts: &Parts,
     body: Body,
-    content_type: ContentType,
+    intake: Intake,
     audit: &mut Audit,
-) -> Result<impl FnOnce(Audit) -> Response + use<>, Response> {
-    let caller = match app
+) -> Result<Started<Places>, Problem> {
+    let caller = app
         .security
         .authorize(&parts.headers, Permission::Convert)
         .await
-    {
-        Ok(caller) => caller,
-        Err(denied) => {
+        .map_err(|denied| {
             if let Denied::Forbidden(caller) = &denied {
                 audit.caller = Arc::clone(&caller.id);
             }
-            return Err(app.denied(&denied, parts));
-        }
-    };
+            app.security.problem(&denied)
+        })?;
     audit.caller = Arc::clone(&caller.id);
     let (limits, lease) = app.security.admit(&caller).map_err(|refusal| {
         if let Some(telemetry) = &app.telemetry {
             telemetry.rejected(refusal);
         }
-        busy(
-            refusal,
-            &problems::trace_id(&parts.extensions, &parts.headers),
-        )
+        busy(refusal)
     })?;
-    let deadline = Instant::now() + limits.request_timeout;
+    // Authentication took its share.
+    let deadline = audit.started + limits.request_timeout;
 
+    let connection = parts
+        .extensions
+        .get::<Arc<ConnectionState>>()
+        .cloned()
+        .unwrap_or_default();
     let body_limit = app
         .limits
         .max_request_body_size
         .map_or(limits.max_request_body_bytes, |limit| {
             limit.min(limits.max_request_body_bytes)
         });
-    if body.size_hint().lower() > body_limit {
-        return Err(problem(413, parts));
-    }
+    let upload = Upload::new(
+        body,
+        body_limit,
+        app.limits.min_request_body_data_rate,
+        Arc::clone(&connection),
+    )?;
 
     // Nothing here outlives the deadline, and dropping it undoes it.
     let prepare = async {
-        let tenant = match &app.gateway {
-            None => None,
-            Some(gateway) => {
-                let trace = problems::trace_id(&parts.extensions, &parts.headers);
-                parts.extensions.insert(trace);
-                parts.extensions.insert(caller);
-                Some(
-                    gateway
-                        .admit(parts)
-                        .await
-                        .map_err(|response| response.map(Body::from))?,
-                )
+        let (converter, tenant): (Arc<dyn Converter>, _) = match &app.backend {
+            Backend::Engine(engine) => (Arc::clone(engine), None),
+            Backend::Gateway(gateway) => {
+                let (converter, lease) = gateway.admit(&caller, &parts.headers).await?;
+                (Arc::new(converter), Some(lease))
             }
         };
-        let request = read_request(app, parts, body, content_type, body_limit).await?;
-        Ok::<_, Response>((tenant, request))
+        let document = intake.read(upload).await?;
+        Ok::<_, Problem>((converter, tenant, document))
     };
-    let prepared = tokio::time::timeout_at(deadline, prepare).await;
-    let (tenant, request) = match prepared {
-        Ok(prepared) => prepared?,
-        Err(_) => {
-            return Err(problems::conversion(
-                &deadline_error(),
-                &problems::trace_id(&parts.extensions, &parts.headers),
-            ));
-        }
-    };
-    let started = convert(app, parts, request, (lease, tenant), deadline).await?;
-    Ok(|audit| started.into_response(audit))
-}
-
-async fn read_request(
-    app: &App,
-    parts: &Parts,
-    body: Body,
-    content_type: ContentType,
-    limit: u64,
-) -> Result<ConvertRequest, Response> {
-    if body.is_end_stream() {
-        return Err(problem(400, parts));
-    }
-    let ContentType::Json(charset) = content_type else {
-        return Err(problem(415, parts));
-    };
-    let bytes = body::read(body, limit, app.limits.min_request_body_data_rate)
+    let (converter, tenant, document) = tokio::time::timeout_at(deadline, prepare)
         .await
-        .map_err(|error| match error {
-            ReadError::TooLarge => problem(413, parts),
-            ReadError::TooSlow => problem(408, parts),
-            ReadError::Malformed => problem(400, parts),
-            ReadError::Disconnected => {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = client_closed_request();
-                response
-            }
-        })?;
-    if let Some(connection) = parts.extensions.get::<Arc<ConnectionState>>() {
-        connection.body_read();
-    }
-    let json: Cow<'_, [u8]> = charset.to_utf8(&bytes).ok_or_else(|| problem(415, parts))?;
-    let trace = || problems::trace_id(&parts.extensions, &parts.headers);
-    let request = request::parse(&json).map_err(|error| {
-        problems::respond(
-            Problem::new(400)
-                .title("One or more validation errors occurred.")
-                .errors(json!({ (error.path): [error.message] })),
-            &trace(),
-        )
-    })?;
-    let ConvertBody { html, options } = request.ok_or_else(|| problem(400, parts))?;
-    let invalid = |message: String| {
-        problems::conversion(
-            &ConversionError::new(ConversionErrorKind::InvalidRequest, message),
-            &trace(),
-        )
+        .map_err(|_| problems::late())??;
+    let request = ConvertRequest {
+        html: document.html,
+        options: document.options,
+        caller: caller.partition,
     };
-    let html = html
-        .filter(|html| !html.trim_start().is_empty())
-        .ok_or_else(|| invalid("HTML content is required.".into()))?;
-    let options = options::map(options).map_err(invalid)?;
-    Ok(ConvertRequest { html, options })
+    start(
+        |sink, cancel| converter.convert(request, sink, cancel),
+        (lease, tenant),
+        deadline,
+        connection,
+    )
+    .await
+    .map_err(Failure::into_problem)
 }
 
-/// Runs the conversion as a task of its own and waits for the first chunk. `leases` are held until
+/// Runs the conversion as a task of its own and waits for the first chunk. `places` are held until
 /// the client has the response, or the conversion failed; `deadline` covers the same time.
-async fn convert<L: Send + Unpin + 'static>(
-    app: &App,
-    parts: &mut Parts,
-    request: ConvertRequest,
-    leases: L,
+async fn start<P: Send + Unpin + 'static, F>(
+    conversion: impl FnOnce(PdfSink, CancellationToken) -> F,
+    places: P,
     deadline: Instant,
-) -> Result<Started<L>, Response> {
-    let connection = parts
-        .extensions
-        .remove::<Arc<ConnectionState>>()
-        .unwrap_or_default();
-    let trace_source = parts.extensions.get::<TraceId>().cloned();
-    let context = std::mem::take(&mut parts.extensions);
-    if let Some(trace) = trace_source {
-        parts.extensions.insert(trace);
-    }
-
+    connection: Arc<ConnectionState>,
+) -> Result<Started<P>, Failure>
+where
+    F: Future<Output = Result<u64, ConversionError>> + Send + 'static,
+{
     let (sink, mut chunks) = mpsc::channel(BUFFERED_CHUNKS);
-    let (sender, mut outcome) = oneshot::channel();
+    let (sender, outcome) = oneshot::channel();
     let cancel = CancellationToken::new();
-    let conversion = app
-        .converter
-        .convert(request, context, sink, cancel.clone());
-    // Whether this request's response has started. Sequentially consistent, so that a failure at the
-    // same moment is seen by one side at least.
-    let streaming = Arc::new(AtomicBool::new(false));
+    let conversion = conversion(sink, cancel.clone());
+    let ending = Arc::new(Ending::new(Arc::clone(&connection)));
     let task = {
-        let (cancel, connection) = (cancel.clone(), Arc::clone(&connection));
-        let streaming = Arc::clone(&streaming);
+        let (cancel, ending) = (cancel.clone(), Arc::clone(&ending));
         async move {
             let mut deadline = pin!(tokio::time::sleep_until(deadline));
             let result = AssertUnwindSafe(run(conversion, &cancel, deadline.as_mut()))
                 .catch_unwind()
                 .await
                 .unwrap_or(Err(Failure::Panic));
-            let (result, failure) = match result {
-                Ok(()) => (Ok(leases), None),
-                Err(failure) => {
-                    // Before the client can learn that its request is over and send the next one.
-                    drop(leases);
-                    (Err(failure.clone()), Some(failure))
-                }
-            };
-            let _ = sender.send(result);
-            match failure {
-                Some(failure) if streaming.load(Ordering::SeqCst) => {
+            if let Err(failure) = result {
+                // Before the client can learn that its request is over and send the next one.
+                drop(places);
+                if ending.fail() {
                     failure.log_after_start();
-                    connection.abort();
                 }
-                Some(_) => {}
-                // hyper does not ask the body for more while the client is not reading, so the body
-                // cannot watch the deadline itself. Its end cancels the token.
-                None => tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {}
-                    () = deadline => connection.abort(),
-                },
+                let _ = sender.send(Err(failure));
+                return;
+            }
+            let _ = sender.send(Ok(places));
+            // hyper does not ask the body for more while the client is not reading, so the body
+            // cannot watch the deadline itself. Its end cancels the token.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = deadline => drop(ending.fail()),
             }
         }
     };
@@ -264,35 +190,21 @@ async fn convert<L: Send + Unpin + 'static>(
     let cancel = cancel.drop_guard();
 
     let first = chunks.recv().await;
-    let mut result = if first.is_some() {
-        streaming.store(true, Ordering::SeqCst);
-        // The task may have failed before it could see that the response starts.
-        outcome.try_recv().ok()
+    let rest = if first.is_some() && ending.start() {
+        Rest::Converting(outcome)
     } else {
-        Some((&mut outcome).await.unwrap_or(Err(Failure::Panic)))
+        let places = outcome.await.unwrap_or(Err(Failure::Panic))?;
+        if !ending.start() {
+            return Err(Failure::Deadline);
+        }
+        Rest::Converted(places)
     };
-    if let Some(Err(failure)) = result {
-        streaming.store(false, Ordering::SeqCst);
-        let trace = problems::trace_id(&parts.extensions, &parts.headers);
-        return Err(match failure {
-            Failure::Conversion(error) => problems::conversion(&error, &trace),
-            Failure::Deadline => problems::conversion(&deadline_error(), &trace),
-            Failure::Panic => {
-                tracing::error!(
-                    target: "Microsoft.AspNetCore.Diagnostics.ExceptionHandlerMiddleware",
-                    event_id = 1,
-                    "An unhandled exception has occurred while executing the request."
-                );
-                problems::internal_error(&trace)
-            }
-        });
-    }
     Ok(Started {
         first,
         chunks,
-        outcome: result.is_none().then_some(outcome),
-        leases: result.take().and_then(Result::ok),
+        rest,
         cancel,
+        ending,
         connection,
     })
 }
@@ -315,7 +227,7 @@ async fn run(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Failure {
     Conversion(ConversionError),
     Deadline,
@@ -323,6 +235,21 @@ enum Failure {
 }
 
 impl Failure {
+    fn into_problem(self) -> Problem {
+        match self {
+            Self::Conversion(error) => Problem::from(&error),
+            Self::Deadline => problems::late(),
+            Self::Panic => {
+                tracing::error!(
+                    target: "Microsoft.AspNetCore.Diagnostics.ExceptionHandlerMiddleware",
+                    event_id = 1,
+                    "An unhandled exception has occurred while executing the request."
+                );
+                problems::internal_error()
+            }
+        }
+    }
+
     fn log_after_start(&self) {
         match self {
             Self::Conversion(error) => tracing::warn!(
@@ -341,55 +268,45 @@ impl Failure {
     }
 }
 
-fn deadline_error() -> ConversionError {
-    ConversionError::new(
-        ConversionErrorKind::Timeout,
-        "The request exceeded the caller's time limit.",
-    )
-}
-
-fn problem(status: u16, parts: &Parts) -> Response {
-    let trace = problems::trace_id(&parts.extensions, &parts.headers);
-    problems::respond(Problem::new(status), &trace)
-}
-
-fn busy(refusal: Refusal, trace: &TraceId) -> Response {
+fn busy(refusal: Refusal) -> Problem {
     let status = match refusal {
         Refusal::CallerBusy => 429,
         Refusal::ServerBusy => 503,
     };
-    let problem = Problem::new(status)
+    Problem::new(status)
         .title("Conversion capacity is exhausted.")
         .detail("The in-flight request limit was reached. Retry later.")
         .kind(ConversionErrorKind::Busy)
-        .retry_after(1);
-    problems::respond(problem, trace)
+        .retry_after(1)
 }
 
-fn client_closed_request() -> StatusCode {
-    StatusCode::from_u16(CLIENT_CLOSED_REQUEST).unwrap_or(StatusCode::BAD_REQUEST)
+/// What is left of a conversion whose response has started.
+enum Rest<P> {
+    Converting(oneshot::Receiver<Result<P, Failure>>),
+    /// The request keeps its places until the end of the response.
+    Converted(P),
+    Over,
 }
 
 /// A conversion that produced its first chunk, or finished without one.
-struct Started<L> {
+struct Started<P> {
     first: Option<Bytes>,
     chunks: mpsc::Receiver<Bytes>,
-    /// `None` once it has arrived, which is a success.
-    outcome: Option<oneshot::Receiver<Result<L, Failure>>>,
-    leases: Option<L>,
+    rest: Rest<P>,
     cancel: DropGuard,
+    ending: Arc<Ending>,
     connection: Arc<ConnectionState>,
 }
 
-impl<L: Send + Unpin + 'static> Started<L> {
+impl<P: Send + Unpin + 'static> Started<P> {
     fn into_response(self, audit: Audit) -> Response {
         self.connection.start_streaming();
         let mut response = Response::new(Body::new(PdfBody {
             first: self.first,
             chunks: self.chunks,
-            outcome: self.outcome,
-            leases: self.leases,
+            rest: self.rest,
             _cancel: self.cancel,
+            ending: self.ending,
             connection: self.connection,
             audit,
         }));
@@ -410,19 +327,18 @@ impl<L: Send + Unpin + 'static> Started<L> {
 
 /// The PDF as it arrives. It ends only when the conversion succeeded; otherwise the connection is
 /// aborted, so the client never sees a complete response.
-struct PdfBody<L> {
+struct PdfBody<P> {
     first: Option<Bytes>,
     chunks: mpsc::Receiver<Bytes>,
-    outcome: Option<oneshot::Receiver<Result<L, Failure>>>,
-    /// The request's place in the limits, from the end of the conversion to the end of the response.
-    leases: Option<L>,
+    rest: Rest<P>,
     /// A client that leaves cancels its conversion. The end of the response stops the deadline.
     _cancel: DropGuard,
+    ending: Arc<Ending>,
     connection: Arc<ConnectionState>,
     audit: Audit,
 }
 
-impl<L: Unpin> http_body::Body for PdfBody<L> {
+impl<P: Unpin> http_body::Body for PdfBody<P> {
     type Data = Bytes;
     type Error = Aborted;
 
@@ -439,27 +355,30 @@ impl<L: Unpin> http_body::Body for PdfBody<L> {
             this.connection.sending(chunk.len());
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
-        if let Some(outcome) = &mut this.outcome {
-            let outcome = ready!(outcome.poll_unpin(cx));
-            this.outcome = None;
-            let Ok(Ok(leases)) = outcome else {
-                this.connection.abort();
+        if let Rest::Converting(outcome) = &mut this.rest {
+            let Ok(Ok(places)) = ready!(outcome.poll_unpin(cx)) else {
+                this.rest = Rest::Over;
+                // The task has done so, unless it is gone.
+                this.ending.fail();
                 return Poll::Ready(Some(Err(Aborted)));
             };
-            this.leases = Some(leases);
+            this.rest = Rest::Converted(places);
         }
         ready!(this.connection.poll_sent(cx));
+        if !this.ending.complete() {
+            return Poll::Ready(Some(Err(Aborted)));
+        }
         // Before the client can learn that its request is over and send the next one.
-        this.leases = None;
+        this.rest = Rest::Over;
         this.audit.status = Some(200);
         Poll::Ready(None)
     }
 }
 
-impl<L> Drop for PdfBody<L> {
+impl<P> Drop for PdfBody<P> {
     fn drop(&mut self) {
         // The status went out before the connection was aborted. Otherwise the client left.
-        if self.connection.is_aborted() {
+        if self.ending.is_broken_off() {
             self.audit.status = Some(200);
         }
         self.connection.request_finished();

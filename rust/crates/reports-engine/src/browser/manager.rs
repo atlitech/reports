@@ -337,7 +337,14 @@ impl BrowserManager {
         let is = |entry: &Entry| entry.browser.generation() == generation;
         if let Some(entry) = state.current.as_mut().filter(|entry| is(entry)) {
             entry.in_flight -= 1;
-            if entry.in_flight == 0 {
+            let (browser, is_idle) = (Arc::clone(&entry.browser), entry.in_flight == 0);
+            if state.shutdown.is_none()
+                && let Some(runtime) = self.runtime.get()
+            {
+                let _runtime = runtime.enter();
+                browser.prepare();
+            }
+            if is_idle {
                 self.schedule_idle_close(&mut state);
             }
         } else if let Some(index) = state.retired.iter().position(is) {

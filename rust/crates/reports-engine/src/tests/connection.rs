@@ -15,7 +15,10 @@ use tokio::{
 };
 
 use super::support::{Answer, Collector, FakeDevTools, LONG, eventually};
-use crate::{devtools::Connection, error::EngineError};
+use crate::{
+    devtools::{Connection, MAX_MESSAGE_SIZE},
+    error::EngineError,
+};
 
 async fn connect(peer: &FakeDevTools) -> Connection {
     Connection::connect(peer.address(), TimeSpan::from_secs(30))
@@ -327,4 +330,168 @@ async fn a_pipe_carries_messages_however_they_are_cut() {
     let (waiting, ()) = tokio::join!(waiting, async { drop(browser) });
     assert!(matches!(waiting, Err(EngineError::ConnectionClosed(_))));
     assert!(!connection.is_open());
+}
+
+/// Writes a message to the browser's end of a pipe, with `length` bytes for each `*`.
+async fn write_piped(pipe: &mut UnixStream, message: &str, length: usize) {
+    for (index, part) in message.split('*').enumerate() {
+        if index > 0 {
+            let filler = vec![b'x'; 1024 * 1024];
+            for _ in 0..length / filler.len() {
+                pipe.write_all(&filler).await.unwrap();
+            }
+        }
+        pipe.write_all(part.as_bytes()).await.unwrap();
+    }
+    pipe.write_all(b"\0").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_that_is_too_long_fails_only_whom_it_is_about() {
+    let (ours, mut browser) = UnixStream::pair().unwrap();
+    let connection = Connection::over_pipe(ours, TimeSpan::from_secs(30));
+    let greedy = connection.attach("greedy", "target-1".into());
+    let modest = connection.attach("modest", "target-2".into());
+    let failing = greedy.start(greedy.message("Page.printToPDF")).unwrap();
+    let command = connection.message("Browser.long");
+    let long = connection.send(command);
+    let waiting = modest.start(modest.message("Page.printToPDF")).unwrap();
+    let size = MAX_MESSAGE_SIZE + 2 * 1024 * 1024;
+
+    // What a document says cannot pass for the end of the message.
+    let forged = r#"\",\"sessionId\":\"modest\"}"#;
+    let event = format!(
+        r#"{{"method":"Network.requestWillBeSent","params":{{"url":"*{forged}"}},"sessionId":"greedy"}}"#
+    );
+    let write = async {
+        write_piped(&mut browser, &event, size).await;
+        // About no session, and nobody's reply.
+        write_piped(
+            &mut browser,
+            r#"{"method":"Some.event","params":{"x":"*"}}"#,
+            size,
+        )
+        .await;
+        write_piped(&mut browser, r#"{"id":2,"result":{"x":"*"}}"#, size).await;
+        write_piped(
+            &mut browser,
+            r#"{"id":3,"result":{"n":1},"sessionId":"modest"}"#,
+            0,
+        )
+        .await;
+    };
+    let (failing, long, waiting, ()) = tokio::join!(failing.wait(), long, waiting.wait(), write);
+    let message = "The page made the browser send a message of more than 64 MiB.";
+    assert_eq!(failing.unwrap_err().to_string(), message);
+    assert_eq!(greedy.terminated().await.to_string(), message);
+    assert_eq!(long.unwrap_err().to_string(), message);
+    assert_eq!(waiting.unwrap(), "{\"n\":1}");
+    assert!(modest.reason().is_none());
+    assert!(connection.is_open());
+    connection.close();
+}
+
+#[tokio::test]
+async fn a_websocket_message_that_is_too_long_closes_the_connection() {
+    let peer = FakeDevTools::start().await;
+    let connection = connect(&peer).await;
+    connection
+        .send(connection.message("Test.first"))
+        .await
+        .unwrap();
+    peer.emit_raw(&"x".repeat(MAX_MESSAGE_SIZE + 1));
+    timeout(LONG, connection.closed().cancelled())
+        .await
+        .unwrap();
+}
+
+async fn impatient(peer: &FakeDevTools) -> Connection {
+    Connection::connect(peer.address(), TimeSpan::from_millis(200))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_browser_that_no_longer_answers_is_given_up() {
+    let peer = FakeDevTools::start().await;
+    peer.on("Test.slow", |_| Answer::Hold);
+    peer.on("Browser.getVersion", |_| Answer::Hold);
+    let connection = impatient(&peer).await;
+    let session = connection.attach("session-1", "target-1".into());
+    let error = session
+        .send(session.message("Test.slow"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::ConnectionClosed(_)));
+    assert_eq!(error.to_string(), "The browser stopped answering.");
+    assert_eq!(peer.count("Browser.getVersion"), 2);
+    assert!(!connection.is_open());
+}
+
+#[tokio::test]
+async fn a_browser_that_answers_late_is_kept() {
+    let peer = FakeDevTools::start().await;
+    peer.on("Test.slow", |_| Answer::Hold);
+    let mut probes = 0;
+    peer.on("Browser.getVersion", move |_| {
+        probes += 1;
+        // An error is an answer too.
+        [Answer::Hold, Answer::Error(-32000, "No")][usize::from(probes == 2)].clone()
+    });
+    let connection = impatient(&peer).await;
+    let error = connection
+        .send(connection.message("Test.slow"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, EngineError::CommandTimeout { .. }));
+    assert_eq!(peer.count("Browser.getVersion"), 2);
+    assert!(connection.is_open());
+    connection.close();
+}
+
+#[tokio::test]
+async fn a_browser_that_no_longer_reads_is_given_up() {
+    let peer = FakeDevTools::start().await;
+    let connection = impatient(&peer).await;
+    peer.pause_reading();
+    // It fills the socket's buffers and is never sent, so its own time never starts to run.
+    let big = connection
+        .message("Test.big")
+        .string("data", &"x".repeat(16 * 1024 * 1024))
+        .timeout(TimeSpan::from_secs(3600));
+    let error = timeout(LONG, connection.send(big))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "The browser stopped answering.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_after_a_failed_session_always_learns_why() {
+    let (ours, _browser) = UnixStream::pair().unwrap();
+    let connection = Connection::over_pipe(ours, TimeSpan::from_secs(30));
+    let race = move || {
+        for round in 0..20_000 {
+            let session = connection.attach(&format!("session-{round}"), "target".into());
+            let failing = session.clone();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let ready = Arc::clone(&start);
+            let fail = tokio::runtime::Handle::current().spawn_blocking(move || {
+                ready.wait();
+                failing.fail(&EngineError::PolicyDenied);
+            });
+            start.wait();
+            let error = loop {
+                if let Err(error) = session.start(session.message("Test.next")) {
+                    break error;
+                }
+            };
+            assert!(
+                matches!(error, EngineError::PolicyDenied),
+                "{round}: {error}"
+            );
+            drop(fail);
+        }
+    };
+    tokio::task::spawn_blocking(race).await.unwrap();
 }

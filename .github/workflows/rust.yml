@@ -1,0 +1,245 @@
+name: Rust server
+
+# What must pass before a change to the Rust server is merged. After the image is built, everything that
+# needs it runs side by side; .github/scripts/smoke-test-rust-image.sh and rust/conformance/README.md say
+# what is checked. Nothing is pushed: rust/deploy/README.md lists what publishing needs.
+#
+# Every night, only the advisories: a dependency can become vulnerable without a change here.
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths: &paths
+      - "rust/**"
+      - "!rust/**.md"
+      - "deploy/seccomp/**"
+      - "benchmarks/fixtures/**"
+      - "scripts/create-reports-api-key.sh"
+      - ".devcontainer/tools/chrome-headless-shell-install.sh"
+      - ".github/dependency-pins.json"
+      - ".github/scripts/chrome-headless-shell.sh"
+      - ".github/scripts/seccomp-probe.pl"
+      - ".github/scripts/smoke-test-*"
+      - ".github/scripts/validate-kubernetes-security.sh"
+      - ".github/workflows/rust.yml"
+  push:
+    # The second is where the Rust server is developed until it is merged.
+    branches: [ "main", "t3/rust-next" ]
+    paths: *paths
+  schedule:
+    - cron: "7 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+  KUBECONFORM_VERSION: "0.8.0"
+  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+
+jobs:
+  # Everything that needs neither a compiler nor an image.
+  policy:
+    name: Dependencies and manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/tools"
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP/tools" --strip-components=1
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Advisories
+        working-directory: rust
+        run: cargo-deny --locked check advisories
+      - name: Licenses, bans, and sources
+        if: github.event_name != 'schedule'
+        working-directory: rust
+        run: cargo-deny --locked check licenses bans sources
+      # The oldest version the manifests support, and the one that the validation below runs.
+      - name: Kubernetes manifests
+        if: github.event_name != 'schedule'
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kubeconform.tar.gz" \
+            "https://github.com/yannh/kubeconform/releases/download/v$KUBECONFORM_VERSION/kubeconform-linux-amd64.tar.gz"
+          echo "$KUBECONFORM_SHA256  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C "$RUNNER_TEMP/tools" kubeconform
+          for version in 1.33.0 1.36.0; do
+            kubeconform -strict -summary -kubernetes-version "$version" rust/deploy/kubernetes/*.yaml
+          done
+
+  check:
+    name: Check (${{ matrix.arch }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: &machines
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Without debug information the cache is a fraction of the size.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      # The runners' AppArmor would deny Chromium its sandbox; the first step changes that.
+      REPORTS_TEST_SANDBOX: "1"
+    steps:
+      - *checkout
+      - &userns
+        name: Allow unprivileged user namespaces
+        run: |
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # The engine takes the first of these names and directories that exists, so its tests run the image's
+      # Chrome and not the one that comes with the runner.
+      - name: Install the image's Chrome
+        run: |
+          # shellcheck disable=SC2024 # The log is ours.
+          sudo .devcontainer/tools/chrome-headless-shell-install.sh > "$RUNNER_TEMP/chrome.log" 2>&1 ||
+            { tail -n 30 "$RUNNER_TEMP/chrome.log"; exit 1; }
+          sudo ln -s /opt/chrome-headless-shell/chrome-headless-shell /usr/local/sbin/google-chrome
+          /usr/local/sbin/google-chrome --version
+      - name: Install the toolchain
+        working-directory: rust
+        run: |
+          rustup toolchain install
+          echo "RUST_VERSION=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_ENV"
+      # Written on main, where every pull request can read it; a pull request's own would not outlive it.
+      - name: Restore the compiled dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            rust/target
+          key: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-
+      - name: Format, lint, and test
+        run: rust/check.sh
+      - name: Test the engine with Chrome over a pipe
+        working-directory: rust
+        env:
+          REPORTS_TEST_PIPE: "1"
+        run: cargo test -p reports-engine --locked chrome
+      - name: Save the compiled dependencies
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            rust/target
+          key: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+
+  image:
+    name: Image (${{ matrix.arch }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: *machines
+    steps:
+      - *checkout
+      # As in server-image.yml: an image that depended on the builder's umask would fail its smoke test.
+      - name: Give the checkout a umask 077 checkout's modes
+        run: chmod -R go-rwx .
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: rust/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          tags: reports-server-rust:ci
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=rust-image-${{ matrix.arch }}
+          # All stages, for the compiled dependencies. Only main writes, as above.
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope=rust-image-{0},mode=max', matrix.arch) || '' }}
+      - name: Check the browser version
+        run: |
+          pinned="$(.github/scripts/chrome-headless-shell.sh pinned rust/Dockerfile)"
+          actual="$(docker run --rm --entrypoint /opt/chrome-headless-shell/chrome-headless-shell reports-server-rust:ci --version)"
+          echo "$actual"
+          test "${actual##* }" = "$pinned"
+      - name: Smoke test
+        run: .github/scripts/smoke-test-rust-image.sh reports-server-rust:ci
+      - name: Verify JWT authentication
+        run: python3 .github/scripts/smoke-test-server-jwt.py reports-server-rust:ci
+      - name: Save
+        run: docker save reports-server-rust:ci | zstd -T0 -3 -o image.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-image-${{ matrix.arch }}
+          path: image.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  conformance:
+    name: Conformance (${{ matrix.machine.arch }}, ${{ matrix.transport }})
+    needs: image
+    runs-on: ${{ matrix.machine.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+        transport: [ WebSocket, Pipe ]
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-image-${{ matrix.machine.arch }}
+      - &load
+        name: Load the image
+        run: zstd -dc image.tar.zst | docker load && rm image.tar.zst
+      - name: Conformance
+        env:
+          TRANSPORT: ${{ matrix.transport }}
+        run: >
+          python3 rust/conformance/run.py --server rust --image reports-server-rust:ci
+          -e "ReportsEngine__Browser__Transport=$TRANSPORT"
+
+  kubernetes:
+    name: Kubernetes
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      # For pods in kind, which have no AppArmor profile.
+      - *userns
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-image-amd64
+      - *load
+      - name: Validate the manifests in a disposable cluster
+        env:
+          MANIFESTS: rust/deploy/kubernetes
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/$(jq -r .kind.version .github/dependency-pins.json)/kind-linux-amd64"
+          echo "$(jq -r .kind.sha256 .github/dependency-pins.json)  $RUNNER_TEMP/kind" | sha256sum --check
+          chmod 700 "$RUNNER_TEMP/kind"
+          KIND_BIN="$RUNNER_TEMP/kind" .github/scripts/validate-kubernetes-security.sh reports-server-rust:ci

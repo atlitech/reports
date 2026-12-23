@@ -22,7 +22,8 @@ from . import http, pdf
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 SECCOMP = ROOT / "deploy" / "seccomp" / "chromium.json"
-RUN = "rustexp-conformance-" + secrets.token_hex(3)
+# Another prefix tells apart the containers of people who share a machine.
+RUN = os.environ.get("CONFORMANCE_PREFIX", "rustexp-conformance-") + secrets.token_hex(3)
 LABEL = "rustexp-conformance-run"
 READY_TIMEOUT = 90
 
@@ -34,6 +35,7 @@ _live_lock = threading.Lock()
 class Target:
     """What to run; set once by run.py."""
 
+    server = "rust"  # which of the two servers this is, "rust" or "dotnet"
     image = None
     command = None
     extra_env = {}
@@ -88,12 +90,14 @@ Process = collections.namedtuple("Process", "pid parent state command")
 class Server:
     """One running server. Use it as a context manager, or call `stop()`."""
 
-    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None):
+    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, regardless=None):
+        """`regardless` holds settings that a test is about, which run.py --env does not change."""
         self.name = f"{RUN}-{next(_numbers)}"
         self.env = {
             "ReportsServer__Authentication__Mode": "None",
             **(env or {}),
             **Target.extra_env,
+            **(regardless or {}),
         }
         self.env = {key: str(value) for key, value in self.env.items() if value is not None}
         self._stopped = False
@@ -102,7 +106,7 @@ class Server:
             _live.add(self)
         try:
             if Target.in_docker():
-                self._start_container(mounts, network, hosts or {})
+                self._start_container(mounts, network, hosts or {}, memory)
             else:
                 self._start_process(mounts)
             if Target.fault is not None and wait:
@@ -116,7 +120,7 @@ class Server:
 
     # Starting
 
-    def _start_container(self, mounts, network, hosts):
+    def _start_container(self, mounts, network, hosts, memory):
         arguments = [
             "run", "--detach", "--name", self.name, "--label", f"{LABEL}={RUN}",
             "--publish", "127.0.0.1::8080", "--security-opt", f"seccomp={SECCOMP}",
@@ -127,6 +131,8 @@ class Server:
             arguments += ["--add-host", f"{host}:{address}"]
         if network:
             arguments += ["--network", network]
+        if memory:  # without swap, as in Kubernetes
+            arguments += ["--memory", memory, "--memory-swap", memory]
         for source, target in mounts:
             arguments += ["--mount", f"type=bind,source={source},target={target}"]
         for key, value in self.env.items():
@@ -231,12 +237,15 @@ class Server:
             return int(docker("wait", self.name, timeout=timeout))
         return self.process.wait(timeout)
 
-    def shell(self, script, check=True, data=None):
-        """Runs a script as the server's user, where the server runs; `data` is its input."""
+    def shell(self, script, check=True, data=None, root=False):
+        """Runs a script as the server's user, where the server runs; `data` is its input.
+
+        `root` may look into every process of a container, also one that forbids its own user to.
+        """
         data = None if data is None else data.encode()
         if Target.in_docker():
-            interactive = [] if data is None else ["--interactive"]
-            return docker("exec", *interactive, self.name, "sh", "-c", script, check=check, data=data)
+            more = ([] if data is None else ["--interactive"]) + (["--privileged", "--user", "0"] if root else [])
+            return docker("exec", *more, self.name, "sh", "-c", script, check=check, data=data)
         return subprocess.run(["sh", "-c", script], capture_output=True, check=check, input=data).stdout.decode()
 
     def processes(self):
@@ -273,6 +282,16 @@ class Server:
             return [found[pid]] + [q for child in children for q in below(child)]
 
         return below(root)
+
+    def process(self):
+        """The server itself; in a container, an init process starts it."""
+        root, *below = self.processes()
+        return below[0] if Target.in_docker() else root
+
+    def peak_memory(self):
+        """The most memory the server's process has had, without its browser, in megabytes; needs /proc."""
+        status = self.shell(f"cat /proc/{self.process().pid}/status")
+        return int(re.search(r"VmHWM:\s+(\d+) kB", status)[1]) * 1024 / 1e6
 
     def browser(self):
         """The browser's main process, or None."""

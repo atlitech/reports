@@ -67,9 +67,10 @@ pub(crate) struct BrowserProcess {
 
 impl BrowserProcess {
     /// Finds and launches the browser, and waits until it reports its endpoint. A launch that fails
-    /// or is cancelled cleans up before it returns.
+    /// or is cancelled cleans up before it returns. A page's process may map at most `memory` bytes.
     pub(crate) async fn launch(
         options: &BrowserOptions,
+        memory: Option<u64>,
         restrict_network: bool,
         cancel: &CancellationToken,
     ) -> Result<Self, EngineError> {
@@ -155,6 +156,9 @@ impl BrowserProcess {
         match endpoint {
             Ok(endpoint) => {
                 process.endpoint = endpoint;
+                if let Some(bytes) = memory {
+                    limit_memory(id, bytes);
+                }
                 Ok(process)
             }
             Err(error) => {
@@ -420,6 +424,131 @@ fn kill_group(id: u32) -> io::Result<()> {
         // Every member is gone already.
         None | Some(Ok(()) | Err(rustix::io::Errno::SRCH)) => Ok(()),
         Some(Err(error)) => Err(error.into()),
+    }
+}
+
+/// Limits what the processes of pages may map, so that one document ends its own page and not, through
+/// the kernel's out-of-memory killer, the whole container.
+///
+/// It is their data limit, which counts private writable memory whether it is used or not: about 100 MiB
+/// more than a page really takes, most of it stacks. Chromium lowers this limit itself, to gigabytes, and
+/// never raises it.
+///
+/// Applied once the browser takes commands, before any document: by then the process that Chromium forks
+/// every page from, the sandboxed zygote, is there, and what it forks inherits the limit. The other
+/// processes have none, because they work for all documents. The browser maps over 200 MiB before the
+/// first, and gives up on purpose when its GPU process keeps dying.
+#[cfg(target_os = "linux")]
+fn limit_memory(browser: u32, bytes: u64) {
+    use rustix::process::{Resource, Rlimit, prlimit};
+
+    let limit = || Rlimit {
+        current: Some(bytes),
+        maximum: Some(bytes),
+    };
+    let mut limited = 0;
+    // The zygotes first: a page forked in between is then found by the second search.
+    for kind in ["--type=zygote", "--type=renderer"] {
+        for (process, command) in processes() {
+            if !command.contains(kind)
+                || command.contains("--no-zygote-sandbox")
+                || rustix::process::getpgid(Some(process))
+                    .ok()
+                    .map(Pid::as_raw_pid)
+                    != i32::try_from(browser).ok()
+            {
+                continue;
+            }
+            match prlimit(Some(process), Resource::Data, limit()) {
+                Ok(_) => limited += 1,
+                Err(error) => tracing::warn!(
+                    target: BROWSER_PROCESS,
+                    event_id = 205,
+                    exception = %error,
+                    "Could not limit the memory of process {} of browser {browser}",
+                    process.as_raw_pid()
+                ),
+            }
+        }
+    }
+    if limited == 0 {
+        tracing::warn!(
+            target: BROWSER_PROCESS,
+            event_id = 206,
+            "Found no process of browser {browser} to limit the memory of"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_memory(_: u32, _: u64) {}
+
+/// The running processes with their command lines, as far as they are visible.
+#[cfg(target_os = "linux")]
+fn processes() -> impl Iterator<Item = (Pid, String)> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let id = entry.file_name().to_str()?.parse().ok()?;
+            let command = std::fs::read(entry.path().join("cmdline")).ok()?;
+            Some((
+                Pid::from_raw(id)?,
+                String::from_utf8_lossy(&command).into_owned(),
+            ))
+        })
+}
+
+/// Deletes the profiles that browsers of an earlier run of this container left behind, whose processes
+/// went with it.
+pub(crate) fn delete_leftover_profiles() {
+    // Other systems empty their temporary directory themselves.
+    #[cfg(target_os = "linux")]
+    {
+        let commands: Vec<_> = processes().map(|(_, command)| command).collect();
+        // Seeing no process, not even this one, would say nothing about who uses them.
+        if !commands.is_empty() {
+            delete_profiles_except(&env::temp_dir(), |profile| {
+                commands.iter().any(|command| command.contains(profile))
+            });
+        }
+    }
+}
+
+/// How old a profile must be to count as left behind. A browser that is only starting has one already.
+#[cfg(any(target_os = "linux", test))]
+const LEFTOVER_AGE: Duration = Duration::from_secs(10);
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn delete_profiles_except(directory: &Path, is_used: impl Fn(&str) -> bool) {
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let is_leftover = name
+            .to_str()
+            .is_some_and(|name| name.starts_with(PROFILE_DIRECTORY_PREFIX) && !is_used(name))
+            && entry.metadata().is_ok_and(|metadata| {
+                let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
+                metadata.is_dir() && age.is_some_and(|age| age >= LEFTOVER_AGE)
+            });
+        if !is_leftover {
+            continue;
+        }
+        match remove_directory(&entry.path()) {
+            Ok(()) => tracing::info!(
+                target: BROWSER_PROCESS,
+                event_id = 207,
+                "Deleted the browser profile {} of an earlier run",
+                entry.path().display()
+            ),
+            Err(error) => tracing::warn!(
+                target: BROWSER_PROCESS,
+                event_id = 204,
+                exception = %error,
+                "Could not delete the browser profile directory {}",
+                entry.path().display()
+            ),
+        }
     }
 }
 

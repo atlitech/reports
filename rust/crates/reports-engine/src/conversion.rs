@@ -9,9 +9,11 @@ use tracing::{Instrument, Span};
 
 use crate::{
     browser::{BrowserLease, BrowserManager},
+    document::is_static,
     error::{EngineError, canceled, conversion_timeout, signal_timeout},
     health::ConversionTracker,
     limiter::{Admission, Limiter, Permit},
+    options::MEBIBYTE,
     page::IsolatedPage,
     telemetry::{self, Metrics, StageClock, category::CONVERTER, engine_span},
 };
@@ -28,6 +30,8 @@ pub(crate) struct HtmlToPdf {
     pub(crate) limiter: Arc<Limiter>,
     pub(crate) tracker: Arc<ConversionTracker>,
     pub(crate) metrics: Arc<Metrics>,
+    /// The most memory a page's process may map, in bytes.
+    pub(crate) process_memory: Option<u64>,
     pub(crate) timeout: TimeSpan,
 }
 
@@ -167,7 +171,7 @@ impl HtmlToPdf {
         };
         let mut stopped = std::pin::pin!(stopped);
 
-        let permit = match self.limiter.admit() {
+        let permit = match self.limiter.admit(&request.caller) {
             Err(error) => return Err(error.to_conversion_error(OPEN_STAGE)),
             Ok(Admission::Granted(permit)) => permit,
             Ok(Admission::Queued(waiting)) => {
@@ -226,7 +230,7 @@ impl HtmlToPdf {
                 };
                 Err(match stop {
                     Some(stop) => self.stopped(stop, &progress.span),
-                    None => report_failure(&error, progress.stage, &progress.span),
+                    None => self.failed(&error, progress.stage, &progress.span),
                 })
             }
             Ok(Err(Failure::SignalTimeout(error))) => {
@@ -252,7 +256,7 @@ impl HtmlToPdf {
         conversion: &Span,
         progress: &mut Progress,
     ) -> Result<u64, Failure> {
-        let ConvertRequest { html, options } = request;
+        let ConvertRequest { html, options, .. } = request;
         let page = self
             .browsers
             .open_page()
@@ -278,6 +282,13 @@ impl HtmlToPdf {
                 .await?;
         }
         progress.stage = CONTENT_STAGE;
+        if let Some(window) = page.window()
+            && is_static(&html, &options)
+        {
+            page.hold_still(window)
+                .instrument(progress.span.clone())
+                .await?;
+        }
         page.set_content(html)
             .instrument(progress.span.clone())
             .await?;
@@ -319,15 +330,32 @@ impl HtmlToPdf {
         }
     }
 
-    /// Tells the health check how the conversion went. Cancelled, invalid, and shed conversions say
-    /// nothing about whether the engine works.
+    /// Tells the health check how the conversion went. Only the browser's own failures speak against the
+    /// engine: with those of documents, one caller could take the server from all others.
     fn track(&self, error: Option<&ConversionError>) {
         use ConversionErrorKind as Kind;
         match error.map(|error| error.kind) {
             None => self.tracker.record(true),
-            Some(Kind::Canceled | Kind::InvalidRequest | Kind::PolicyDenied | Kind::Busy) => {}
-            Some(_) => self.tracker.record(false),
+            Some(Kind::BrowserUnavailable) => self.tracker.record(false),
+            Some(Kind::RenderFailed | Kind::SignalTimeout | Kind::Timeout) => {
+                self.tracker.record_document_failure();
+            }
+            Some(_) => {}
         }
+    }
+
+    /// The error of a conversion that failed in `stage`.
+    fn failed(&self, error: &EngineError, stage: &'static str, span: &Span) -> ConversionError {
+        let mut converted = report_failure(error, stage, span);
+        // Chromium reports a page that ran out of memory like any other crash.
+        if let (EngineError::TargetCrashed, Some(limit)) = (error, self.process_memory) {
+            converted.message = format!(
+                "{} It may have needed more than the {} MiB of memory a document can have.",
+                converted.message,
+                limit / MEBIBYTE
+            );
+        }
+        converted
     }
 }
 
@@ -359,7 +387,7 @@ async fn wait(page: &IsolatedPage, signal: Option<(&str, TimeSpan)>) -> Result<(
 }
 
 fn validate(request: &ConvertRequest) -> Result<(), ConversionError> {
-    let ConvertRequest { html, options } = request;
+    let ConvertRequest { html, options, .. } = request;
     let PdfOptions {
         wait_for_signal,
         wait_timeout,

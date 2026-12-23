@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use http_body::Frame;
-use reports_core::{ConvertRequest, PageOrientation, PaperSize, PdfOptions};
+use reports_core::{ConvertRequest, Margins, PageOrientation, PaperSize, PdfOptions};
 
 pub const CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
@@ -96,50 +96,61 @@ impl http_body::Body for ConvertBodyStream {
 /// Spells out every option, so the server's own defaults never decide the outcome; options without
 /// a value are left out.
 fn write_options(out: &mut Vec<u8>, options: &PdfOptions) {
+    // Without `..`, so that a new option cannot be forgotten here.
+    let PdfOptions {
+        orientation,
+        margins:
+            Margins {
+                top,
+                bottom,
+                left,
+                right,
+            },
+        paper_size,
+        print_background,
+        scale,
+        header_template,
+        footer_template,
+        display_header_footer,
+        page_ranges,
+        prefer_css_page_size,
+        generate_tagged_pdf,
+        wait_for_signal,
+        wait_timeout,
+    } = options;
     let mut json = Object::start(out);
-    json.text(
-        "orientation",
-        match options.orientation {
-            PageOrientation::Portrait => "portrait",
-            PageOrientation::Landscape => "landscape",
-        },
-    );
-    if let Some(name) = paper_size_name(options.paper_size) {
+    json.optional("orientation", name(&PageOrientation::NAMED, orientation));
+    if let Some(name) = name(&PaperSize::NAMED, paper_size) {
         json.text("paperSize", name);
     } else {
-        json.number("paperWidth", options.paper_size.width);
-        json.number("paperHeight", options.paper_size.height);
+        json.number("paperWidth", paper_size.width);
+        json.number("paperHeight", paper_size.height);
     }
     json.name("margins");
     let mut margins = Object::start(json.out);
-    margins.number("top", options.margins.top);
-    margins.number("bottom", options.margins.bottom);
-    margins.number("left", options.margins.left);
-    margins.number("right", options.margins.right);
+    margins.number("top", *top);
+    margins.number("bottom", *bottom);
+    margins.number("left", *left);
+    margins.number("right", *right);
     margins.end();
-    json.flag("printBackground", options.print_background);
-    json.number("scale", options.scale);
-    json.optional("headerTemplate", options.header_template.as_deref());
-    json.optional("footerTemplate", options.footer_template.as_deref());
-    json.flag("displayHeaderFooter", options.display_header_footer);
-    json.optional("pageRanges", options.page_ranges.as_deref());
-    json.flag("preferCSSPageSize", options.prefer_css_page_size);
-    json.flag("generateTaggedPdf", options.generate_tagged_pdf);
-    json.optional("waitForSignal", options.wait_for_signal.as_deref());
+    json.flag("printBackground", *print_background);
+    json.number("scale", *scale);
+    json.optional("headerTemplate", header_template.as_deref());
+    json.optional("footerTemplate", footer_template.as_deref());
+    json.flag("displayHeaderFooter", *display_header_footer);
+    json.optional("pageRanges", page_ranges.as_deref());
+    json.flag("preferCSSPageSize", *prefer_css_page_size);
+    json.flag("generateTaggedPdf", *generate_tagged_pdf);
+    json.optional("waitForSignal", wait_for_signal.as_deref());
     // An infinite wait is -1 ms, so it travels as -0.001 and the server reads it back as such.
-    json.number("waitTimeoutSeconds", options.wait_timeout.as_secs_f64());
+    json.number("waitTimeoutSeconds", wait_timeout.as_secs_f64());
     json.end();
 }
 
-fn paper_size_name(size: PaperSize) -> Option<&'static str> {
-    [
-        (PaperSize::LETTER, "letter"),
-        (PaperSize::LEGAL, "legal"),
-        (PaperSize::A4, "a4"),
-        (PaperSize::A3, "a3"),
-    ]
-    .into_iter()
-    .find_map(|(named, name)| (named == size).then_some(name))
+fn name<T: PartialEq>(named: &[(&'static str, T)], value: &T) -> Option<&'static str> {
+    named
+        .iter()
+        .find_map(|(name, known)| (known == value).then_some(*name))
 }
 
 /// Writes a JSON object with this wire format's escaping.
@@ -268,6 +279,7 @@ mod tests {
         let body = ConvertBody::new(ConvertRequest {
             html: html.into(),
             options,
+            caller: "caller".into(),
         });
         let mut stream = body.stream();
         let (mut written, mut frames) = (Vec::new(), 0);

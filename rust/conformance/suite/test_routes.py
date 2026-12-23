@@ -2,7 +2,7 @@
 
 import re
 
-from .case import INVALID, TRACE_ID, Case, deviates
+from .case import INVALID, NOT_A_REQUEST, TRACE_ID, Case, deviates, either
 
 
 class RouteTests(Case):
@@ -84,24 +84,39 @@ class AcceptTests(Case):
     """Problem details when the caller accepts only something else, such as the PDF it asked for."""
 
     env = {}
+    ALWAYS = "Every error is documented as problem details with a trace ID, whatever the caller accepts."
 
-    @deviates("Accept without JSON")
-    def test_errors_outside_the_endpoint_become_plain_text(self):
+    def test_errors_outside_the_endpoint(self):
+        unsupported = "The request body must be JSON, sent with Content-Type: application/json."
         for accept in ("application/pdf", "text/html"):
             headers = [("Accept", accept)]
-            for response, status in (
-                (self.server.get("/nowhere", headers), 404), (self.server.post("{", headers), 400),
-                (self.server.post("{}", headers, content_type="text/plain"), 415),
+            for response, *problem in (
+                (self.server.get("/nowhere", headers), 404, "InvalidRequest", "Not Found"),
+                (self.server.post("{}", headers, content_type="text/plain"), 415, "InvalidRequest",
+                 "Unsupported Media Type", unsupported),
             ):
-                with self.subTest(accept=accept, status=status):
-                    self.assertEqual((response.status, response.media_type), (status, "text/plain"))
-                    self.assertRegex(response.body, rb"\AStatus Code: %d; [A-Z][A-Za-z ]+\Z" % status)
+                with self.subTest(accept=accept, status=problem[0]):
+                    either(
+                        rust=lambda: self.assert_problem(response, *problem),
+                        dotnet=lambda: self.assert_plain_text(response, problem[0]), because=self.ALWAYS,
+                    )()
+            with self.subTest(accept=accept, status=400):
+                response = self.server.post("{", headers)
+                either(
+                    rust=lambda: self.assertEqual((response.status, response.json()["detail"]), (400, NOT_A_REQUEST)),
+                    dotnet=lambda: self.assert_plain_text(response, 400), because=self.ALWAYS,
+                )()
 
-    @deviates("Accept without JSON")
-    def test_errors_of_the_endpoint_lose_only_the_trace_id(self):
+    def assert_plain_text(self, response, status):
+        self.assertEqual((response.status, response.media_type), (status, "text/plain"))
+        self.assertRegex(response.body, rb"\AStatus Code: %d; [A-Z][A-Za-z ]+\Z" % status)
+
+    def test_errors_of_the_endpoint(self):
         response = self.server.convert(" ", headers=[("Accept", "application/pdf")])
         self.assertEqual((response.status, response.media_type), (400, "application/problem+json"))
         problem = response.json()
+        self.assertEqual("traceId" in problem, either(rust=True, dotnet=False, because=self.ALWAYS))
+        problem.pop("traceId", None)
         self.assertRegex(problem.pop("type"), re.compile("rfc9110"))
         self.assertEqual(problem, {
             "title": INVALID, "status": 400, "detail": "HTML content is required.", "kind": "InvalidRequest",

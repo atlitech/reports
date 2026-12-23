@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Version, header};
 use reports_core::{
-    ConversionContext, ConversionError, ConversionErrorKind, ConvertRequest, PdfSink,
+    BoxFuture, ConversionError, ConversionErrorKind, ConvertRequest, Converter, PdfSink,
 };
 use reports_hosting::{
     RendererRecord, StoreError, address,
@@ -38,15 +38,27 @@ const BUSY_BACKOFF: std::ops::RangeInclusive<u64> = 100..=500;
 /// it again for the renderer, which can make it larger.
 const TOO_LARGE_FOR_RENDERER: &str = "The document is larger than the tenant's renderer accepts once encoded for it. Emoji and other characters outside the Basic Multilingual Plane count up to three times their size; send a smaller document.";
 
-/// The request's verified tenant, which admission leaves in the request's extensions with the
-/// record it read for the tenant's limit.
-#[derive(Debug, Clone)]
-pub(crate) struct GatewayTenant {
+/// Converts for the one tenant its request was admitted to, on that tenant's own renderer.
+#[derive(Clone)]
+pub struct TenantConverter {
+    pub(crate) relay: Arc<Relay>,
     pub(crate) tenant_id: Arc<str>,
-    /// When that read failed, the conversion reads the record again and reports the failure.
+    /// What admission read for the tenant's limit. When that read failed, the conversion reads the
+    /// record again and reports the failure.
     pub(crate) record: Lookup,
     /// Whether the provisioning service may create the tenant's renderer.
     pub(crate) via_prefix: bool,
+}
+
+impl Converter for TenantConverter {
+    fn convert(
+        &self,
+        request: ConvertRequest,
+        sink: PdfSink,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<u64, ConversionError>> {
+        Box::pin(self.clone().run(request, sink, cancel))
+    }
 }
 
 /// Forwards conversions to renderers and relays their PDFs.
@@ -103,25 +115,17 @@ fn canceled() -> ConversionError {
     )
 }
 
-impl Relay {
-    pub(crate) async fn convert(
-        self: Arc<Self>,
+impl TenantConverter {
+    async fn run(
+        self,
         request: ConvertRequest,
-        context: ConversionContext,
         sink: PdfSink,
         cancel: CancellationToken,
     ) -> Result<u64, ConversionError> {
-        let Some(tenant) = context.get::<GatewayTenant>().cloned() else {
-            tracing::error!(target: LOG, "A conversion reached the gateway without a tenant.");
-            return Err(ConversionError::new(
-                ConversionErrorKind::RenderFailed,
-                "The document could not be converted.",
-            ));
-        };
-        let timeout = self.options.renderer_timeout;
+        let timeout = self.relay.options.renderer_timeout;
         let deadline = tokio::time::sleep(timeout.limit().unwrap_or(Duration::MAX));
         let attempt = Attempt {
-            tenant_id: tenant.tenant_id.clone(),
+            tenant_id: self.tenant_id.clone(),
             body: ConvertBody::new(request),
             sink: sink.clone(),
         };
@@ -129,9 +133,9 @@ impl Relay {
             biased;
             () = cancel.cancelled() => Err(canceled()),
             () = sink.closed() => Err(canceled()),
-            result = self.run(&attempt, tenant) => result,
+            result = self.attempt(&attempt) => result,
             () = deadline => {
-                let (tenant_id, seconds) = (&*attempt.tenant_id, timeout.as_secs_f64());
+                let (tenant_id, seconds) = (&*self.tenant_id, timeout.as_secs_f64());
                 tracing::warn!(
                     target: LOG, event_id = 49, TenantId = tenant_id,
                     RendererTimeoutSeconds = seconds,
@@ -145,19 +149,20 @@ impl Relay {
         }
     }
 
-    async fn run(&self, attempt: &Attempt, tenant: GatewayTenant) -> Result<u64, ConversionError> {
+    async fn attempt(&self, attempt: &Attempt) -> Result<u64, ConversionError> {
+        let relay = &self.relay;
         // Only a tenant under one of its caller's prefixes is the provisioning service's to create.
-        let mut provisioning = self.provisioning.as_ref().filter(|_| tenant.via_prefix);
-        let mut record = match tenant.record {
-            Ok(record) => record,
-            Err(_) => self.look_up(&attempt.tenant_id).await?,
+        let mut provisioning = relay.provisioning.as_ref().filter(|_| self.via_prefix);
+        let mut record = match &self.record {
+            Ok(record) => record.clone(),
+            Err(_) => relay.look_up(&self.tenant_id).await?,
         };
         if record.is_none()
             && let Some(service) = provisioning.take()
         {
-            record = self.ensure(service, &attempt.tenant_id).await?;
+            record = relay.ensure(service, &self.tenant_id).await?;
         }
-        match self.forward(attempt, record).await {
+        match relay.forward(attempt, record).await {
             // The renderer was deleted, or replaced since the record was read. The service creates
             // one, or finds the replacement, and the conversion goes there; at most once.
             Err(Failed {
@@ -167,14 +172,16 @@ impl Relay {
                 let Some(service) = provisioning.take() else {
                     return Err(error);
                 };
-                let record = self.ensure(service, &attempt.tenant_id).await?;
-                self.forward(attempt, record).await
+                let record = relay.ensure(service, &self.tenant_id).await?;
+                relay.forward(attempt, record).await
             }
             result => result,
         }
         .map_err(|failed| failed.error)
     }
+}
 
+impl Relay {
     async fn look_up(
         &self,
         tenant_id: &Arc<str>,

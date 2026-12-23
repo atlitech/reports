@@ -3,7 +3,9 @@
 import hashlib
 import io
 import unittest
+import zlib
 
+import containers
 import results
 import run
 
@@ -171,9 +173,9 @@ class Pieces(unittest.TestCase):
 
     def test_layers_are_known_by_their_contents(self):
         content = b"layer" * 1000
-        for stored in (content, run.zlib.compress(content, wbits=31)):
+        for stored in (content, zlib.compress(content, wbits=31)):
             target = io.BytesIO()
-            self.assertEqual(run.unpack_layer(io.BytesIO(stored), target), hashlib.sha256(content).hexdigest())
+            self.assertEqual(containers.unpack_layer(io.BytesIO(stored), target), hashlib.sha256(content).hexdigest())
             self.assertEqual(target.getvalue(), content)
 
     def test_a_container_that_is_too_small_says_why(self):

@@ -1,11 +1,43 @@
 """Better, worse, or not distinguished: the arithmetic of compare.py. No I/O."""
 
+import dataclasses
 import functools
 import math
 import statistics
 
-BETTER, WORSE, SAME = "better", "worse", "not distinguished"
-CONFIDENCE = 0.99
+BETTER, WORSE, SAME, UNKNOWN = "better", "worse", "not distinguished", "too few blocks"
+# Ten pairs reach this; nine are the least that can.
+CONFIDENCE = 0.995
+SIDES = ("base", "candidate")
+
+
+@dataclasses.dataclass(frozen=True)
+class Metric:
+    title: str
+    unit: str
+    better: str = "lower"
+    # Counts and sizes repeat within this fraction (six runs: instructions 0.15%, allocations 0.75%), so a change
+    # beyond it is one of the code. None: a measurement.
+    exact: float | None = None
+
+
+METRICS = {
+    "cpu_ms": Metric("CPU per PDF", "ms"),
+    "pdfs_s": Metric("PDFs per second", "/s", better="higher"),
+    "p50_ms": Metric("Latency, median", "ms"),
+    "p95_ms": Metric("Latency, 95th percentile", "ms"),
+    "container_mb": Metric("Container memory, peak", "MB"),
+    "server_mb": Metric("Server memory, peak", "MB"),
+    "server_cpu_ms": Metric("Server CPU per PDF", "ms"),
+    "ready_ms": Metric("Start to ready", "ms"),
+    "first_ms": Metric("Start to first PDF", "ms"),
+    "instructions": Metric("Server instructions per PDF", "M", exact=0.005),
+    "allocated_kb": Metric("Server allocated per PDF", "KB", exact=0.01),
+    "allocations": Metric("Server allocations per PDF", "", exact=0.01),
+    "binary_mb": Metric("Server binary", "MB", exact=0.0005),
+    "image_mb": Metric("Image", "MB", exact=0.0005),
+    "image_gzip_mb": Metric("Image, compressed", "MB", exact=0.0005),
+}
 
 
 @functools.cache
@@ -42,35 +74,81 @@ def interval(differences, confidence=CONFIDENCE):
     return middle, walsh[k - 1], walsh[-k]
 
 
-def judge(pairs, better="lower", confidence=CONFIDENCE):
+@dataclasses.dataclass(frozen=True)
+class Row:
+    metric: str
+    cell: str | None  # None: all of them together
+    base: float
+    candidate: float
+    change: float  # with its interval, as fractions of the base
+    low: float
+    high: float
+    verdict: str
+    pairs: int
+    allowed: float
+    over: bool
+
+    @property
+    def about(self):
+        return METRICS[self.metric]
+
+
+def judge(metric, cell, pairs, budget):
     """The verdict on (base, candidate) pairs, each measured one right after the other.
 
-    Returns the change of the candidate as a fraction of the base with its interval, and the verdict.
-    Works on ratios, so that a drift of the machine that hits both of a pair cancels.
+    It works on ratios, so that a drift of the machine that hits both of a pair cancels.
     """
-    logs = [math.log(candidate / base) for base, candidate in pairs]
-    middle, low, high = (math.expm1(value) if math.isfinite(value) else value for value in interval(logs, confidence))
-    if low <= 0 <= high:
+    about = METRICS[metric]
+    if about.exact is None:
+        middle, low, high = interval([math.log(new / old) for old, new in pairs])
+        change, low, high = (math.expm1(end) if math.isfinite(end) else end for end in (middle, low, high))
+        base, candidate = (statistics.median(side) for side in zip(*pairs))
+        differs = not low <= 0 <= high
+    else:
+        base, candidate = (statistics.median(side) for side in zip(*pairs))
+        change = low = high = candidate / base - 1
+        differs = abs(change) > about.exact
+    if not math.isfinite(low):
+        verdict = UNKNOWN
+    elif not differs:
         verdict = SAME
     else:
-        verdict = BETTER if (middle < 0) == (better == "lower") else WORSE
-    return {"change": middle, "low": low, "high": high, "verdict": verdict, "pairs": len(pairs)}
+        verdict = BETTER if (change < 0) == (about.better == "lower") else WORSE
+    allowed = budget["allowed"][metric]
+    worse_by = low if about.better == "lower" else -high
+    over = verdict == WORSE and worse_by > allowed or candidate > budget.get("limit", {}).get(metric, math.inf)
+    return Row(metric, cell, base, candidate, change, low, high, verdict, len(pairs), allowed, over)
 
 
-def across(documents):
-    """One pair per block from the pairs of several documents: the geometric mean of each side.
+def together(cells):
+    """One pair per block from the pairs of several cells: the geometric mean of each side.
 
-    `documents` maps a document to its pairs by block. A block counts when every document has it.
+    `cells` maps a cell to its pairs by block. A block counts when every cell has it.
     """
-    blocks = set.intersection(*(set(pairs) for pairs in documents.values()))
-    mean = lambda values: math.exp(statistics.fmean(map(math.log, values)))
+    blocks = sorted(set.intersection(*(set(pairs) for pairs in cells.values())))
     return [
-        (mean([pairs[block][0] for pairs in documents.values()]), mean([pairs[block][1] for pairs in documents.values()]))
-        for block in sorted(blocks)
+        tuple(math.exp(statistics.fmean(math.log(pairs[block][side]) for pairs in cells.values())) for side in (0, 1))
+        for block in blocks
     ]
 
 
-def over_budget(result, better, allowed):
-    """Whether the change is worse than `allowed` for certain: the whole interval is beyond it."""
-    worse_by = result["low"] if better == "lower" else -result["high"]
-    return math.isfinite(worse_by) and worse_by > allowed
+def rows(values, budget):
+    """Per metric one row for all cells together, and then one for each when there are several.
+
+    `values` maps metric, cell, side, and block to a number.
+    """
+    found = []
+    for metric in METRICS:
+        cells = {}
+        for cell, sides in values.get(metric, {}).items():
+            old, new = (sides.get(side, {}) for side in SIDES)
+            pairs = {block: (old[block], new[block]) for block in sorted(old.keys() & new.keys())}
+            if pairs:
+                cells[cell] = pairs
+        if not cells:
+            continue
+        if common := together(cells):
+            found.append(judge(metric, None, common, budget))
+        if len(cells) > 1:
+            found += [judge(metric, cell, list(pairs.values()), budget) for cell, pairs in cells.items()]
+    return found

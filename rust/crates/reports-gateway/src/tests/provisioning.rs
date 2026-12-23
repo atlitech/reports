@@ -413,8 +413,11 @@ async fn a_lookup_that_finishes_after_a_reload_does_not_replace_the_reloaded_rec
     let held = service.store.hold(TENANT);
     let gateway = under.gateway.clone();
     let stale = tokio::spawn(async move {
-        let mut parts = parts("anonymous", &[TENANT]);
-        gateway.admit(&mut parts).await.is_ok()
+        let headers = headers(&[TENANT]);
+        gateway
+            .admit(&identity("anonymous"), &headers)
+            .await
+            .is_ok()
     });
     held.read.notified().await;
     release.add_permits(1);

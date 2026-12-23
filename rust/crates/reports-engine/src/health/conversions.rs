@@ -13,13 +13,15 @@ const EXPIRY: Duration = Duration::from_mins(2);
 const MIN_SAMPLES: usize = 3;
 const FAILURE_STREAK: u32 = 3;
 
-/// Remembers how recent conversions went.
+/// Remembers how recent conversions went, as far as the browser is concerned.
 #[derive(Debug, Default)]
 pub(crate) struct ConversionTracker(Mutex<Recent>);
 
 #[derive(Debug, Default)]
 struct Recent {
     results: VecDeque<(Instant, bool)>,
+    /// When documents failed on their own account. They only show in the description.
+    document_failures: VecDeque<Instant>,
     consecutive_failures: u32,
 }
 
@@ -28,6 +30,7 @@ pub(crate) struct ConversionHealth {
     pub(crate) total: usize,
     pub(crate) successes: usize,
     pub(crate) consecutive_failures: u32,
+    pub(crate) document_failures: usize,
 }
 
 impl ConversionTracker {
@@ -52,6 +55,14 @@ impl ConversionTracker {
         recent.results.push_back((now, success));
     }
 
+    pub(crate) fn record_document_failure(&self) {
+        let failures = &mut self.lock().document_failures;
+        if failures.len() == MAX_RESULTS {
+            failures.pop_front();
+        }
+        failures.push_back(Instant::now());
+    }
+
     pub(crate) fn health(&self) -> ConversionHealth {
         let recent = self.lock();
         let now = Instant::now();
@@ -60,6 +71,11 @@ impl ConversionTracker {
             total: results().count(),
             successes: results().filter(|(_, success)| *success).count(),
             consecutive_failures: recent.consecutive_failures,
+            document_failures: recent
+                .document_failures
+                .iter()
+                .filter(|at| now - **at <= EXPIRY)
+                .count(),
         }
     }
 
@@ -80,6 +96,14 @@ impl ConversionHealth {
     }
 
     fn describe(self) -> String {
+        let browser = self.describe_browser();
+        match self.document_failures {
+            0 => browser,
+            failures => format!("{browser} — {failures} document failure(s)"),
+        }
+    }
+
+    fn describe_browser(self) -> String {
         if self.total == 0 {
             return "No conversions yet.".to_owned();
         }
@@ -134,6 +158,22 @@ mod tests {
             tracker.record(*success);
         }
         tracker
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_of_documents_are_shown_but_do_not_count() {
+        let tracker = tracker(&[true]);
+        for _ in 0..30 {
+            tracker.record_document_failure();
+        }
+        let health = tracker.health();
+        assert!(health.is_healthy());
+        assert_eq!(
+            health.describe(),
+            "1/1 succeeded (100 %) — 20 document failure(s)"
+        );
+        advance(Duration::from_secs(121)).await;
+        assert_eq!(tracker.health().describe(), "No conversions yet.");
     }
 
     #[tokio::test(start_paused = true)]

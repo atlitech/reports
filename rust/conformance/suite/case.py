@@ -1,13 +1,14 @@
 """The base class of the tests, and assertions they share."""
 
 import base64
+import concurrent.futures
 import functools
 import hashlib
 import re
 import unittest
 
 from .gate import Gate
-from .server import Server
+from .server import Server, Target
 
 TRACE_ID = re.compile(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}\Z")
 RFC9110 = "https://tools.ietf.org/html/rfc9110#section-"
@@ -32,11 +33,34 @@ UNAVAILABLE = "The browser that renders documents is unavailable."
 LATE = "The conversion did not finish in time."
 
 
-def deviates(note):
-    """Marks a test that pins what the .NET server does where its documentation says otherwise.
+def either(*, rust, dotnet, because):
+    """What to expect where the two servers differ on purpose: the value for the one under test.
 
-    `note` names the entry in NOTES.md. A failure here may be an implementation that follows the
-    documentation, so the runner labels it.
+    `because` is for the reader. DIFFERENCES.md lists what the Rust server does differently.
+    """
+    return {"rust": rust, "dotnet": dotnet}[Target.server]
+
+
+REFUSAL_CLOSES = either(
+    rust="close", dotnet=None,
+    because="A client that keeps its connection to a busy server never tries a new one.",
+)
+
+
+def only(server, because):
+    """Marks a test, or a class of them, for what the other server does not have or do at all."""
+
+    def mark(test):
+        test.only = server
+        return test
+
+    return mark
+
+
+def deviates(note):
+    """Marks a test of something both servers do although the .NET server's documentation says otherwise.
+
+    `note` names the entry in NOTES.md, and the runner prints it with a failure.
     """
 
     def mark(test):
@@ -79,6 +103,13 @@ class Case(unittest.TestCase):
         self.addCleanup(connection.close)
         return connection
 
+    def convert_all(self, documents, server=None):
+        """Converts the documents, (html, options) by label, a few at a time: the responses by label."""
+        server = server or self.server
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:  # as many as a caller may by default
+            sent = {label: pool.submit(server.convert, html, **options) for label, (html, options) in documents.items()}
+        return {label: response.result() for label, response in sent.items()}
+
     def assert_problem(self, response, status, kind, title, detail=None, *, errors=None, retry_after=None):
         """The response is exactly this problem; only the trace ID and parser messages may vary.
 
@@ -103,6 +134,8 @@ class Case(unittest.TestCase):
                 self.assertTrue(messages and all(isinstance(m, str) and m for m in messages), messages)
         self.assertEqual(problem, expected)
         self.assertEqual(response.header("retry-after"), None if retry_after is None else str(retry_after))
+        if status in (429, 503):
+            self.assertEqual(response.header("connection"), REFUSAL_CLOSES)
 
     def assert_invalid(self, response, detail):
         self.assert_problem(response, 400, "InvalidRequest", INVALID, detail)

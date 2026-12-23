@@ -11,6 +11,32 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 - **C** `charset="utf-8"` in quotes works, and an unknown charset is a 415. .NET answers 500 to both.
 - A renderer record lookup that hits its own 30 s limit is the documented 503. .NET appears to answer 500.
 
+## Better on purpose
+
+- **C** Options that can never work are `400 InvalidRequest` with a message that says what is allowed. .NET hands
+  them to Chrome and answers 500, which also counts as a failed conversion. They are: `scale` outside 0.1 to 2;
+  margins that are negative, not finite, or leave no room on the page as it is printed; malformed `pageRanges`, by
+  Chromium's own syntax; and paper sides outside 0.01 to 910 inches. Chrome prints nothing larger than that, and a side
+  close to zero crashed the whole browser. A page range past the end of the document is still a 500, because only
+  printing can tell.
+- **C** A `waitForSignal` longer than 256 characters is a 400.
+- The request deadline includes authentication, so an identity provider that hangs costs a 504 at the deadline. All
+  requests that wait share one metadata fetch, which may take 10 s. A failed one is logged as a warning and
+  answers for the next 5 s; without metadata a token is a 401.
+- A failed refresh for an unknown signing key can be tried again after 5 s. Only a successful one starts the
+  5 minutes in which another unknown key asks for nothing.
+- `Connection: close` goes with every 429 and 503, with the next response of a connection older than
+  `Kestrel:Limits:MaxConnectionAge` (30 s by default, 20% more or less for each connection, `-00:00:00.001` for no
+  limit), and with every response while the server drains. So clients spread over new pods.
+- `Kestrel:Limits:MaxConcurrentConnections` is 1000 by default and counts all listeners together; an empty value
+  means no limit. At the limit a new connection takes the place of the oldest one without a request under way.
+  Kestrel has no limit by default, and refuses the new one. Only when every connection has a request under way is a
+  new one, a health probe included, refused.
+- `HostOptions:DrainDelay` (default 0) keeps the server accepting after the first signal, unready, until the delay is
+  over or a second signal comes. `HostOptions:ShutdownTimeout` starts after it.
+- On Linux the process is not dumpable: no core dumps, and debuggers and profilers need `CAP_SYS_PTRACE`. See
+  [ARCHITECTURE.md](ARCHITECTURE.md#the-process).
+
 ## HTTP
 
 - No `Server` header; header names are lower case; responses that are not streamed have a
@@ -68,4 +94,4 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 The Sandboxes client, writing renderer records, and the `Atli.Reports.Client` converter itself, all of
 which the .NET server's build references. NativeAOT trims what the server does not call, but the .NET
 build still compiles it: 3,609 lines in `Atli.Reports.Hosting` and 1,335 in `Atli.Reports.Client`, against
-the parts of them listed in [CONTRACT.md](CONTRACT.md) for Rust.
+the parts of them that gateway mode uses for Rust.

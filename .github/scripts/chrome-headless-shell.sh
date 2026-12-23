@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# The chrome-headless-shell version the server image ships. The `ARG CHROME_VERSION=<version>` line in
-# src/Atli.Reports.Server/Dockerfile is the single source of truth; the workflows read and update it
-# through this script instead of parsing the Dockerfile themselves.
+# The chrome-headless-shell version the server images ship. The `ARG CHROME_VERSION=<version>` line in
+# src/Atli.Reports.Server/Dockerfile is the source of truth, and rust/Dockerfile follows it; the
+# workflows read and update them through this script instead of parsing the Dockerfiles themselves.
+# A Dockerfile with `ARG CHROME_SHA256_AMD64=` and `ARG CHROME_SHA256_ARM64=` lines, as rust/Dockerfile
+# has, gets the checksums of the downloads with the version.
 #
 #   chrome-headless-shell.sh pinned [dockerfile]          print the pinned version
-#   chrome-headless-shell.sh pin <version> [dockerfile]   pin <version>
+#   chrome-headless-shell.sh pin <version> [dockerfile]   pin <version>, without a dockerfile in both
 #   chrome-headless-shell.sh compare <a> <b>              print older, same or newer: <a> against <b>
 #   chrome-headless-shell.sh stable                       print Chrome for Testing's stable version
 #   chrome-headless-shell.sh downloadable <version>       exit 0 when the linux64 and linux-arm64
@@ -14,7 +16,9 @@
 # Versions are Chrome's four numbers, such as 154.0.8037.92, compared number by number.
 set -euo pipefail
 
-default_dockerfile="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/src/Atli.Reports.Server/Dockerfile"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+default_dockerfile="$repo/src/Atli.Reports.Server/Dockerfile"
+rust_dockerfile="$repo/rust/Dockerfile"
 version_pattern='^[0-9]+(\.[0-9]+){3}$'
 pin_pattern='^ARG CHROME_VERSION='
 platforms=(linux64 linux-arm64)
@@ -25,7 +29,7 @@ fail() {
 }
 
 usage() {
-  sed -n '6,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  sed -n '8,14s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
   exit 2
 }
 
@@ -52,14 +56,49 @@ pinned() {
   echo "$version"
 }
 
-pin() {
-  local version="$1" dockerfile="${2:-$default_dockerfile}" updated
-  require_version "$version"
-  pin_line "$dockerfile" >/dev/null
-  updated="$(sed -E "s/${pin_pattern}.*/ARG CHROME_VERSION=${version}/" "$dockerfile")"
-  # Written back in place, so the file keeps its mode; $(...) drops the final newline.
+download_url() {
+  echo "https://storage.googleapis.com/chrome-for-testing-public/$1/$2/chrome-headless-shell-$2.zip"
+}
+
+# Chrome for Testing publishes no checksums, so this is the one of the file it serves now. What it
+# protects against is a build that later downloads something else than the pull request tested.
+checksum() {
+  local sum
+  sum="$(curl -fsSL --retry 3 "$(download_url "$1" "$2")" | sha256sum)" ||
+    fail "Could not download chrome-headless-shell $1 for $2."
+  echo "${sum%% *}"
+}
+
+# Rewrites the one `ARG <name>=` line of a Dockerfile, in place so that the file keeps its mode.
+set_argument() {
+  local dockerfile="$1" name="$2" value="$3" updated
+  [ "$(grep -c "^ARG $name=" "$dockerfile")" = 1 ] ||
+    fail "$dockerfile must have exactly one 'ARG $name=' line."
+  updated="$(sed "s/^ARG $name=.*/ARG $name=$value/" "$dockerfile")"
+  # $(...) drops the final newline.
   printf '%s\n' "$updated" >"$dockerfile"
-  [ "$(pinned "$dockerfile")" = "$version" ] || fail "Could not pin $version in $dockerfile."
+}
+
+pin() {
+  local version="$1" dockerfile amd64="" arm64=""
+  local -a dockerfiles=("$default_dockerfile" "$rust_dockerfile")
+  require_version "$version"
+  [ "$#" -eq 1 ] || dockerfiles=("$2")
+  # Everything that can fail comes before the first write.
+  for dockerfile in "${dockerfiles[@]}"; do
+    pin_line "$dockerfile" >/dev/null
+    if [ -z "$amd64" ] && grep -q '^ARG CHROME_SHA256_' "$dockerfile"; then
+      amd64="$(checksum "$version" linux64)"
+      arm64="$(checksum "$version" linux-arm64)"
+    fi
+  done
+  for dockerfile in "${dockerfiles[@]}"; do
+    set_argument "$dockerfile" CHROME_VERSION "$version"
+    if grep -q '^ARG CHROME_SHA256_' "$dockerfile"; then
+      set_argument "$dockerfile" CHROME_SHA256_AMD64 "$amd64"
+      set_argument "$dockerfile" CHROME_SHA256_ARM64 "$arm64"
+    fi
+  done
 }
 
 compare() {
@@ -94,12 +133,12 @@ stable() {
   echo "$version"
 }
 
-# The URLs the Dockerfile's browser stage downloads.
+# The URLs the Dockerfiles' browser stages download.
 downloadable() {
   local version="$1" platform url status missing=0
   require_version "$version"
   for platform in "${platforms[@]}"; do
-    url="https://storage.googleapis.com/chrome-for-testing-public/${version}/${platform}/chrome-headless-shell-${platform}.zip"
+    url="$(download_url "$version" "$platform")"
     if ! status="$(curl -sS --retry 3 --head --output /dev/null --write-out '%{http_code}' "$url")"; then
       echo "::error::Could not reach $url." >&2
       exit 3

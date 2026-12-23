@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::process::BrowserProcess;
 use crate::{
     EngineOptions, NetworkMode, NetworkOptions,
-    devtools::Connection,
+    devtools::{Connection, Session},
     error::EngineError,
     network::{DenyProxy, NetworkController},
     options::Tuning,
@@ -51,7 +51,8 @@ impl BrowserInstance {
     ) -> Result<Self, EngineError> {
         let browser = &options.browser;
         let restrict_network = options.network.mode != NetworkMode::Unrestricted;
-        let process = BrowserProcess::launch(browser, restrict_network, cancel).await?;
+        let memory = options.process_memory();
+        let process = BrowserProcess::launch(browser, memory, restrict_network, cancel).await?;
 
         let limit = browser.startup_timeout.limit().unwrap_or(Duration::MAX);
         let connected = tokio::select! {
@@ -125,8 +126,7 @@ impl BrowserInstance {
         }
     }
 
-    /// Opens a page in a browser context of its own. A page prepared in advance is used when there is
-    /// one, and the next one is prepared in the background.
+    /// Opens a page in a browser context of its own, or takes the one prepared in advance.
     ///
     /// Dropping the future is safe: pages open in tasks of their own, and a page nobody takes
     /// disposes of itself.
@@ -135,17 +135,22 @@ impl BrowserInstance {
             let mut prepared = self.lock_prepared();
             let ready = prepared.page.take();
             let was_prepared = ready.is_some();
-            let page = ready.unwrap_or_else(|| self.pages.open());
-            if !prepared.closing && self.is_alive() {
-                prepared.page = Some(self.pages.open());
-            }
-            (page, was_prepared)
+            (ready.unwrap_or_else(|| self.pages.open()), was_prepared)
         };
         match join(page).await {
             // Preparing the page failed (a command timed out under load, say), but the browser is
             // still there: open one now rather than failing the conversion.
             Err(_) if was_prepared && self.is_alive() => join(self.pages.open()).await,
             page => page,
+        }
+    }
+
+    /// Opens the page for the next conversion, unless there is one. For when a conversion has ended: while
+    /// one renders, the two would compete for the processor.
+    pub(super) fn prepare(&self) {
+        let mut prepared = self.lock_prepared();
+        if prepared.page.is_none() && !prepared.closing && self.is_alive() {
+            prepared.page = Some(self.pages.open());
         }
     }
 
@@ -262,16 +267,15 @@ impl PageFactory {
         let attached: Attached = result(&self.connection.send(attach).await?)?;
 
         let session = self.connection.attach(&attached.session_id, target.id);
-        let network = match proxy {
-            None => None,
-            Some(proxy) => {
-                let controller = NetworkController::start(&session, &self.network, proxy);
-                if let Err(error) = controller.enable(&session).await {
-                    controller.dispose().await;
-                    session.detach();
-                    return Err(error);
+        let network = proxy.map(|proxy| NetworkController::start(&session, &self.network, proxy));
+        let window = match self.set_up(&session, network.as_ref()).await {
+            Ok(window) => window,
+            Err(error) => {
+                if let Some(network) = network {
+                    network.dispose().await;
                 }
-                Some(controller)
+                session.detach();
+                return Err(error);
             }
         };
         Ok(IsolatedPage::new(
@@ -279,8 +283,39 @@ impl PageFactory {
             session,
             Arc::from(context_id),
             self.pdf_read_chunk_size,
+            window,
             network,
         ))
+    }
+
+    /// Makes a new page ready for a document of any kind. Returns its window if it may be minimized, which
+    /// is only for documents without networking.
+    async fn set_up(
+        &self,
+        session: &Session,
+        network: Option<&NetworkController>,
+    ) -> Result<Option<i32>, EngineError> {
+        session.subscribe(|session, method, _| {
+            // Nobody will answer a dialog, and the page waits until somebody does.
+            if method == "Page.javascriptDialogOpening" {
+                let dismiss = session.message("Page.handleJavaScriptDialog");
+                session.post(dismiss.bool("accept", false));
+            }
+            Ok(())
+        });
+        session.send(session.message("Page.enable")).await?;
+        if let Some(network) = network {
+            network.enable(session).await?;
+        }
+        if self.network.mode != NetworkMode::Disabled {
+            return Ok(None);
+        }
+        // Without it, documents only take a little longer.
+        let window = session.message("Browser.getWindowForTarget");
+        let window = session.send(window).await.ok();
+        Ok(window
+            .and_then(|window| result::<Window>(&window).ok())
+            .map(|window| window.id))
     }
 }
 
@@ -300,6 +335,12 @@ struct Target {
 struct Attached {
     #[serde(rename = "sessionId")]
     session_id: String,
+}
+
+#[derive(Deserialize)]
+struct Window {
+    #[serde(rename = "windowId")]
+    id: i32,
 }
 
 fn result<T: DeserializeOwned>(json: &Bytes) -> Result<T, EngineError> {

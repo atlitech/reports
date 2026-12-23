@@ -48,11 +48,20 @@ class Assets:
     def _log(self):
         return docker("logs", self.name).splitlines()
 
-    def requests(self):
-        """The requests since the last call, as (method and target, headers)."""
+    def _fresh(self):
         lines = self._log()
         fresh, self._seen = lines[self._seen:], len(lines)
-        return [(" ".join(line.split(" ", 2)[:2]), line.split(" ", 2)[2]) for line in fresh]
+        return fresh
+
+    def requests(self):
+        """The requests since the last call, as (method and target, headers)."""
+        return [
+            (" ".join(line.split(" ", 2)[:2]), line.split(" ", 2)[2]) for line in self._fresh() if line != "connection"
+        ]
+
+    def traffic(self):
+        """Every trace of a client since the last call, down to connections that carried no request."""
+        return self._fresh()
 
     def server(self, env):
         hosts = {"assets.test": self.address, "other.test": self.address}
@@ -98,9 +107,10 @@ ESCAPES = {
     "a navigation": f'<script>location = "{ASSETS}/next"</script>',
     "a refresh": f'<meta http-equiv="refresh" content="0;url={ASSETS}/next">',
     "a form": f'<form action="{ASSETS}/next"></form><script>document.forms[0].submit()</script>',
-    "a POST": f'<script>fetch("{ASSETS}/data.json", {{method: "POST"}})</script>',
 }
+# Nothing in the document waits for these, so it might be printed before they are noticed.
 SCRIPTED_ESCAPES = {
+    "a POST": f'fetch("{ASSETS}/data.json", {{method: "POST"}})',
     "a web socket": 'new WebSocket("ws://assets.test/socket")',
     "a popup": f'window.open("{ASSETS}/next")',
     "a beacon": f'navigator.sendBeacon("{ASSETS}/beacon", "x")',
@@ -125,7 +135,6 @@ class DisabledTests(NetworkCase):
             "a script": f'<script src="{ASSETS}/script.js"></script>',
             "a font": f'<style>@font-face{{font-family:f;src:url({ASSETS}/font)}}p{{font-family:f}}</style><p>x',
             "a background": f'<style>body{{background:url({ASSETS}/image.svg)}}</style>',
-            "a fetch": f'<script>fetch("{ASSETS}/data.json")</script>',
             "an address": f'<img src="http://{self.assets.address}/image.svg">',
             "a loopback address": '<img src="http://127.0.0.1:8080/health/live">',
             **ESCAPES,
@@ -135,7 +144,8 @@ class DisabledTests(NetworkCase):
 
     def test_channels_outside_the_page_are_refused(self):
         worker = f"new Worker(URL.createObjectURL(new Blob(['fetch(\"{ASSETS}/data.json\")'])))"
-        for label, code in {**SCRIPTED_ESCAPES, "a worker": worker}.items():
+        fetch = f'fetch("{ASSETS}/data.json")'
+        for label, code in {**SCRIPTED_ESCAPES, "a fetch": fetch, "a worker": worker}.items():
             with self.subTest(label):
                 self.assert_denied(self.script(code), waitForSignal="done")
 
@@ -311,6 +321,11 @@ class UnrestrictedTests(NetworkCase):
                 document = self.server.pdf(html)
                 self.assertIn(BLUE, [color for color, _ in document.pages[0].fills])
                 self.assertEqual(self.reached(), [target])
+
+    def test_a_web_socket(self):
+        document = self.server.pdf(self.script(SCRIPTED_ESCAPES["a web socket"]), waitForSignal="done")
+        self.assertEqual(document.title, "original")
+        self.assertEqual(self.reached(), ["GET /socket"])
 
     def test_navigation(self):
         document = self.server.pdf(f'<script>location = "{ASSETS}/next"</script>', waitForSignal="done")

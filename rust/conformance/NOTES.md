@@ -1,8 +1,9 @@
 # What the .NET server does that its documentation does not say
 
 Observed on 2026-12-22 against an image built from commit d7a65f8 (0.26.2, Chrome 158.0.8127.91,
-Linux arm64). The suite pins the server's behaviour in each case. The headings are the labels the
-runner prints.
+Linux arm64). The suite pins each case. **Rust differs** marks those where the Rust server does what is
+documented, or something better; it does the rest as well. The other headings are labels the runner
+prints.
 
 ## Contradictions
 
@@ -21,7 +22,7 @@ script (`IsolatedPage.LoadedScript`) returns before the `load` event. What is wa
 So under `AllowList` or `Unrestricted`, an image slower than 2 seconds is silently missing from a
 `200`. The engine's own test passes because its image takes 0.7 seconds.
 
-### The deadline during an upload
+### The deadline during an upload (Rust differs)
 
 `Limits:RequestTimeout` documents that it covers body reading. An upload that keeps sending is not
 interrupted: with a deadline of 1.5 seconds, a client sending 4 kB/s was still connected after 30, and
@@ -29,14 +30,14 @@ held its admission slot. One that stalls gets its `504` only when Kestrel's mini
 the read, after about 5 seconds. At that minimum (240 bytes/s), a 10 MiB body holds a slot for 12
 hours.
 
-### Accept without JSON
+### Accept without JSON (Rust differs)
 
 Every error is documented as problem details. When `Accept` admits no JSON, as in `application/pdf`,
 errors raised outside the endpoint (400 for a malformed body, 401, 403, 404, 405, 413, 415) are
 `text/plain`: `Status Code: 400; Bad Request`, padded with spaces. Errors written by the endpoint
 stay problem details, but without `traceId`.
 
-### Unknown charsets
+### Unknown charsets (Rust differs)
 
 `application/json` with a `charset` that .NET does not know, or a quoted one (`charset="utf-8"`,
 which RFC 9110 allows), is a `500` `RenderFailed`. A client's mistake, or none at all, is reported as
@@ -78,7 +79,19 @@ forwarded. The renderer, if it is this server, refuses it.
 - Routing comes before authentication: an anonymous request can get `404`, `405`, or `415`.
 - The health endpoints answer every method.
 - Numbers that are not finite (`"scale": "NaN"`, `1e400`) pass validation and end as
-  `500 RenderFailed`, with the detail `PDF generation failed`.
+  `500 RenderFailed`, with the detail `PDF generation failed`. (Rust differs.)
+- Chromium reads page ranges leniently: `1,,2`, `9,1`, `-`, and `,` all print, the last two everything.
+  A range past the end is an error only when it leaves no page to print.
+- A `<source media=print>` in a `<picture>` is chosen too late: the picture for the screen is printed,
+  or none.
+- An animation that starts with the document (`animation: fade-in 1ms forwards`) may be printed at its
+  first frame. The more there is to lay out, the likelier it has ended.
+- Lazy images do not delay loading, so a document may be printed without them.
+- A policy violation found while the PDF is being sent breaks off the response, after its status 200.
+  One that comes at the last moment, from a `fetch` nobody waits for, `onbeforeprint`, or `autofocus`, may
+  be missed: the request is refused all the same, but the answer is a `200`.
+- On a very busy machine, a violation can end as `500 RenderFailed`, `The page crashed or was closed while
+  it was rendering`, instead of `422`.
 - `chrome://crash` does not crash a page: Chromium refuses the navigation. The suite kills the
   renderer process instead.
 
@@ -87,9 +100,26 @@ forwarded. The renderer, if it is this server, refuses it.
 - **`HTTP_PROXY` stops the server.** The engine's DevTools connection to `127.0.0.1` goes through the
   proxy named in the environment, so every launch fails and the server never becomes ready. With
   `NO_PROXY=127.0.0.1` it works.
-- **Any caller can make the server unready.** Print options the browser rejects, and signals that
-  never come, count as failed conversions. Three requests with `"scale": 9` turn `/health/ready` to
-  `503`. (That they count is pinned; that this is wise is not.)
+
+## Defects the Rust server does not have
+
+The tests state what .NET does, or are `only` for Rust where that is no behaviour to pin.
+
+- **Any caller can make the server unready.** Print options the browser rejects, signals that never
+  come, endless scripts, and `window.close()` count as failed conversions. Three requests with
+  `"scale": 9` turn `/health/ready` to `503`.
+- **A browser that hangs is never replaced.** Stopped with SIGSTOP, it fails every conversion with a
+  `504` for as long as it exists.
+- **A dialog blocks.** `alert(1)` fails the conversion after the command timeout of 30 seconds.
+- **A silent identity provider holds up everyone in turn.** Requests with a token ask it one after the
+  other, 60 seconds each: the second waits 120.
+- **Messages of any size.** `fetch` of a `data:` URL of 200 MB, three times, takes the server's process
+  from 100 MB to 1.2 GB.
+- **A memory bomb is the kernel's to end.** In a container of 1 GiB it kills a process, here always the
+  page's; Kubernetes may end the whole container instead.
+- **One caller can fill the queue.** Turns come in order of arrival, whoever asks.
+- **A busy or leaving server keeps its connections.** No refusal closes one, none is too old, and at
+  shutdown the server stops accepting at once.
 
 ## Not covered
 
@@ -99,6 +129,10 @@ forwarded. The renderer, if it is this server, refuses it.
 | Failures by an unavailable sandbox | Needs a container without the seccomp profile; the image smoke test covers it |
 | Telemetry over OTLP, log events | Not HTTP behaviour; the suite only checks that secrets stay out of the log |
 | Expiry of failures after 2 minutes, forgetting known tenants after 10, readiness of a store that fails after it answered (30 seconds) | Too slow for a suite of a minute |
+| Which signal, page, or process a crash inside Chrome comes from | The suite kills the page's process with SIGKILL; other signals wait in Chrome's crash handler for 5 to 30 seconds |
+| That Kubernetes kills the whole container for one process | Docker leaves `memory.oom.group` off; the suite asserts that the kernel had to kill nothing |
+| Names looked up for a document (`dns-prefetch`) | Needs a DNS server; checked by hand on 2026-12-23, nothing is asked |
+| Whether frames are drawn or images sent back for nothing | Not visible in the PDF; `bench/` measures it |
 | `499` | No client sees it. The suite checks that a client that leaves frees its slot |
 | HTTP/2 and TLS | The container serves HTTP/1.1 |
 | IPv6 answers and DNS names that resolve to mixed public and private addresses | Need a DNS server; private literals and `localhost` are covered |

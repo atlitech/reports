@@ -37,12 +37,15 @@ impl TestEngine {
         let mut options = EngineOptions::default();
         options.browser.no_sandbox = std::env::var_os("REPORTS_TEST_SANDBOX").is_none();
         options.browser.disable_dev_shm_usage = true;
-        if std::env::var_os("REPORTS_TEST_PIPE").is_some() {
-            options.browser.transport = BrowserTransport::Pipe;
-        }
         options.browser.startup_timeout = TimeSpan::from_secs(60);
         let mut tuning = Tuning::default();
         configure(&mut options, &mut tuning);
+        // The scripted browsers have an executable of their own, and speak only WebSocket.
+        if options.browser.executable_path.is_none()
+            && std::env::var_os("REPORTS_TEST_PIPE").is_some()
+        {
+            options.browser.transport = BrowserTransport::Pipe;
+        }
         Self(Engine::with_tuning(options, tuning, metrics).unwrap())
     }
 
@@ -114,18 +117,26 @@ impl TestEngine {
         BoxFuture<'static, Result<u64, ConversionError>>,
         mpsc::Receiver<Bytes>,
     ) {
+        self.begin_for("caller", html, options, cancel)
+    }
+
+    pub(crate) fn begin_for(
+        &self,
+        caller: &str,
+        html: &str,
+        options: PdfOptions,
+        cancel: CancellationToken,
+    ) -> (
+        BoxFuture<'static, Result<u64, ConversionError>>,
+        mpsc::Receiver<Bytes>,
+    ) {
         let (sink, chunks) = mpsc::channel(1);
         let request = ConvertRequest {
             html: html.to_owned(),
             options,
+            caller: caller.into(),
         };
-        let conversion = Converter::convert(
-            self.0.as_ref(),
-            request,
-            reports_core::ConversionContext::new(),
-            sink,
-            cancel,
-        );
+        let conversion = Converter::convert(self.0.as_ref(), request, sink, cancel);
         (conversion, chunks)
     }
 

@@ -1,14 +1,14 @@
 //! `/health/live`, `/health/ready`, and `/health/details`.
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
 use axum::{body::Body, response::Response};
 use futures_util::future::join_all;
 use http::{HeaderValue, StatusCode, header};
-use reports_core::{HealthCheck, HealthReport, HealthStatus};
+use reports_core::{HealthReport, HealthStatus};
 use serde::Serialize;
 
-use crate::convert::Milliseconds;
+use crate::{app::App, convert::Milliseconds};
 
 #[derive(Serialize)]
 struct Summary {
@@ -27,9 +27,20 @@ pub(crate) fn live() -> Response {
     respond(HealthStatus::Healthy, None)
 }
 
-/// Runs every check. `details` adds their names and descriptions.
-pub(crate) async fn ready(checks: &[Arc<dyn HealthCheck>], details: bool) -> Response {
-    let reports = join_all(checks.iter().map(|check| async {
+/// Runs every check. `details` adds their names and descriptions. A draining server is not ready,
+/// whatever its checks would say.
+pub(crate) async fn ready(app: &App, details: bool) -> Response {
+    if app.is_draining() {
+        let shutdown = Entry {
+            status: HealthStatus::Unhealthy.as_str(),
+            description: "The server is shutting down.".into(),
+        };
+        return respond(
+            HealthStatus::Unhealthy,
+            details.then(|| BTreeMap::from([("shutdown", shutdown)])),
+        );
+    }
+    let reports = join_all(app.health.iter().map(|check| async {
         let started = Instant::now();
         let report = check.check().await;
         log(check.name(), &report, started);

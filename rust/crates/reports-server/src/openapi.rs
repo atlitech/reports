@@ -71,15 +71,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use reports_core::{
-        ConversionErrorKind,
+        ConversionErrorKind, PageOrientation, PaperSize,
         problem::{kind_for_status, status_for},
     };
 
     use super::*;
-    use crate::{
-        options::{ORIENTATIONS, PAPER_SIZES},
-        request::{CONVERT_PROPERTIES, MARGIN_PROPERTIES, OPTION_PROPERTIES},
-    };
+    use crate::request::{CONVERT_PROPERTIES, MARGIN_PROPERTIES, OPTION_PROPERTIES};
 
     fn document(gateway: bool, tenant_endpoints: bool, security: Option<Value>) -> Value {
         let parts = Parts {
@@ -147,8 +144,11 @@ mod tests {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(values("orientation"), ORIENTATIONS.map(|(name, _)| name));
-        assert_eq!(values("paperSize"), PAPER_SIZES.map(|(name, _)| name));
+        assert_eq!(
+            values("orientation"),
+            PageOrientation::NAMED.map(|(name, _)| name)
+        );
+        assert_eq!(values("paperSize"), PaperSize::NAMED.map(|(name, _)| name));
     }
 
     #[test]

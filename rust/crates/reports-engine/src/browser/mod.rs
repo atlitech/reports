@@ -10,5 +10,6 @@ mod process;
 pub(crate) use finder::find;
 pub(crate) use instance::BrowserInstance;
 pub(crate) use manager::{BrowserLease, BrowserManager};
+pub(crate) use process::delete_leftover_profiles;
 #[cfg(test)]
-pub(crate) use process::BrowserProcess;
+pub(crate) use process::{BrowserProcess, delete_profiles_except};

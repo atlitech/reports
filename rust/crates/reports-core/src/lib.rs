@@ -11,8 +11,8 @@ pub mod problem;
 mod time_span;
 
 pub use convert::{
-    ConversionContext, ConversionError, ConversionErrorKind, ConvertRequest, Converter, Margins,
-    PageOrientation, PaperSize, PdfOptions, PdfSink,
+    ConversionError, ConversionErrorKind, ConvertRequest, Converter, Margins, PageOrientation,
+    PaperSize, PdfOptions, PdfSink,
 };
 pub use futures_util::future::BoxFuture;
 pub use health::{HealthCheck, HealthReport, HealthStatus};

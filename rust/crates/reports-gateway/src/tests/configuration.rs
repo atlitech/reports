@@ -20,9 +20,7 @@ fn with<'a>(base: &'a [String], more: &[&'a str]) -> Vec<&'a str> {
 
 #[tokio::test]
 async fn valid_settings_build_a_gateway() {
-    let gateway = Gateway::from_config(&config(&strs(&valid())))
-        .await
-        .unwrap();
+    let gateway = Gateway::from_config(&config(&strs(&valid()))).unwrap();
     assert!(!gateway.has_tenant_endpoints());
     assert_eq!(gateway.options.max_concurrent_requests_per_tenant, 8);
     assert_eq!(gateway.options.max_pdf_bytes, 268_435_456);
@@ -35,7 +33,7 @@ async fn valid_settings_build_a_gateway() {
         ],
     ] {
         let settings = with(&callers, &store);
-        assert!(Gateway::from_config(&config(&settings)).await.is_ok());
+        assert!(Gateway::from_config(&config(&settings)).is_ok());
     }
     callers.extend([
         "Records:Store=File".into(),
@@ -44,9 +42,7 @@ async fn valid_settings_build_a_gateway() {
         "Provisioning:Url=https://provisioner.example.test/".into(),
         "Provisioning:ApiKey=gateway.0123".into(),
     ]);
-    let gateway = Gateway::from_config(&config(&strs(&callers)))
-        .await
-        .unwrap();
+    let gateway = Gateway::from_config(&config(&strs(&callers))).unwrap();
     assert!(gateway.has_tenant_endpoints());
     // Credentials stay out of the settings' text.
     assert!(!format!("{:?}", gateway.options).contains("gateway.0123"));

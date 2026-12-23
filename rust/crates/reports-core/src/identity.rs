@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-/// The authenticated caller. The server's authentication puts it in the request's extensions
-/// before admission and the gateway run.
+/// The authenticated caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// The configured caller ID; `anonymous` only when authentication is explicitly `None`.
     pub id: Arc<str>,
-    /// The admission partition (the .NET `PartitionClaim`).
+    /// Whose requests count together in limits and turns (the .NET `PartitionClaim`).
     pub partition: Arc<str>,
     pub permissions: Arc<[String]>,
 }

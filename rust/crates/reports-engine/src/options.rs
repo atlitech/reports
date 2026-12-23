@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, thread};
+use std::{collections::BTreeMap, fs, path::PathBuf, thread};
 
 use reports_core::{
     TimeSpan,
@@ -8,6 +8,12 @@ use reports_core::{
 use crate::network::policy::is_valid_origin;
 
 const SECTION: &str = "ReportsEngine";
+
+pub(crate) const MEBIBYTE: u64 = 1024 * 1024;
+/// What the container needs besides the pages: this server, and Chrome's own processes.
+const RESERVED_MEMORY: u64 = 200 * MEBIBYTE;
+/// An empty page maps about 140 MiB, most of which it never touches.
+const MIN_PROCESS_MEMORY: u64 = 256 * MEBIBYTE;
 
 /// Configures the engine. The fields and defaults are those of the .NET `ReportsEngineOptions`; the
 /// numbers are signed because validation has to see the negative values configuration can hold.
@@ -76,6 +82,9 @@ pub struct BrowserOptions {
     /// Conversions one browser serves before it is replaced; 0 for no limit.
     pub max_conversions_per_process: i32,
     pub max_process_lifetime: TimeSpan,
+    /// The most memory one page's process may map, in bytes; 0 for no limit. `None` derives it from the
+    /// container's limit. Linux only.
+    pub max_process_memory: Option<i64>,
     /// How long the browser may sit idle before it is closed.
     pub idle_timeout: TimeSpan,
     /// How long shutting down waits for running conversions.
@@ -163,6 +172,7 @@ impl Default for BrowserOptions {
             warm_up_on_startup: false,
             max_conversions_per_process: 1000,
             max_process_lifetime: TimeSpan::from_secs(3600),
+            max_process_memory: None,
             idle_timeout: TimeSpan::INFINITE,
             shutdown_timeout: TimeSpan::from_secs(10),
         }
@@ -173,8 +183,11 @@ impl Default for ConcurrencyOptions {
     fn default() -> Self {
         let processors = thread::available_parallelism().map_or(1, usize::from);
         Self {
-            // The browser's main thread takes part in every conversion, so more does not help.
-            max_concurrent_conversions: i32::try_from(processors.clamp(2, 8)).unwrap_or(8),
+            // The browser's main thread takes part in every conversion, so more than 8 do not help. On
+            // less than two whole processors (Rust rounds a container's share down) a second one adds
+            // nothing either: both take twice as long and need their memory at the same time. The .NET
+            // engine runs at least 2.
+            max_concurrent_conversions: i32::try_from(processors.clamp(1, 8)).unwrap_or(8),
             max_queue_length: 100,
             queue_timeout: TimeSpan::from_secs(30),
         }
@@ -206,6 +219,17 @@ impl EngineOptions {
         };
         options.validate()?;
         Ok(options)
+    }
+
+    /// The most memory a page's process may map, in bytes. Without a setting, the container's limit is
+    /// shared by the conversions that can run at once; without either, there is none.
+    pub(crate) fn process_memory(&self) -> Option<u64> {
+        let container = || fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
+        process_memory(
+            self.browser.max_process_memory,
+            container,
+            self.concurrency.max_concurrent_conversions,
+        )
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
@@ -265,6 +289,10 @@ impl EngineOptions {
         require(
             browser.max_conversions_per_process >= 0,
             "Browser:MaxConversionsPerProcess must be 0 (unlimited) or more.",
+        );
+        require(
+            browser.max_process_memory.is_none_or(|bytes| bytes >= 0),
+            "Browser:MaxProcessMemory must be 0 (unlimited) or more bytes.",
         );
         require(
             browser.shutdown_timeout >= TimeSpan::ZERO,
@@ -337,6 +365,11 @@ impl BrowserOptions {
             )?,
             max_process_lifetime: section
                 .parse("Browser:MaxProcessLifetime", defaults.max_process_lifetime)?,
+            max_process_memory: section
+                .get("Browser:MaxProcessMemory")
+                .filter(|bytes| !bytes.is_empty())
+                .map(|_| section.parse("Browser:MaxProcessMemory", 0))
+                .transpose()?,
             idle_timeout: section.parse("Browser:IdleTimeout", defaults.idle_timeout)?,
             shutdown_timeout: section
                 .parse("Browser:ShutdownTimeout", defaults.shutdown_timeout)?,
@@ -383,6 +416,25 @@ impl NetworkOptions {
             request_timeout: section.parse("Network:RequestTimeout", defaults.request_timeout)?,
         })
     }
+}
+
+/// `container` reads cgroup v2's `memory.max`: a number of bytes, or `max`.
+///
+/// The result is in whole mebibytes. V8 takes an eighth of it as the size of its code range, and every page
+/// crashes when that is not a multiple of the memory page's size.
+fn process_memory(
+    configured: Option<i64>,
+    container: impl FnOnce() -> Option<String>,
+    conversions: i32,
+) -> Option<u64> {
+    let bytes = if let Some(bytes) = configured {
+        u64::try_from(bytes).ok().filter(|bytes| *bytes > 0)?
+    } else {
+        let container: u64 = container()?.trim().parse().ok()?;
+        let conversions = u64::try_from(conversions).ok()?.max(1);
+        (container.saturating_sub(RESERVED_MEMORY) / conversions).max(MIN_PROCESS_MEMORY)
+    };
+    Some((bytes / MEBIBYTE).max(1) * MEBIBYTE)
 }
 
 /// The engine's section of the configuration.
@@ -463,6 +515,7 @@ mod tests {
             ("Browser:WarmUpOnStartup", "true"),
             ("Browser:MaxConversionsPerProcess", "250"),
             ("Browser:MaxProcessLifetime", "00:20:00"),
+            ("Browser:MaxProcessMemory", "500000000"),
             ("Browser:IdleTimeout", "00:05:00"),
             ("Browser:ShutdownTimeout", "00:00:03"),
             (
@@ -492,6 +545,8 @@ mod tests {
         assert!(browser.warm_up_on_startup);
         assert_eq!(browser.max_conversions_per_process, 250);
         assert_eq!(browser.max_process_lifetime, TimeSpan::from_secs(1200));
+        assert_eq!(browser.max_process_memory, Some(500_000_000));
+        assert_eq!(options.process_memory(), Some(476 * MEBIBYTE));
         assert_eq!(browser.idle_timeout, TimeSpan::from_secs(300));
         assert_eq!(browser.shutdown_timeout, TimeSpan::from_secs(3));
         assert_eq!(
@@ -513,7 +568,11 @@ mod tests {
     #[test]
     fn defaults_are_valid_and_bounded() {
         let options = EngineOptions::from_config(&Config::default()).unwrap();
-        assert!((2..=8).contains(&options.concurrency.max_concurrent_conversions));
+        let processors = thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(
+            options.concurrency.max_concurrent_conversions,
+            i32::try_from(processors.min(8)).unwrap()
+        );
         assert_eq!(options.concurrency.max_queue_length, 100);
         assert_eq!(options.concurrency.queue_timeout, TimeSpan::from_secs(30));
         assert!(options.conversion_timeout.is_infinite());
@@ -528,17 +587,45 @@ mod tests {
     }
 
     #[test]
+    fn the_containers_memory_is_shared_by_the_conversions() {
+        let gibibyte = "1073741824\n";
+        for (configured, container, conversions, expected) in [
+            (None, None, 1, None),
+            (None, Some("max\n"), 1, None),
+            (None, Some(gibibyte), 1, Some(824)),
+            (None, Some(gibibyte), 2, Some(412)),
+            // In whole mebibytes.
+            (None, Some("4294967296"), 3, Some(1298)),
+            (Some(400_000_001), None, 1, Some(381)),
+            (Some(1), None, 1, Some(1)),
+            (None, Some(gibibyte), 8, Some(256)),
+            (None, Some("134217728\n"), 1, Some(256)),
+            (Some(0), Some(gibibyte), 1, None),
+            (Some(300 * 1024 * 1024), Some(gibibyte), 1, Some(300)),
+            (Some(300 * 1024 * 1024), None, 4, Some(300)),
+        ] {
+            let container = || container.map(str::to_owned);
+            assert_eq!(
+                process_memory(configured, container, conversions),
+                expected.map(|mebibytes: u64| mebibytes * MEBIBYTE)
+            );
+        }
+    }
+
+    #[test]
     fn every_invalid_option_is_reported() {
         let mut options = EngineOptions::default();
         options.concurrency.max_concurrent_conversions = 0;
         options.concurrency.max_queue_length = -1;
         options.browser.command_timeout = TimeSpan::ZERO;
+        options.browser.max_process_memory = Some(-1);
         options.conversion_timeout = TimeSpan::from_secs(-5);
         assert_eq!(
             failures(&options),
             [
                 "ReportsEngine:Browser:CommandTimeout must be greater than zero.",
                 "ReportsEngine:ConversionTimeout must be greater than zero, or infinite (-00:00:00.001).",
+                "ReportsEngine:Browser:MaxProcessMemory must be 0 (unlimited) or more bytes.",
                 "ReportsEngine:Concurrency:MaxConcurrentConversions must be at least 1.",
                 "ReportsEngine:Concurrency:MaxQueueLength must not be negative.",
             ]

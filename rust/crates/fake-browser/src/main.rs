@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 /// What the engine asks `IO.read` for, encoded before the endpoint is announced.
 const USUAL_CHUNK: usize = 1024 * 1024;
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.8127.91 Safari/537.36";
 /// Enough of a message to hold its routing fields, a short command whole, and a document's marker.
 const HEAD: usize = 4096;
 /// How long the process outlives its last client, so that a server that was killed leaves none behind.
@@ -172,11 +173,24 @@ impl Outbox {
 struct Session {
     context: String,
     target: String,
+    /// Every target has a window of its own, whose state survives until the target closes.
+    window: u64,
+    window_state: &'static str,
     page: bool,
     network: bool,
+    debugger: bool,
     binding: Option<String>,
     pdf_bytes: Option<usize>,
     delay: Option<Duration>,
+}
+
+impl Session {
+    fn window(&self) -> String {
+        format!(
+            "{{\"windowId\":{},\"bounds\":{{\"left\":0,\"top\":0,\"width\":800,\"height\":600,\"windowState\":\"{}\"}}}}",
+            self.window, self.window_state
+        )
+    }
 }
 
 struct Stream {
@@ -193,6 +207,7 @@ struct Connection<'a> {
     sessions: HashMap<String, Session>,
     streams: HashMap<String, Stream>,
     last_id: u64,
+    last_window: u64,
     started: Instant,
 }
 
@@ -247,6 +262,7 @@ fn converse(
         sessions: HashMap::new(),
         streams: HashMap::new(),
         last_id: 0,
+        last_window: 0,
         started: Instant::now(),
     };
     let mut message = ws::Message::default();
@@ -351,11 +367,20 @@ impl Connection<'_> {
                 }
                 self.reply(command, "{}")
             }
-            // What the server asks a browser with a pipe, to learn that it is up.
+            // What the server asks to learn that a browser is up, and still answers.
             "Browser.getVersion" => self.reply(
                 command,
-                "{\"protocolVersion\":\"1.3\",\"product\":\"HeadlessChrome/158.0.8127.91\",\"revision\":\"\",\"userAgent\":\"\",\"jsVersion\":\"\"}",
+                format_args!("{{\"protocolVersion\":\"1.3\",\"product\":\"HeadlessChrome/158.0.8127.91\",\"revision\":\"@c5a71dfdfc36ad35a0903e86a428da00c64661d8\",\"userAgent\":\"{USER_AGENT}\",\"jsVersion\":\"15.8.62.31\"}}"),
             ),
+            "Browser.getWindowForTarget" => {
+                let target = message::field(command.params, "targetId").unwrap_or_default();
+                let window = self.sessions.values().find(|session| session.target == target);
+                match window.map(Session::window) {
+                    Some(window) => self.reply(command, window),
+                    None => self.fail(command, -32602, "No target with given id found"),
+                }
+            }
+            "Browser.setWindowBounds" => self.set_window(command),
             "Browser.close" => {
                 self.reply(command, "{}")?;
                 std::process::exit(0)
@@ -370,6 +395,7 @@ impl Connection<'_> {
             return self.fail(command, -32602, "No target with given id found");
         };
         let id = self.id();
+        self.last_window += 1;
         self.send(format_args!(
             "{{\"method\":\"Target.attachedToTarget\",\"params\":{{\"sessionId\":\"{id}\",\"targetInfo\":{{\"targetId\":\"{target}\",\"type\":\"page\",\"title\":\"\",\"url\":\"about:blank\",\"attached\":true,\"canAccessOpener\":false,\"browserContextId\":\"{context}\"}},\"waitingForDebugger\":false}}}}"
         ))?;
@@ -379,6 +405,8 @@ impl Connection<'_> {
             Session {
                 context,
                 target: target.to_owned(),
+                window: self.last_window,
+                window_state: "normal",
                 ..Session::default()
             },
         );
@@ -391,6 +419,13 @@ impl Connection<'_> {
             return Ok(());
         };
         match command.method {
+            "Browser.getWindowForTarget" => {
+                let window = session.window();
+                self.reply(command, window)
+            }
+            "Browser.setWindowBounds" => self.set_window(command),
+            // The stub runs no script, so no dialog is ever open.
+            "Page.handleJavaScriptDialog" => self.reject(command, -32602, "No dialog is showing"),
             "Page.enable" => {
                 if !std::mem::replace(&mut session.page, true) {
                     let event = format!("{{\"frameId\":\"{}\"}}", session.target);
@@ -401,6 +436,17 @@ impl Connection<'_> {
             "Network.enable" => {
                 session.network = true;
                 self.reply(command, "{}")
+            }
+            "Network.disable" => {
+                session.network = false;
+                self.reply(command, "{}")
+            }
+            "Debugger.enable" => {
+                session.debugger = true;
+                self.reply(
+                    command,
+                    "{\"debuggerId\":\"-7869695920250563817.-3123774051736157992\"}",
+                )
             }
             "Fetch.enable" | "Fetch.continueRequest" | "Fetch.fulfillRequest" => {
                 self.reply(command, "{}")
@@ -421,10 +467,20 @@ impl Connection<'_> {
                 self.reply(command, "{\"identifier\":\"1\"}")
             }
             "Page.setDocumentContent" => self.set_content(command, id),
-            "Runtime.evaluate" => self.reply(
-                command,
-                "{\"result\":{\"type\":\"boolean\",\"value\":true}}",
-            ),
+            "Runtime.evaluate" => {
+                if session.debugger {
+                    // What Chrome says of the script with which the engine waits for the page to load.
+                    let event = format!(
+                        "{{\"scriptId\":\"3\",\"url\":\"\",\"startLine\":0,\"startColumn\":0,\"endLine\":5,\"endColumn\":37,\"executionContextId\":1,\"hash\":\"72392ace22a576b3c619050c4c06571fd045c94f1a0cb30a162c8a2fb381c88f\",\"buildId\":\"\",\"executionContextAuxData\":{{\"isDefault\":true,\"type\":\"default\",\"frameId\":\"{}\"}},\"isLiveEdit\":false,\"sourceMapURL\":\"\",\"hasSourceURL\":false,\"isModule\":false,\"length\":291,\"scriptLanguage\":\"JavaScript\",\"embedderName\":\"\"}}",
+                        session.target
+                    );
+                    self.event(id, "Debugger.scriptParsed", event)?;
+                }
+                self.reply(
+                    command,
+                    "{\"result\":{\"type\":\"boolean\",\"value\":true}}",
+                )
+            }
             "Page.printToPDF" => {
                 let config = &self.shared.config;
                 let pdf_bytes = session.pdf_bytes.unwrap_or(config.pdf_bytes);
@@ -449,6 +505,21 @@ impl Connection<'_> {
             }
             _ => self.unknown(command),
         }
+    }
+
+    /// Knows the one change the engine makes: the window's state.
+    fn set_window(&mut self, command: &Command) -> io::Result<()> {
+        let id = message::field(command.params, "windowId").and_then(|id| id.parse().ok());
+        let window = self
+            .sessions
+            .values_mut()
+            .find(|session| Some(session.window) == id);
+        let Some(session) = window else {
+            return self.fail(command, -32000, "Browser window not found");
+        };
+        let minimize = message::find(command.params, b"\"minimized\"").is_some();
+        session.window_state = if minimize { "minimized" } else { "normal" };
+        self.reply(command, "{}")
     }
 
     /// Reads the marker, then reports the document as opened and loaded, and its signal as called.
@@ -509,7 +580,7 @@ impl Connection<'_> {
         self.outbox.send(&[
             format!("{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":\"{request}\",\"loaderId\":\"{loader}\",\"documentURL\":\"about:blank\",\"request\":{{\"url\":\"{SCHEME}").as_bytes(),
             data,
-            format!("\",\"method\":\"GET\",\"headers\":{{\"User-Agent\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.8127.91 Safari/537.36\",\"Referer\":\"\"}},\"mixedContentType\":\"none\",\"initialPriority\":\"Low\",\"referrerPolicy\":\"strict-origin-when-cross-origin\",\"isSameSite\":false}},\"timestamp\":{at},\"wallTime\":1797976167.866404,\"initiator\":{{\"type\":\"parser\",\"url\":\"about:blank\",\"lineNumber\":66,\"columnNumber\":1}},\"redirectHasExtraInfo\":false,\"type\":\"Image\",\"frameId\":\"{target}\",\"hasUserGesture\":false}},\"sessionId\":\"{id}\"}}").as_bytes(),
+            format!("\",\"method\":\"GET\",\"headers\":{{\"User-Agent\":\"{USER_AGENT}\",\"Referer\":\"\"}},\"mixedContentType\":\"none\",\"initialPriority\":\"Low\",\"referrerPolicy\":\"strict-origin-when-cross-origin\",\"isSameSite\":false}},\"timestamp\":{at},\"wallTime\":1797976167.866404,\"initiator\":{{\"type\":\"parser\",\"url\":\"about:blank\",\"lineNumber\":66,\"columnNumber\":1}},\"redirectHasExtraInfo\":false,\"type\":\"Image\",\"frameId\":\"{target}\",\"hasUserGesture\":false}},\"sessionId\":\"{id}\"}}").as_bytes(),
         ])?;
         self.event(
             id,
@@ -570,8 +641,13 @@ impl Connection<'_> {
             .send(&[response(command, "error", error(-32601, &text)).as_bytes()])
     }
 
+    /// An error that a right command cannot get, so it is recorded as well.
     fn fail(&self, command: &Command, code: i32, text: &str) -> io::Result<()> {
         problem(&format!("{}: {text}", command.method));
+        self.reject(command, code, text)
+    }
+
+    fn reject(&self, command: &Command, code: i32, text: &str) -> io::Result<()> {
         self.outbox
             .send(&[response(command, "error", error(code, text)).as_bytes()])
     }

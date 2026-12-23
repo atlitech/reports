@@ -113,6 +113,7 @@ async fn a_page_loads_before_it_prints() {
     assert_eq!(
         steps,
         [
+            "Page.enable",
             "Page.setDocumentContent",
             "Runtime.evaluate",
             "Page.printToPDF",
@@ -177,7 +178,7 @@ async fn a_signal_that_never_comes_is_a_signal_timeout() {
         error.message,
         "Timed out waiting for signal 'pdfReady' after 0.2s"
     );
-    assert_eq!(setup.engine.tracker().health().consecutive_failures, 1);
+    assert_eq!(setup.engine.tracker().health().document_failures, 1);
     setup.assert_clean().await;
 }
 
@@ -220,6 +221,18 @@ async fn failures_have_the_kind_and_message_clients_know() {
             Kind::RenderFailed,
             "Failed to set HTML content: Page.setDocumentContent failed: Invalid parameters (-32602)",
         ),
+        (
+            "Page.printToPDF",
+            Answer::Error(-32602, "scale is outside of [0.1 - 2] range"),
+            Kind::InvalidRequest,
+            "PDF generation failed: Page.printToPDF failed: scale is outside of [0.1 - 2] range (-32602)",
+        ),
+        (
+            "IO.read",
+            Answer::Error(-32000, "Read failed"),
+            Kind::BrowserUnavailable,
+            "PDF generation failed: The browser could not store the PDF. Its temporary directory may be full.",
+        ),
     ] {
         let setup = Setup::new(|options| {
             options.browser.command_timeout = TimeSpan::from_millis(500);
@@ -228,7 +241,14 @@ async fn failures_have_the_kind_and_message_clients_know() {
         setup.browser.on(method, move |_| answer.clone());
         let error = setup.convert(PdfOptions::default()).await.unwrap_err();
         assert_eq!((error.kind, error.message.as_str()), (kind, message));
-        assert_eq!(setup.engine.tracker().health().consecutive_failures, 1);
+        // Only the browser's failures count, and the caller's mistakes do not even show.
+        let health = setup.engine.tracker().health();
+        let of_browser = usize::from(kind == Kind::BrowserUnavailable);
+        let of_document = usize::from(kind != Kind::InvalidRequest) - of_browser;
+        assert_eq!(
+            (health.total, health.document_failures),
+            (of_browser, of_document)
+        );
         if method == "Runtime.evaluate" {
             assert_eq!(
                 setup.browser.count(method),
@@ -276,7 +296,7 @@ async fn a_page_that_breaks_the_load_wait_is_printed_as_it_is() {
 
 #[tokio::test]
 async fn a_crashed_page_fails_at_once() {
-    let setup = Setup::new(|_| {}).await;
+    let setup = Setup::new(|options| options.browser.max_process_memory = Some(0)).await;
     setup.browser.on("Page.printToPDF", |_| Answer::Hold);
     let (conversion, _chunks) =
         setup
@@ -441,7 +461,7 @@ async fn the_conversion_timeout_covers_printing_and_the_wait_for_a_turn() {
             "The conversion did not finish within the conversion timeout of 2s."
         );
     }
-    assert_eq!(setup.engine.tracker().health().consecutive_failures, 2);
+    assert_eq!(setup.engine.tracker().health().document_failures, 2);
     // The stage shows as cancelled, and .NET logs nothing for it either.
     let print = telemetry.span("atli.reports.pdf.print");
     assert_eq!(
@@ -779,4 +799,339 @@ fn an_engine_rejects_invalid_options() {
         ..EngineOptions::default()
     };
     assert!(crate::Engine::new(options).is_err());
+}
+
+/// The commands of the first conversion's page, up to the document.
+async fn preparation(setup: &Setup, html: &str, options: PdfOptions) -> Vec<String> {
+    let (conversion, _chunks) = setup.engine.begin(html, options, CancellationToken::new());
+    let conversion = tokio::spawn(conversion);
+    let content = setup.browser.received("Page.setDocumentContent").await;
+    let methods = setup
+        .browser
+        .commands()
+        .into_iter()
+        .filter(|command| command.session == content.session)
+        .map(|command| command.method)
+        .take_while(|method| method != "Page.setDocumentContent")
+        .collect();
+    conversion.abort();
+    methods
+}
+
+#[tokio::test]
+async fn only_a_static_document_without_networking_goes_without_frames_and_network_events() {
+    const PREPARED: [&str; 4] = [
+        "Page.enable",
+        "Network.enable",
+        "Fetch.enable",
+        "Browser.getWindowForTarget",
+    ];
+    const STILL: [&str; 3] = [
+        "Debugger.enable",
+        "Network.disable",
+        "Browser.setWindowBounds",
+    ];
+    for (mode, html, options, expected) in [
+        (
+            NetworkMode::Disabled,
+            "<p>x</p>",
+            PdfOptions::default(),
+            [&PREPARED[..], &STILL].concat(),
+        ),
+        (
+            NetworkMode::Disabled,
+            "<script>1</script>",
+            PdfOptions::default(),
+            PREPARED.to_vec(),
+        ),
+        (
+            NetworkMode::Disabled,
+            "<p>x</p>",
+            signal("ready", MINUTE),
+            [
+                &PREPARED[..],
+                &[
+                    "Runtime.enable",
+                    "Runtime.addBinding",
+                    "Page.addScriptToEvaluateOnNewDocument",
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            NetworkMode::AllowList,
+            "<p>x</p>",
+            PdfOptions::default(),
+            PREPARED[..3].to_vec(),
+        ),
+        (
+            NetworkMode::Unrestricted,
+            "<p>x</p>",
+            PdfOptions::default(),
+            PREPARED[..1].to_vec(),
+        ),
+    ] {
+        let setup = Setup::new(|options| {
+            options.network.mode = mode;
+            options
+                .network
+                .allowed_origins
+                .push("https://example.com".to_owned());
+        })
+        .await;
+        let steps = preparation(&setup, html, options).await;
+        assert_eq!(steps, expected, "{mode:?} {html}");
+        if steps.len() > PREPARED.len() && html == "<p>x</p>" && steps[4] == STILL[0] {
+            let bounds = setup.browser.received("Browser.setWindowBounds").await;
+            assert_eq!(bounds.params["bounds"]["windowState"], "minimized");
+            assert!(bounds.params["windowId"].is_i64());
+        }
+        setup.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_script_in_a_document_taken_for_static_fails_the_conversion() {
+    for (event, url, fails) in [
+        ("Debugger.scriptParsed", "", false),
+        ("Debugger.scriptParsed", "about:blank", true),
+        (
+            "Debugger.scriptFailedToParse",
+            "data:text/javascript,(",
+            true,
+        ),
+    ] {
+        let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;
+        setup.browser.on("Runtime.evaluate", |_| Answer::Hold);
+        let (conversion, _chunks) =
+            setup
+                .engine
+                .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+        let conversion = tokio::spawn(conversion);
+        let evaluate = setup.browser.received("Runtime.evaluate").await;
+        setup.browser.emit(&json!({
+            "method": event, "params": {"scriptId": "3", "url": url}, "sessionId": evaluate.session
+        }));
+        setup.browser.release("Runtime.evaluate");
+        let result = conversion.await.unwrap();
+        if fails {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, Kind::RenderFailed);
+            assert_eq!(error.message, "Failed waiting for the page");
+        } else {
+            result.unwrap();
+        }
+        setup.assert_clean().await;
+    }
+}
+
+#[tokio::test]
+async fn the_next_page_is_prepared_when_a_conversion_ends() {
+    let setup = Setup::new(|options| options.concurrency.max_concurrent_conversions = 2).await;
+    // Warming up ends a lease as well, so the first conversion finds a page.
+    setup.engine.browsers().warm_up().await.unwrap();
+    eventually("a page is prepared", || setup.browser.contexts() == 1).await;
+    setup.browser.on("Page.printToPDF", |_| Answer::Hold);
+    let (conversion, _chunks) =
+        setup
+            .engine
+            .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+    let conversion = tokio::spawn(conversion);
+    setup.browser.received("Page.printToPDF").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(setup.browser.count("Target.createBrowserContext"), 1);
+
+    setup.browser.release("Page.printToPDF");
+    conversion.await.unwrap().unwrap();
+    eventually("the next one is", || {
+        setup.browser.count("Page.enable") == 2
+    })
+    .await;
+    // After the old page is gone.
+    let methods = setup.browser.methods();
+    let last = |method: &str| methods.iter().rposition(|known| known == method).unwrap();
+    assert!(last("Target.disposeBrowserContext") < last("Target.createBrowserContext"));
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_dialog_is_dismissed() {
+    let setup = Setup::new(|_| {}).await;
+    setup.browser.on("Runtime.evaluate", |_| Answer::Hold);
+    let (conversion, _chunks) =
+        setup
+            .engine
+            .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+    let conversion = tokio::spawn(conversion);
+    let evaluate = setup.browser.received("Runtime.evaluate").await;
+    setup.browser.emit(&json!({
+        "method": "Page.javascriptDialogOpening",
+        "params": {"url": "about:blank", "message": "hi", "type": "alert"},
+        "sessionId": evaluate.session
+    }));
+    let dismissed = setup.browser.received("Page.handleJavaScriptDialog").await;
+    assert_eq!(dismissed.session, evaluate.session);
+    assert_eq!(dismissed.params, json!({"accept": false}));
+    setup.browser.release("Runtime.evaluate");
+    conversion.await.unwrap().unwrap();
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_page_that_crashes_while_printing_says_so_and_names_its_memory_limit() {
+    for (limit, message) in [
+        (
+            None,
+            "PDF generation failed: The page crashed or was closed while it was rendering.",
+        ),
+        (
+            Some(400 * 1024 * 1024),
+            "PDF generation failed: The page crashed or was closed while it was rendering. \
+             It may have needed more than the 400 MiB of memory a document can have.",
+        ),
+    ] {
+        let setup =
+            Setup::new(|options| options.browser.max_process_memory = limit.or(Some(0))).await;
+        setup.browser.on("Page.printToPDF", |_| Answer::Hold);
+        let (conversion, _chunks) =
+            setup
+                .engine
+                .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+        let conversion = tokio::spawn(conversion);
+        let print = setup.browser.received("Page.printToPDF").await;
+        // Chromium sends the error first.
+        setup.browser.emit(&json!({
+            "id": print.id, "error": {"code": -32000, "message": "Printing failed"},
+            "sessionId": print.session
+        }));
+        setup.browser.emit(&json!({
+            "method": "Inspector.targetCrashed", "params": {}, "sessionId": print.session
+        }));
+        let error = conversion.await.unwrap().unwrap_err();
+        assert_eq!(
+            (error.kind, error.message.as_str()),
+            (Kind::RenderFailed, message)
+        );
+        setup.browser.forget("Page.printToPDF");
+        setup.assert_clean().await;
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_fails_halfway_is_a_failed_rendering() {
+    let setup = Setup::new(|_| {}).await;
+    let mut reads = 0;
+    setup.browser.on("IO.read", move |_| {
+        reads += 1;
+        if reads == 1 {
+            Answer::Result(json!({"base64Encoded": true, "data": "AAAA", "eof": false}))
+        } else {
+            Answer::Error(-32000, "Read failed")
+        }
+    });
+    let (conversion, mut chunks) =
+        setup
+            .engine
+            .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+    let (result, chunk) = tokio::join!(conversion, chunks.recv());
+    assert_eq!(chunk.unwrap().len(), 3);
+    assert_eq!(result.unwrap_err().kind, Kind::RenderFailed);
+    setup.browser.release("IO.read");
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_browser_that_hangs_is_replaced() {
+    // While it prints, the conversion is lost. While it opens the page, there is still time for another
+    // browser.
+    for (method, lost) in [
+        ("Page.printToPDF", true),
+        ("Target.createBrowserContext", false),
+    ] {
+        let setup = Setup::new(|options| {
+            options.browser.command_timeout = TimeSpan::from_millis(300);
+        })
+        .await;
+        for (method, times) in [(method, 1), ("Browser.getVersion", 2)] {
+            let mut asked = 0;
+            setup.browser.on(method, move |_| {
+                asked += 1;
+                if asked > times {
+                    Answer::Default
+                } else {
+                    Answer::Hold
+                }
+            });
+        }
+        let result = setup.convert(PdfOptions::default()).await;
+        if lost {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind, Kind::BrowserUnavailable);
+            assert_eq!(
+                error.message,
+                "PDF generation failed: The browser stopped answering."
+            );
+            assert_eq!(setup.engine.tracker().health().consecutive_failures, 1);
+        } else {
+            assert_eq!(result.unwrap(), PDF);
+        }
+        assert_eq!(setup.convert(PdfOptions::default()).await.unwrap(), PDF);
+        assert_eq!(setup.engine.browsers().launches(), 2);
+        setup.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn failures_of_documents_leave_the_engine_ready() {
+    let setup = Setup::new(|options| {
+        options.browser.command_timeout = TimeSpan::from_millis(100);
+    })
+    .await;
+    for answer in [Answer::Error(-32000, "Printing failed"), Answer::Hold] {
+        setup.browser.on("Page.printToPDF", move |_| answer.clone());
+        for _ in 0..5 {
+            setup.convert(PdfOptions::default()).await.unwrap_err();
+        }
+    }
+    let health = setup.engine.health("conversion_health").await;
+    assert_eq!(health.status, reports_core::HealthStatus::Healthy);
+    assert_eq!(
+        health.description,
+        "No conversions yet. — 10 document failure(s)"
+    );
+    assert_eq!(setup.engine.browsers().launches(), 1);
+    setup.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_callers_conversion_does_not_wait_for_all_of_anothers() {
+    let setup = Setup::new(|options| options.concurrency.max_concurrent_conversions = 1).await;
+    setup.browser.on("Page.printToPDF", |_| Answer::Hold);
+    let mut conversions = Vec::new();
+    for (caller, html) in [("a", "a1"), ("a", "a2"), ("a", "a3"), ("b", "b1")] {
+        let (conversion, chunks) = setup.engine.begin_for(
+            caller,
+            html,
+            PdfOptions::default(),
+            CancellationToken::new(),
+        );
+        conversions.push((tokio::spawn(conversion), chunks));
+        eventually("it waits for its turn", || {
+            setup.engine.limiter().queued() + 1 == conversions.len()
+        })
+        .await;
+    }
+    setup.browser.received("Page.printToPDF").await;
+    setup.browser.release("Page.printToPDF");
+    for (conversion, _chunks) in conversions {
+        conversion.await.unwrap().unwrap();
+    }
+    let order: Vec<_> = setup
+        .browser
+        .commands()
+        .into_iter()
+        .filter_map(|command| command.params["html"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(order, ["a1", "b1", "a2", "a3"]);
+    setup.engine.shutdown().await;
 }

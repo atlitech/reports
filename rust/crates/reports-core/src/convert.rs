@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -12,6 +13,12 @@ pub enum PageOrientation {
     #[default]
     Portrait,
     Landscape,
+}
+
+impl PageOrientation {
+    /// Every orientation with its name on the wire.
+    pub const NAMED: [(&'static str, Self); 2] =
+        [("portrait", Self::Portrait), ("landscape", Self::Landscape)];
 }
 
 /// A paper size in inches.
@@ -38,6 +45,13 @@ impl PaperSize {
         width: 11.69,
         height: 16.54,
     };
+    /// The sizes that have a name on the wire.
+    pub const NAMED: [(&'static str, Self); 4] = [
+        ("letter", Self::LETTER),
+        ("legal", Self::LEGAL),
+        ("a4", Self::A4),
+        ("a3", Self::A3),
+    ];
 }
 
 /// Page margins in inches.
@@ -181,6 +195,9 @@ impl ConversionError {
 pub struct ConvertRequest {
     pub html: String,
     pub options: PdfOptions,
+    /// Whose document it is, for taking turns when conversions wait. It is no document data, so it
+    /// must not end up in logs, spans, or metrics as if it were.
+    pub caller: Arc<str>,
 }
 
 /// Where a converter writes the PDF. The channel is bounded, so a slow client slows the browser's
@@ -198,12 +215,7 @@ pub trait Converter: Send + Sync + 'static {
     fn convert(
         &self,
         request: ConvertRequest,
-        context: ConversionContext,
         sink: PdfSink,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<u64, ConversionError>>;
 }
-
-/// What the HTTP layer knows about a conversion: the request's extensions, where middleware (the
-/// gateway's tenant resolution) leaves its results. The engine ignores it.
-pub type ConversionContext = http::Extensions;

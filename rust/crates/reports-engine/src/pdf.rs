@@ -11,6 +11,9 @@ use crate::{
     error::EngineError,
 };
 
+/// JSON-RPC's code for a failure that is not the caller's.
+const SERVER_ERROR: i64 = -32000;
+
 /// Maps `options` onto a command that returns the PDF as a stream handle.
 pub(crate) fn print_message(message: Message, options: &PdfOptions) -> Message {
     let mut message = message
@@ -68,7 +71,18 @@ pub(crate) async fn stream_to(
     let mut written = 0;
     let mut pending = Some(read()?);
     while let Some(reply) = pending.take() {
-        let chunk = decode_chunk(&reply.wait().await?)?;
+        let chunk = match reply.wait().await {
+            // The browser keeps the PDF in a temporary file, and only reading tells that it could not
+            // write it.
+            Err(EngineError::Protocol {
+                code: SERVER_ERROR, ..
+            }) if written == 0 => {
+                return Err(EngineError::unavailable(
+                    "The browser could not store the PDF. Its temporary directory may be full.",
+                ));
+            }
+            reply => decode_chunk(&reply?)?,
+        };
         if !chunk.eof {
             pending = Some(read()?);
         }

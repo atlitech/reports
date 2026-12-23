@@ -1,6 +1,8 @@
 """The options' effect, read from the PDF itself."""
 
-from .case import FAILED, Case, deviates
+import re
+
+from .case import FAILED, Case, deviates, either
 
 INCH = 72
 MARGIN = 0.4 * INCH  # the default
@@ -105,6 +107,34 @@ class PdfOptionTests(Case):
                 document = self.server.pdf(THREE_PAGES, pageRanges=ranges)
                 self.assertEqual([page.text for page in document.pages], expected)
 
+    def test_unusual_page_ranges(self):
+        # The browser is lenient, and so must be whatever looks at the ranges before it.
+        for ranges, expected in {
+            "1,": ["one"], ",1": ["one"], "1,,2": ["one", "two"], "1 - 2": ["one", "two"], "\t2": ["two"], "1\n": ["one"],
+            "2-2": ["two"], "3-99": ["three", "four"], "9,1": ["one"], "1,9": ["one"], "-99": ["one", "two", "three", "four"],
+            "-": ["one", "two", "three", "four"], ",": ["one", "two", "three", "four"], " ": ["one", "two", "three", "four"],
+        }.items():
+            with self.subTest(ranges):
+                self.assertEqual([page.text for page in self.server.pdf(THREE_PAGES, pageRanges=ranges).pages], expected)
+
+    def test_the_last_values_that_work(self):
+        for options in (
+            {"scale": 0.1}, {"scale": 2}, {"margins": {"top": 5.5, "bottom": 5.49}}, {"margins": {"left": 8.5, "right": -0.0}, "paperWidth": 8.6, "paperHeight": 5},
+            # The margins are those of the page as it is turned.
+            {"margins": {"left": 9}, "orientation": "landscape"}, {"margins": {"top": 9}},
+            {"paperWidth": 0.5, "paperHeight": 0.5, "margins": {"top": 0, "bottom": 0, "left": 0, "right": 0}},
+            {"paperWidth": 910, "paperHeight": 910}, {"margins": {"top": 0.0}},
+        ):
+            with self.subTest(options):
+                self.assert_converted(self.server.convert("<p>x", **options))
+
+    def test_enormous_paper(self):
+        response = self.server.convert("<p>x", paperWidth=1000, paperHeight=1000)
+        either(
+            rust=lambda: self.assert_invalid(response, re.compile("paper")), dotnet=lambda: self.assert_converted(response),
+            because="The Rust server has a limit of 910 inches, which is over four times what most readers open.",
+        )()
+
     def test_css_page_size(self):
         html = SQUARE + "<style>@page{size:5in 6in}</style>"
         self.assertEqual(self.server.pdf(html).pages[0].size, (612, 792))
@@ -178,29 +208,50 @@ class PdfOptionTests(Case):
 
 
 class RejectedOptionTests(Case):
-    """Values the server passes on and the browser refuses."""
+    """Values that cannot be printed with."""
 
     env = {}
 
-    def test_the_browsers_refusal_is_a_failed_rendering(self):
+    def assert_never_works(self, response, names, browser_says):
+        """No document can be printed with these options. `names` is what a refusal should mention."""
+        either(
+            rust=lambda: self.assert_invalid(response, re.compile(names, re.I)),
+            dotnet=lambda: self.assert_problem(response, 500, "RenderFailed", FAILED, browser_says),
+            because="The mistake is the caller's, who learns nothing from a 500 and might try again.",
+        )()
+
+    def test_values_out_of_range(self):
         printing = "PDF generation failed: Page.printToPDF failed: "
-        scale = printing + "scale is outside of [0.1 - 2] range (-32602)"
-        empty = printing + "invalid print parameters: content area is empty (-32602)"
-        for options, detail in (
-            ({"scale": 0}, scale), ({"scale": 0.05}, scale), ({"scale": 2.5}, scale), ({"scale": -1}, scale),
-            ({"margins": {"top": -1}}, printing + "top margin is negative (-32602)"),
-            ({"margins": {"top": 20}}, empty), ({"paperWidth": 0.01, "paperHeight": 0.01}, empty),
-            ({"pageRanges": "x"}, printing + "Page range syntax error (-32000)"),
-            ({"pageRanges": "2-1"}, printing + "Page range is invalid (start > end) (-32000)"),
-            ({"pageRanges": "5"}, printing + "Page range exceeds page count (-32000)"),
+        scale = "scale", printing + "scale is outside of [0.1 - 2] range (-32602)"
+        empty = "margin", printing + "invalid print parameters: content area is empty (-32602)"
+        syntax = "page ?range", printing + "Page range syntax error (-32000)"
+        backwards = "page ?range", printing + "Page range is invalid (start > end) (-32000)"
+        for options, expected in (
+            ({"scale": 0}, scale), ({"scale": 0.0999}, scale), ({"scale": 2.0001}, scale), ({"scale": -1}, scale),
+            ({"margins": {"top": -1}}, ("margin", printing + "top margin is negative (-32602)")),
+            ({"margins": {"top": 20}}, empty), ({"margins": {"top": 5.5, "bottom": 5.5}}, empty),
+            ({"margins": {"left": 8.5}}, empty), ({"margins": {"top": 9}, "orientation": "landscape"}, empty),
+            ({"margins": {"top": 12}, "preferCSSPageSize": True}, empty), ({"paperWidth": 0.01, "paperHeight": 0.01}, empty),
+            ({"pageRanges": "x"}, syntax), ({"pageRanges": "1,x"}, syntax), ({"pageRanges": "1.5"}, syntax),
+            ({"pageRanges": "1;2"}, syntax), ({"pageRanges": "1 2"}, syntax), ({"pageRanges": "1-2-3"}, syntax),
+            ({"pageRanges": "99999999999"}, syntax), ({"pageRanges": "2-1"}, backwards), ({"pageRanges": "0"}, backwards),
         ):
             with self.subTest(options):
-                self.assert_problem(self.server.convert("<p>x", **options), 500, "RenderFailed", FAILED, detail)
+                self.assert_never_works(self.server.convert("<p>x", **options), *expected)
 
     def test_numbers_that_are_not_finite(self):
         # Accepted by the parser, then impossible to send to the browser.
-        for options in ('{"scale":"NaN"}', '{"scale":1e400}', '{"margins":{"left":"Infinity"}}',
-                        '{"paperWidth":"Infinity","paperHeight":5}'):
+        for options, names in (
+            ('{"scale":"NaN"}', "scale"), ('{"scale":1e400}', "scale"), ('{"margins":{"left":"Infinity"}}', "margin"),
+            ('{"paperWidth":"Infinity","paperHeight":5}', "paper"),
+        ):
             with self.subTest(options):
                 response = self.server.post('{"html":"<p>x","options":%s}' % options)
-                self.assert_problem(response, 500, "RenderFailed", FAILED, "PDF generation failed")
+                self.assert_never_works(response, names, "PDF generation failed")
+
+    def test_pages_the_document_does_not_have(self):
+        # Only the browser knows how many there are.
+        detail = "PDF generation failed: Page.printToPDF failed: Page range exceeds page count (-32000)"
+        for ranges in ("5", "5-"):
+            with self.subTest(ranges):
+                self.assert_problem(self.server.convert("<p>x", pageRanges=ranges), 500, "RenderFailed", FAILED, detail)

@@ -165,6 +165,15 @@ fn reports_signals_and_images_only_to_the_domains_enabled() {
         signal
             .starts_with("{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__signal\"")
     );
+
+    // Another page has its own domains, and one that is turned off is silent again.
+    let other = browser.open_page();
+    let (_, events) = browser.send("Page.setDocumentContent", &other, content);
+    assert_eq!(events, [""; 0]);
+    browser.send("Network.enable", &other, "{}");
+    browser.send("Network.disable", &other, "{}");
+    let (_, events) = browser.send("Page.setDocumentContent", &other, content);
+    assert_eq!(events, [""; 0]);
 }
 
 #[test]
@@ -190,4 +199,60 @@ fn exits_when_told_to_close() {
         "{\"id\":1,\"result\":{}}"
     );
     assert!(browser.process.wait().unwrap().success());
+}
+
+/// The replies are chrome-headless-shell 158's, word for word.
+#[test]
+fn keeps_a_window_for_each_page() {
+    let mut browser = Browser::launch(&[]);
+    let (first, second) = (browser.open_page(), browser.open_page());
+    let bounds = |id: u32, state: &str| {
+        format!(
+            "\"result\":{{\"windowId\":{id},\"bounds\":{{\"left\":0,\"top\":0,\"width\":800,\"height\":600,\"windowState\":\"{state}\"}}}}"
+        )
+    };
+    let (reply, _) = browser.send("Browser.getWindowForTarget", &second, "{}");
+    assert!(reply.contains(&bounds(2, "normal")), "{reply}");
+    let minimize = "{\"windowId\":2,\"bounds\":{\"windowState\":\"minimized\"}}";
+    let (reply, events) = browser.send("Browser.setWindowBounds", &second, minimize);
+    assert!(reply.contains("\"result\":{},"), "{reply}");
+    assert_eq!(events, [""; 0]);
+    let (reply, _) = browser.send("Browser.getWindowForTarget", &second, "{}");
+    assert!(reply.contains(&bounds(2, "minimized")), "{reply}");
+    let (reply, _) = browser.send("Browser.getWindowForTarget", &first, "{}");
+    assert!(reply.contains(&bounds(1, "normal")), "{reply}");
+
+    let nowhere = "{\"windowId\":9,\"bounds\":{\"windowState\":\"minimized\"}}";
+    let (reply, _) = browser.send("Browser.setWindowBounds", &first, nowhere);
+    assert!(reply.contains("{\"code\":-32000,\"message\":\"Browser window not found\"}"));
+}
+
+#[test]
+fn has_no_dialog_to_close() {
+    let log =
+        std::env::temp_dir().join(format!("rustexp-bench-fake-dialog-{}", std::process::id()));
+    let mut browser = Browser::launch(&[("FAKE_BROWSER_LOG", log.to_str().unwrap())]);
+    let session = browser.open_page();
+    let (reply, _) = browser.send(
+        "Page.handleJavaScriptDialog",
+        &session,
+        "{\"accept\":false}",
+    );
+    assert!(reply.contains("{\"code\":-32602,\"message\":\"No dialog is showing\"}"));
+    assert!(!log.exists(), "an answer Chrome gives is not a problem");
+}
+
+#[test]
+fn tells_a_debugger_of_every_script() {
+    let mut browser = Browser::launch(&[]);
+    let session = browser.open_page();
+    let expression = "{\"expression\":\"1\"}";
+    let (_, events) = browser.send("Runtime.evaluate", &session, expression);
+    assert_eq!(events, [""; 0]);
+    let (reply, _) = browser.send("Debugger.enable", &session, "{}");
+    assert!(reply.contains("\"debuggerId\""), "{reply}");
+    let (_, events) = browser.send("Runtime.evaluate", &session, expression);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].starts_with("{\"method\":\"Debugger.scriptParsed\""));
+    assert_eq!(value(&events[0], "url"), "");
 }

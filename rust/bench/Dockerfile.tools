@@ -1,6 +1,7 @@
 # The measuring tools of rust/bench, for Linux: the DevTools stub and recorder, and overhead-load.
-# The build context is rust/; `rust/bench/run.py images` builds it as rustexp-bench:tools.
-FROM rust:1.100.1-trixie AS build
+# The build context is rust/; `rust/bench/run.py images` builds it as rustexp-bench:tools, and compare.py as rustexp-compare:tools.
+# The server's own toolchain image, so that a machine needs only one.
+FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 # The image has this toolchain; without this rustup would fetch the components rust-toolchain.toml adds.
 ENV RUSTUP_TOOLCHAIN=1.100.1
 WORKDIR /src
@@ -11,6 +12,6 @@ RUN cargo build --release -p fake-browser -p overhead-load --target-dir /target 
     && mkdir /tools \
     && find /target/release -maxdepth 1 -type f -executable -exec cp {} /tools/ \;
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 COPY --from=build /tools /tools
 ENTRYPOINT ["/tools/overhead-load"]

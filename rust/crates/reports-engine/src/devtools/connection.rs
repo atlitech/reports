@@ -1,10 +1,12 @@
 use std::{
     collections::HashMap,
     fmt, io,
+    pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicI32, Ordering},
     },
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -18,7 +20,7 @@ use tokio::{
     net::{TcpStream, UnixStream, unix::OwnedWriteHalf},
     sync::{mpsc, oneshot},
     task::JoinHandle,
-    time::Instant,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tokio_websockets::{ClientBuilder, Config, Limits, WebSocketStream};
@@ -26,17 +28,25 @@ use tokio_websockets::{ClientBuilder, Config, Limits, WebSocketStream};
 use super::{
     Message, Session,
     json::{Malformed, members, string_contents},
-    pipe::{self, PipeReader},
+    pipe::{self, Ends, PipeReader, Received},
 };
 use crate::{
     error::EngineError,
     telemetry::{DEVTOOLS_RECEIVED, DEVTOOLS_SENT, category::CONNECTION},
 };
 
-/// The largest message the connection accepts. A bigger one means something is badly wrong.
-const MAX_MESSAGE_SIZE: usize = 512 * 1024 * 1024;
+/// The largest message the connection stores. The engine asks for nothing longer than a piece of a PDF
+/// (1.4 MB). Longer ones come from documents with scripts: `Network` events quote each `data:` URL whole,
+/// and such a document fits in a request (30 MB by default). This is twice that, for what JSON has to
+/// escape. A script can make its page send far more, and all of it would be in this process's memory.
+pub(crate) const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
+/// How long the browser may take to say its version before it counts as hung, twice in a row. It answers
+/// that whatever its pages do.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CLOSED: EngineError = EngineError::ConnectionClosed("The DevTools connection was closed.");
+const HUNG: EngineError = EngineError::ConnectionClosed("The browser stopped answering.");
 
 /// A connection to a browser's `DevTools`, over a WebSocket or a pipe, shared by the browser itself and any
 /// number of page sessions attached in flat mode.
@@ -114,7 +124,8 @@ enum Reader {
     Pipe(PipeReader),
 }
 
-/// Why there are no more messages.
+/// Why there are no more messages. A WebSocket message that is too long is one reason: the library cannot
+/// skip it.
 enum Ended {
     /// The browser said goodbye.
     Closed,
@@ -122,12 +133,12 @@ enum Ended {
 }
 
 impl Reader {
-    async fn next(&mut self) -> Result<Bytes, Ended> {
+    async fn next(&mut self) -> Result<Received, Ended> {
         match self {
             Self::WebSocket(stream) => loop {
                 match stream.next().await {
                     Some(Ok(message)) if message.is_text() || message.is_binary() => {
-                        return Ok(Bytes::from(message.into_payload()));
+                        return Ok(Received::Message(message.into_payload().into()));
                     }
                     Some(Ok(message)) if message.is_close() => return Err(Ended::Closed),
                     Some(Ok(_)) => {}
@@ -316,19 +327,17 @@ impl Connection {
 
     /// Fails a session and every command waiting on it.
     pub(super) fn terminate_session(&self, session_id: &str, reason: &EngineError) {
-        let (session, pending) = {
+        let pending = {
             let mut state = self.0.lock();
-            let session = state.sessions.remove(session_id);
-            let pending: Vec<_> = state
+            // While the state is locked: a command that no longer finds the session reports its reason.
+            if let Some(session) = state.sessions.remove(session_id) {
+                session.terminate(reason.clone());
+            }
+            state
                 .pending
                 .extract_if(|_, command| command.session_id.as_deref() == Some(session_id))
-                .collect();
-            (session, pending)
+                .collect::<Vec<_>>()
         };
-        // The session first: its commands report the session's reason.
-        if let Some(session) = session {
-            session.terminate(reason.clone());
-        }
         for (_, command) in pending {
             let _ = command.reply.send(Err(reason.clone()));
         }
@@ -362,6 +371,7 @@ impl Connection {
 
     async fn write(self, mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Outgoing>) {
         let closed = self.0.closed.clone();
+        let limit = self.0.command_timeout.limit().unwrap_or(Duration::MAX);
         let write = async {
             while let Some(Outgoing { id, json, awaited }) = queue.recv().await {
                 if awaited && !self.0.lock().pending.contains_key(&id) {
@@ -369,7 +379,15 @@ impl Connection {
                     continue;
                 }
                 DEVTOOLS_SENT.fetch_add(json.len() as u64, Ordering::Relaxed);
-                writer.send(json).await?;
+                let mut sending = pin!(writer.send(json));
+                // The time to write a message counts against no command, so a browser that has stopped
+                // reading has to be noticed here.
+                loop {
+                    if let Ok(sent) = timeout(limit, &mut sending).await {
+                        break sent?;
+                    }
+                    self.close_if_hung().await;
+                }
                 if let Some(command) = self.0.lock().pending.get_mut(&id) {
                     command.sent = Some(Instant::now());
                 }
@@ -393,7 +411,11 @@ impl Connection {
         let read = async {
             loop {
                 match reader.next().await {
-                    Ok(message) => {
+                    Ok(Received::TooLong(ends)) => {
+                        DEVTOOLS_RECEIVED.fetch_add(ends.length as u64, Ordering::Relaxed);
+                        self.refuse(&ends);
+                    }
+                    Ok(Received::Message(message)) => {
                         DEVTOOLS_RECEIVED.fetch_add(message.len() as u64, Ordering::Relaxed);
                         if let Err(error) = self.dispatch(&message) {
                             // One malformed message must not take the connection down.
@@ -469,6 +491,57 @@ impl Connection {
             self.dispatch_event(method, session_id, &parameters);
         }
         Ok(())
+    }
+
+    /// Fails whoever a message that was too long is about, and nobody else: its session, or else the
+    /// command it answers.
+    fn refuse(&self, ends: &Ends) {
+        tracing::warn!(
+            target: CONNECTION,
+            event_id = 103,
+            "Skipped a DevTools message of {} bytes from {}",
+            ends.length,
+            self.0.endpoint
+        );
+        let reason = EngineError::Protocol {
+            code: 0,
+            message: format!(
+                "The page made the browser send a message of more than {} MiB.",
+                MAX_MESSAGE_SIZE / (1024 * 1024)
+            ),
+        };
+        if let Some(session_id) = last_session_id(&ends.tail) {
+            self.terminate_session(session_id, &reason);
+        } else if let Some(Ok((b"id", value))) = members(&ends.head).next()
+            && let Ok(id) = serde_json::from_slice(&ends.head[value])
+            && let Some(command) = self.0.lock().pending.remove(&id)
+        {
+            let _ = command.reply.send(Err(reason));
+        }
+    }
+
+    /// Closes the connection if the browser itself no longer answers. A page that hangs does not keep it
+    /// from answering.
+    async fn close_if_hung(&self) {
+        let limit = self.0.command_timeout.limit().unwrap_or(PROBE_TIMEOUT);
+        for _ in 0..2 {
+            let Ok(mut probe) = self.start_command(self.message("Browser.getVersion"), None) else {
+                return;
+            };
+            // Counted from now, not from when it is sent: a browser that hangs may not read it.
+            if let Ok(answer) = timeout(limit.min(PROBE_TIMEOUT), &mut probe.receiver).await
+                && !matches!(answer, Ok(Err(EngineError::ConnectionClosed(_))) | Err(_))
+            {
+                return;
+            }
+        }
+        tracing::warn!(
+            target: CONNECTION,
+            event_id = 104,
+            "The browser at {} stopped answering",
+            self.0.endpoint
+        );
+        self.close_with(&HUNG);
     }
 
     fn dispatch_event(&self, method: &str, session_id: Option<&str>, parameters: &Bytes) {
@@ -560,6 +633,10 @@ impl Reply {
             };
             let due = sent.unwrap_or_else(Instant::now) + timeout;
             if due <= Instant::now() {
+                self.connection.close_if_hung().await;
+                if let Some(reason) = self.connection.0.lock().close_reason.clone() {
+                    return Err(reason);
+                }
                 return Err(EngineError::CommandTimeout {
                     method: self.method,
                     timeout: self.timeout,
@@ -593,6 +670,15 @@ fn plain_string(value: &[u8]) -> Result<&str, MalformedMessage> {
         .ok_or(MalformedMessage::Text)
 }
 
+/// The session a message belongs to, given its end. Chromium writes `"sessionId":"…"}` last. Nothing a
+/// document says can look like that: its quotes are escaped, and what else ends a message ends in `}}`.
+fn last_session_id(tail: &[u8]) -> Option<&str> {
+    let value = tail.strip_suffix(b"\"}")?;
+    let start = memchr::memrchr(b'"', value)?;
+    value[..start].strip_suffix(b",\"sessionId\":")?;
+    std::str::from_utf8(&value[start + 1..]).ok()
+}
+
 fn protocol_error(method: &str, error: &[u8]) -> EngineError {
     #[derive(Deserialize, Default)]
     #[serde(default)]
@@ -601,11 +687,14 @@ fn protocol_error(method: &str, error: &[u8]) -> EngineError {
         message: Option<String>,
     }
     let error: ProtocolError = serde_json::from_slice(error).unwrap_or_default();
-    EngineError::Protocol(format!(
-        "{method} failed: {} ({})",
-        error.message.as_deref().unwrap_or("Unknown error"),
-        error.code
-    ))
+    EngineError::Protocol {
+        code: error.code,
+        message: format!(
+            "{method} failed: {} ({})",
+            error.message.as_deref().unwrap_or("Unknown error"),
+            error.code
+        ),
+    }
 }
 
 #[cfg(test)]

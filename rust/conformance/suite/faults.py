@@ -1,7 +1,7 @@
 """Damages the traffic between the suite and the server, to prove that the tests notice.
 
-Each fault is a small proxy in front of the server that rewrites the request, or the first response
-on a connection, before passing it on. selfcheck.py says which tests must fail under which fault.
+A small proxy in front of the server rewrites the requests, or the first response on a connection,
+before passing it on. selfcheck.py says which tests must fail under which fault.
 """
 
 import re
@@ -121,12 +121,12 @@ class Proxy:
         return body.endswith(b"0\r\n\r\n")
 
 
-def injector(name, option=None):
-    """A function that puts the fault in front of a server's address."""
-    if name == "ignore":
-        # Renamed, the option is an unknown member, which the server ignores: it looks as if the
-        # server did not implement the option.
-        find = f'"{option}"'.encode()
-        hide = find[:-2] + b'_"'
-        return lambda address: Proxy(address, lambda data: data.replace(find, hide), None)
-    return lambda address: Proxy(address, lambda data: data, FAULTS[name])
+def injector(fault, rewrite=None):
+    """A function that puts the fault, or a change to the requests, in front of a server's address."""
+    # The replacement keeps the length, which the request has already told: an option under another
+    # name is an unknown member, which the server ignores, as if it did not implement the option.
+    old, new = rewrite.encode().split(b"=>") if rewrite else (b"", b"")
+    if len(old) != len(new):
+        raise SystemExit("--rewrite needs two texts of the same length")
+    edit = (lambda data: data.replace(old, new)) if old else (lambda data: data)
+    return lambda address: Proxy(address, edit, FAULTS[fault] if fault else None)

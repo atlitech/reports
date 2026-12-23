@@ -1,29 +1,32 @@
 //! Accepts connections and gives each the timeouts and the endings hyper leaves to its caller.
 
 use std::{
+    collections::BTreeMap,
+    convert::Infallible,
     io,
     pin::{Pin, pin},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
 };
 
-use futures_util::task::AtomicWaker;
+use futures_util::{FutureExt as _, task::AtomicWaker};
 use http_body::Body as _;
 use hyper::{Request, Version, body::Incoming, server::conn::http1};
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Notify, Semaphore},
+    sync::Notify,
     time::{Instant, Sleep},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
+    app::App,
     http_service::HttpService,
     settings::{DataRate, FOREVER, HttpLimits},
 };
@@ -36,80 +39,176 @@ const LINGER: Duration = Duration::from_secs(5);
 /// handler finish with as much in its output buffer.
 const UNSENT_AT_END: usize = 64 * 1024;
 
-/// Serves `listener` until `stopping`, then tells every connection to finish its request and close.
-/// `aborting` ends them at once. The tracker holds one task per connection.
-pub(crate) async fn serve(
-    listener: TcpListener,
+/// Every connection of the server, whichever listener it came from.
+pub(crate) struct Connections {
     service: HttpService,
+    protocol: http1::Builder,
     limits: HttpLimits,
-    connections: TaskTracker,
+    /// Those that count against the limit, by age.
+    open: Mutex<BTreeMap<u64, Arc<ConnectionState>>>,
+    opened: AtomicU64,
+    /// One task per listener and per connection.
+    listeners: TaskTracker,
+    tasks: TaskTracker,
+    /// Every connection finishes its request and closes.
     stopping: CancellationToken,
+    /// They all end at once.
     aborting: CancellationToken,
-) {
-    let permits = limits
-        .max_concurrent_connections
-        .map(|count| Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS))));
-    let mut protocol = http1::Builder::new();
-    protocol
-        .max_headers(limits.max_request_header_count)
-        // The two limits are checked apart once the head has arrived; this one stops a head that
-        // is too large either way.
-        .max_header_size(
-            limits
-                .max_request_line_size
-                .saturating_add(limits.max_request_headers_total_size),
-        )
-        // `Socket` has the timeouts: hyper has one, which also cuts off idle connections.
-        .header_read_timeout(None);
-    loop {
-        let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
-            () = stopping.cancelled() => return,
-        };
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
-            Err(error) => {
-                pause_after(&error).await;
-                continue;
+}
+
+impl Connections {
+    pub(crate) fn new(app: Arc<App>) -> Arc<Self> {
+        let limits = app.limits.clone();
+        let mut protocol = http1::Builder::new();
+        protocol
+            .max_headers(limits.max_request_header_count)
+            // The two limits are checked apart once the head has arrived; this one stops a head that
+            // is too large either way.
+            .max_header_size(
+                limits
+                    .max_request_line_size
+                    .saturating_add(limits.max_request_headers_total_size),
+            )
+            // `Socket` has the timeouts: hyper has one, which also cuts off idle connections.
+            .header_read_timeout(None);
+        Arc::new(Self {
+            service: HttpService::new(app),
+            protocol,
+            limits,
+            open: Mutex::default(),
+            opened: AtomicU64::new(0),
+            listeners: TaskTracker::new(),
+            tasks: TaskTracker::new(),
+            stopping: CancellationToken::new(),
+            aborting: CancellationToken::new(),
+        })
+    }
+
+    /// Accepts from `listener` until the server stops.
+    pub(crate) fn listen(self: &Arc<Self>, listener: TcpListener) {
+        let connections = Arc::clone(self);
+        self.listeners.spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    () = connections.stopping.cancelled() => return,
+                };
+                match accepted {
+                    Ok((stream, _)) => {
+                        // Without it a small write can wait for the client's delayed acknowledgement.
+                        let _ = stream.set_nodelay(true);
+                        connections.serve(stream);
+                    }
+                    Err(error) => pause_after(&error).await,
+                }
             }
+        });
+    }
+
+    /// Serves one connection in a task of its own.
+    fn serve<S: Transport>(self: &Arc<Self>, stream: S) {
+        let age = self.limits.max_connection_age.mul_f64(jitter());
+        let state = Arc::new(ConnectionState {
+            old_at: Some(Instant::now() + age),
+            ..ConnectionState::default()
+        });
+        let Some(place) = self.admit(&state) else {
+            // Kestrel closes a connection over the limit too.
+            return;
         };
-        let permit = match &permits {
-            None => None,
-            Some(permits) => match Arc::clone(permits).try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                // Kestrel closes a connection over the limit too.
-                Err(_) => continue,
-            },
-        };
-        // Without it a small write can wait for the client's delayed acknowledgement.
-        let _ = stream.set_nodelay(true);
-        let state = Arc::new(ConnectionState::default());
-        let socket = Socket::new(stream, Arc::clone(&state), &limits);
-        let service = service.clone();
-        let abort = Arc::clone(&state);
-        let connection = protocol.serve_connection(
-            TokioIo::new(socket),
+        let (service, handle) = (self.service.clone(), Arc::clone(&state));
+        let connection = self.protocol.serve_connection(
+            TokioIo::new(Socket::new(stream, Arc::clone(&state), &self.limits)),
             hyper::service::service_fn(move |request: Request<Incoming>| {
-                service.call(request, Arc::clone(&state))
+                service
+                    .call(request, Arc::clone(&handle))
+                    .map(Ok::<_, Infallible>)
             }),
         );
-        let (stopping, aborting) = (stopping.clone(), aborting.clone());
-        connections.spawn(async move {
-            let _permit = permit;
+        self.tasks.spawn(async move {
+            let connections = &place.connections;
             let mut connection = pin!(connection);
             tokio::select! {
                 // An error is the client's doing, or an abort of ours: nothing to report.
                 _ = connection.as_mut() => return,
-                () = abort.abort_requested.notified() => return,
-                () = stopping.cancelled() => connection.as_mut().graceful_shutdown(),
+                () = state.abort_requested.notified() => return,
+                () = connections.stopping.cancelled() => {}
+                () = state.evicted.notified() => {
+                    // hyper would wait for the rest of the request.
+                    if state.phase.load(Ordering::Relaxed) == HEAD {
+                        return;
+                    }
+                }
             }
+            connection.as_mut().graceful_shutdown();
             tokio::select! {
                 _ = connection => {}
-                () = abort.abort_requested.notified() => {}
-                () = aborting.cancelled() => abort.cut_off(),
+                () = state.abort_requested.notified() => {}
+                () = connections.aborting.cancelled() => state.cut_off(),
             }
         });
     }
+
+    /// Counts a new connection. At the limit it takes the place of the oldest connection without a
+    /// request under way, which costs that client nothing but a new connection. So clients that hold
+    /// connections, on purpose or not, cannot keep others out, health probes above all. `None` when
+    /// every connection is busy with a request.
+    fn admit(self: &Arc<Self>, state: &Arc<ConnectionState>) -> Option<Place> {
+        let mut open = self.open();
+        let limit = self.limits.max_concurrent_connections;
+        if limit.is_some_and(|limit| open.len() >= limit) {
+            let waiting = |state: &ConnectionState| state.phase.load(Ordering::Relaxed) != ACTIVE;
+            let oldest = *open.iter().find(|(_, state)| waiting(state))?.0;
+            if let Some(evicted) = open.remove(&oldest) {
+                evicted.evicted.notify_one();
+            }
+        }
+        let id = self.opened.fetch_add(1, Ordering::Relaxed);
+        open.insert(id, Arc::clone(state));
+        Some(Place {
+            connections: Arc::clone(self),
+            id,
+        })
+    }
+
+    fn open(&self) -> MutexGuard<'_, BTreeMap<u64, Arc<ConnectionState>>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stops accepting and lets every request finish, until `deadline`.
+    pub(crate) async fn close(&self, deadline: Instant) {
+        self.stopping.cancel();
+        self.listeners.close();
+        self.listeners.wait().await;
+        self.tasks.close();
+        if tokio::time::timeout_at(deadline, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            self.aborting.cancel();
+            self.tasks.wait().await;
+        }
+    }
+}
+
+/// A connection's place in the limit, given back on drop.
+struct Place {
+    connections: Arc<Connections>,
+    id: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.connections.open().remove(&self.id);
+    }
+}
+
+/// Between 0.8 and 1.2, so that connections opened together do not all close together.
+fn jitter() -> f64 {
+    let mut random = [0];
+    // Without entropy there is no jitter, which is no reason to fail.
+    let _ = aws_lc_rs::rand::fill(&mut random);
+    0.8 + f64::from(random[0]) / 255.0 * 0.4
 }
 
 /// Errors of one connection are over with it. Others, such as running out of file descriptors,
@@ -141,10 +240,13 @@ pub(crate) struct ConnectionState {
     streaming: AtomicBool,
     /// The response has no framing, so that only a reset tells a failure from its end.
     unframed: AtomicBool,
-    aborted: AtomicBool,
     /// The connection ends before its response does.
     cut_off: AtomicBool,
     abort_requested: Notify,
+    /// From here on, a response closes the connection.
+    old_at: Option<Instant>,
+    /// A new connection needs this one's place.
+    evicted: Notify,
 }
 
 /// Waiting for the first byte of a request.
@@ -217,7 +319,6 @@ impl ConnectionState {
 
     /// Ends the connection in the middle of a response, even while the client is not reading.
     pub(crate) fn abort(&self) {
-        self.aborted.store(true, Ordering::Relaxed);
         self.cut_off();
         self.abort_requested.notify_one();
     }
@@ -227,15 +328,31 @@ impl ConnectionState {
         self.cut_off.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Relaxed)
+    pub(crate) fn is_cut_off(&self) -> bool {
+        self.cut_off.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_old(&self) -> bool {
+        self.old_at.is_some_and(|at| Instant::now() >= at)
+    }
+}
+
+/// What a connection runs over: TCP, or a pipe in memory for tests, which works on paused time.
+trait Transport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    /// Makes the end of the connection a reset instead of a close.
+    fn reset(&self);
+}
+
+impl Transport for TcpStream {
+    fn reset(&self) {
+        let _ = socket2::SockRef::from(self).set_linger(Some(Duration::ZERO));
     }
 }
 
 /// A connection's socket, with Kestrel's keep-alive and request-head timeouts and its minimum
 /// response rate.
-struct Socket {
-    stream: TcpStream,
+struct Socket<S: Transport> {
+    stream: S,
     state: Arc<ConnectionState>,
     keep_alive_timeout: Duration,
     request_headers_timeout: Duration,
@@ -252,8 +369,8 @@ struct Socket {
     write_timer: Option<Pin<Box<Sleep>>>,
 }
 
-impl Socket {
-    fn new(stream: TcpStream, state: Arc<ConnectionState>, limits: &HttpLimits) -> Self {
+impl<S: Transport> Socket<S> {
+    fn new(stream: S, state: Arc<ConnectionState>, limits: &HttpLimits) -> Self {
         Self {
             stream,
             state,
@@ -342,7 +459,7 @@ fn poll_until(
     }
 }
 
-impl AsyncRead for Socket {
+impl<S: Transport> AsyncRead for Socket<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -368,7 +485,7 @@ impl AsyncRead for Socket {
     }
 }
 
-impl AsyncWrite for Socket {
+impl<S: Transport> AsyncWrite for Socket<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -395,6 +512,9 @@ impl AsyncWrite for Socket {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // hyper flushes only when it has nothing left to write.
         self.blocked = None;
+        // After a response it waits for the next request without reading again first, so the wait
+        // has to start here.
+        let _ = self.poll_timeout(cx);
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
@@ -427,15 +547,256 @@ impl AsyncWrite for Socket {
     }
 }
 
-impl Drop for Socket {
+impl<S: Transport> Drop for Socket<S> {
     fn drop(&mut self) {
         // An HTTP/1.1 client knows a PDF without its last chunk for a broken one. An HTTP/1.0
         // client takes the close itself for the end, so it gets a reset. Only that client: macOS
         // loses one reset in a few hundred when data is under way, and the client then waits for
         // ever.
-        if self.state.cut_off.load(Ordering::Relaxed) && self.state.unframed.load(Ordering::Relaxed)
-        {
-            let _ = socket2::SockRef::from(&self.stream).set_linger(Some(Duration::ZERO));
+        if self.state.is_cut_off() && self.state.unframed.load(Ordering::Relaxed) {
+            self.stream.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use reports_core::{
+        BoxFuture, ConversionError, ConversionErrorKind, ConvertRequest, Converter, PdfSink,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
+
+    use super::*;
+    use crate::app::{Overrides, Server};
+
+    impl Transport for DuplexStream {
+        fn reset(&self) {}
+    }
+
+    /// Sends half a PDF, and the other half a minute later. HTML that says `busy` is refused.
+    struct SlowConverter;
+
+    impl Converter for SlowConverter {
+        fn convert(
+            &self,
+            request: ConvertRequest,
+            sink: PdfSink,
+            _: CancellationToken,
+        ) -> BoxFuture<'static, Result<u64, ConversionError>> {
+            Box::pin(async move {
+                if request.html == "busy" {
+                    return Err(ConversionError::new(ConversionErrorKind::Busy, "Full."));
+                }
+                let _ = sink.send(Bytes::from_static(b"%PDF-")).await;
+                tokio::time::sleep(Duration::from_mins(1)).await;
+                let _ = sink.send(Bytes::from_static(b"%%EOF")).await;
+                Ok(10)
+            })
+        }
+    }
+
+    fn connections(limits: &[&str]) -> Arc<Connections> {
+        let mut arguments = vec!["--ReportsServer:Authentication:Mode=None".to_owned()];
+        arguments.extend(
+            limits
+                .iter()
+                .map(|limit| format!("--Kestrel:Limits:{limit}")),
+        );
+        let config = crate::load([], arguments).unwrap();
+        let overrides = Overrides {
+            converter: Some(Arc::new(SlowConverter)),
+            metadata: None,
+        };
+        let server = Server::build(&config, false, overrides).unwrap();
+        Connections::new(server.app)
+    }
+
+    const PROBE: &str = "GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    struct Client(DuplexStream);
+
+    impl Client {
+        async fn connect(connections: &Arc<Connections>) -> Self {
+            let (client, server) = duplex(64 * 1024);
+            connections.serve(server);
+            let client = Self(client);
+            client.settle().await;
+            client
+        }
+
+        /// Lets the server's tasks get as far as they can without time passing.
+        async fn settle(&self) {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        async fn send(&mut self, text: &str) {
+            self.0.write_all(text.as_bytes()).await.unwrap();
+            self.settle().await;
+        }
+
+        async fn convert(&mut self, html: &str) {
+            let body = format!(r#"{{"html":"{html}"}}"#);
+            self.send(&format!(
+                "POST /convert HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+        }
+
+        /// Everything up to and including `end`.
+        async fn until(&mut self, end: &str) -> String {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(end.as_bytes()) {
+                let byte = self.0.read_u8().await;
+                let byte = byte.unwrap_or_else(|_| {
+                    panic!("only {:?} arrived", String::from_utf8_lossy(&bytes))
+                });
+                bytes.push(byte);
+            }
+            String::from_utf8(bytes).unwrap()
+        }
+
+        /// A liveness probe's response, and whether it says that the connection closes.
+        async fn probe(&mut self) -> bool {
+            self.send(PROBE).await;
+            let response = self.until("}").await;
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            response.contains("\r\nconnection: close\r\n")
+        }
+
+        /// Reads to the end of the connection. Returns the rest of the bytes and the time it took.
+        async fn closed(&mut self) -> (String, Duration) {
+            let started = Instant::now();
+            let mut rest = String::new();
+            self.0.read_to_string(&mut rest).await.unwrap();
+            (rest, started.elapsed())
+        }
+    }
+
+    const NOW: (String, Duration) = (String::new(), Duration::ZERO);
+
+    #[tokio::test(start_paused = true)]
+    async fn clients_that_are_too_slow_are_cut_off() {
+        let connections = connections(&["RequestHeadersTimeout=00:00:20"]);
+        let mut silent = Client::connect(&connections).await;
+        let mut half = Client::connect(&connections).await;
+        half.send("GET / HTT").await;
+        assert_eq!(
+            half.closed().await,
+            (String::new(), Duration::from_secs(20))
+        );
+        // The keep-alive timeout, which starts again after each request.
+        assert_eq!(silent.closed().await.1, Duration::from_secs(110));
+        let mut idle = Client::connect(&connections).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(!idle.probe().await);
+        assert_eq!(idle.closed().await.1, Duration::from_secs(130));
+        // Its request was there before the server first looked.
+        let (client, server) = duplex(1024);
+        let mut early = Client(client);
+        early.0.write_all(PROBE.as_bytes()).await.unwrap();
+        connections.serve(server);
+        early.until("}").await;
+        assert_eq!(early.closed().await.1, Duration::from_secs(130));
+        assert!(connections.open().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_connection_closes_with_its_next_response() {
+        let connections = connections(&[]);
+        for _ in 0..20 {
+            let mut client = Client::connect(&connections).await;
+            tokio::time::advance(Duration::from_millis(23_900)).await;
+            assert!(!client.probe().await, "30 s less a fifth");
+            tokio::time::advance(Duration::from_millis(12_100)).await;
+            assert!(client.probe().await, "30 s and a fifth");
+            assert_eq!(client.closed().await, NOW);
+        }
+        let connections = self::connections(&["MaxConnectionAge=-00:00:00.001"]);
+        let mut client = Client::connect(&connections).await;
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_secs(100)).await;
+            assert!(!client.probe().await);
+        }
+    }
+
+    /// Age never cuts a response short, whether the connection is old before it or gets old during it.
+    #[tokio::test(start_paused = true)]
+    async fn the_pdf_on_an_old_connection_arrives_whole() {
+        let connections = connections(&[]);
+        for old in [false, true] {
+            let mut client = Client::connect(&connections).await;
+            if old {
+                tokio::time::advance(Duration::from_secs(40)).await;
+            }
+            client.convert("x").await;
+            let response = client.until("0\r\n\r\n").await;
+            assert!(response.contains("%PDF-") && response.contains("%%EOF"));
+            assert_eq!(response.contains("connection: close"), old, "{response}");
+            if !old {
+                assert!(client.probe().await, "the next response closes it");
+            }
+            assert_eq!(client.closed().await, NOW);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_sends_the_client_to_another_server() {
+        let connections = connections(&[]);
+        let mut client = Client::connect(&connections).await;
+        client.convert("busy").await;
+        let (response, _) = client.closed().await;
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
+    }
+
+    /// Whatever the others hold their connections for, short of a request under way.
+    #[tokio::test(start_paused = true)]
+    async fn at_the_limit_a_probe_takes_the_place_of_a_waiting_connection() {
+        let connections = connections(&["MaxConcurrentConnections=3"]);
+        let mut busy = Client::connect(&connections).await;
+        busy.convert("x").await;
+        let mut silent = Client::connect(&connections).await;
+        let mut half = Client::connect(&connections).await;
+        half.send("GET / HTT").await;
+
+        let mut probe = Client::connect(&connections).await;
+        assert_eq!(silent.closed().await, NOW);
+        assert!(!probe.probe().await);
+        let mut second = Client::connect(&connections).await;
+        assert_eq!(half.closed().await, NOW);
+        second.convert("x").await;
+        // One that had its request and waits for the next is no different.
+        let mut third = Client::connect(&connections).await;
+        assert_eq!(probe.closed().await, NOW);
+        third.convert("x").await;
+
+        // Nobody is cut off for a newcomer.
+        let mut fourth = Client::connect(&connections).await;
+        assert_eq!(fourth.closed().await, NOW);
+        for client in [&mut busy, &mut second, &mut third] {
+            assert!(client.until("0\r\n\r\n").await.contains("%%EOF"));
+        }
+        assert_eq!(connections.open().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_waits_for_requests_but_not_past_the_deadline() {
+        for (budget, complete) in [(90, true), (10, false)] {
+            let connections = connections(&[]);
+            let mut idle = Client::connect(&connections).await;
+            let mut busy = Client::connect(&connections).await;
+            busy.convert("x").await;
+            let deadline = Instant::now() + Duration::from_secs(budget);
+            let started = Instant::now();
+            let (rest, idle, ()) =
+                tokio::join!(busy.closed(), idle.closed(), connections.close(deadline));
+            assert_eq!(idle, NOW);
+            assert_eq!(rest.0.ends_with("0\r\n\r\n"), complete, "{}", rest.0);
+            assert_eq!(started.elapsed().as_secs(), if complete { 60 } else { 10 });
         }
     }
 }

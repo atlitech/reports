@@ -155,31 +155,13 @@ async fn the_request_span_names_the_tenant() {
     let server = pdf_renderer("%PDF-1.7").await;
     let under = Harness::start(&one_tenant(&server.url()));
     let span = tracing::info_span!("request", atli.reports.tenant = tracing::field::Empty);
-    let mut parts = parts("anonymous", &[]);
-    let lease = tracing::Instrument::instrument(under.gateway.admit(&mut parts), span).await;
-    assert!(lease.is_ok());
+    let (caller, headers) = (identity("anonymous"), headers(&[]));
+    let admitted = under.gateway.admit(&caller, &headers);
+    assert!(
+        tracing::Instrument::instrument(admitted, span)
+            .await
+            .is_ok()
+    );
     let recorded = lock(&under.logs.recorded);
     assert_eq!(recorded.span_fields[crate::TENANT_TAG], "acme");
-}
-
-#[tokio::test]
-async fn a_conversion_without_an_admitted_tenant_is_refused() {
-    let server = pdf_renderer("%PDF-1.7").await;
-    let under = Harness::start(&one_tenant(&server.url()));
-    let request = ConvertRequest {
-        html: "x".into(),
-        options: PdfOptions::default(),
-    };
-    let (sink, _chunks) = mpsc::channel(1);
-    let result = under
-        .gateway
-        .convert(
-            request,
-            http::Extensions::new(),
-            sink,
-            CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(result.unwrap_err().kind, ConversionErrorKind::RenderFailed);
-    assert!(server.requests().is_empty());
 }

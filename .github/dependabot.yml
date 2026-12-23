@@ -33,6 +33,33 @@ updates:
       provisioner-base-images:
         patterns: [ "*" ]
 
+  # The Rust server: its image's base images (rust and ubuntu), pinned as tag@digest, its crates, and its
+  # toolchain. .github/workflows/chrome-headless-shell-bump.yml updates the browser, as in the .NET image.
+  - package-ecosystem: docker
+    directory: /rust
+    schedule:
+      interval: daily
+    groups:
+      rust-server-base-images:
+        patterns: [ "*" ]
+    ignore:
+      # Another Ubuntu release brings other fonts and libraries, which can change every PDF.
+      - dependency-name: ubuntu
+        update-types: [ "version-update:semver-major", "version-update:semver-minor" ]
+
+  - package-ecosystem: cargo
+    directory: /rust
+    schedule:
+      interval: weekly
+    groups:
+      crates:
+        update-types: [ "minor", "patch" ]
+
+  - package-ecosystem: rust-toolchain
+    directory: /rust
+    schedule:
+      interval: weekly
+
   # The root solution includes application, examples, tests, and .config/dotnet-tools.json.
   - package-ecosystem: nuget
     directory: /

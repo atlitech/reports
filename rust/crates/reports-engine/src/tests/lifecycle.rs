@@ -33,7 +33,7 @@ async fn launch(fake: &FakeBrowser) -> Result<BrowserProcess, EngineError> {
         executable_path: Some(fake.path()),
         ..BrowserOptions::default()
     };
-    BrowserProcess::launch(&options, true, &CancellationToken::new()).await
+    BrowserProcess::launch(&options, None, true, &CancellationToken::new()).await
 }
 
 fn no_usable_sandbox() -> FakeBrowser {
@@ -197,7 +197,7 @@ async fn an_executable_that_is_missing_or_not_executable_is_reported() {
         executable_path: Some(file.clone()),
         ..BrowserOptions::default()
     };
-    let error = BrowserProcess::launch(&options, false, &CancellationToken::new())
+    let error = BrowserProcess::launch(&options, None, false, &CancellationToken::new())
         .await
         .unwrap_err();
     assert_eq!(
@@ -429,6 +429,7 @@ async fn shutdown_drains_running_conversions() {
                 TimeSpan::from_millis(200)
             };
             options.network.mode = NetworkMode::Unrestricted;
+            options.concurrency.max_concurrent_conversions = 2;
         });
         let conversion = engine.convert("<p>x</p>", PdfOptions::default());
         let shutdown = async {
@@ -515,4 +516,55 @@ async fn an_unused_browser_is_closed_when_idle() {
     engine.pdf("<p>x</p>").await;
     assert_eq!(engine.browsers().launches(), 2);
     engine.shutdown().await;
+}
+
+#[test]
+fn only_old_profiles_that_nobody_uses_are_left_over() {
+    use crate::browser::delete_profiles_except;
+
+    let directory = tempfile::Builder::new()
+        .prefix("rustexp-engine-")
+        .tempdir()
+        .unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    for name in [
+        "atli-reports-old",
+        "atli-reports-used",
+        "atli-reports-new",
+        "other",
+    ] {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("Local State"), "{}").unwrap();
+        if name != "atli-reports-new" {
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    let file = directory.path().join("atli-reports-file");
+    std::fs::write(&file, "").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    delete_profiles_except(directory.path(), |name| name == "atli-reports-used");
+    let mut left: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "atli-reports-file",
+            "atli-reports-new",
+            "atli-reports-used",
+            "other"
+        ]
+    );
 }

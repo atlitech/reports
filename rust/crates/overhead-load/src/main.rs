@@ -4,7 +4,9 @@
 mod delay;
 mod http;
 mod load;
+mod pod;
 mod processes;
+mod speed;
 
 use processes::{Memory, Stat, Tree};
 use serde_json::{Value, json};
@@ -24,10 +26,14 @@ const USAGE: &str = "usage: overhead-load COMMAND [--name value]...
   run     Load a server, and measure it when --processes 1 (needs --pid container:<server>).
           --url --body FILE --concurrency N --warmup S --duration S
           [--ready PATH] [--expect-bytes N] [--settle S] [--processes 1]
+  pod     One pod's life: ready, its first PDF, then load (needs --pid host, and the server started with
+          --network container:<this one> after the first line of output).
+          --body FILE --concurrency N --warmup S --duration S
   sample  Print CPU time and memory of the server and its browser (needs --pid container:<server>).
   probe   Print when each path first answers 200 (needs --network container:<namespace>).
           --port N --paths /a,/b --timeout S
   burn    Use one CPU for a wall-clock time. --seconds S
+  speed   Print whether a mostly idle CPU is slower than a busy one. --seconds S
   delay   Serve a fixed body after a fixed delay. --port N --delay-ms N --bytes N";
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -40,9 +46,11 @@ fn main() -> Result<(), Failure> {
     let options = Options::parse(rest)?;
     match command.as_str() {
         "run" => println!("{}", run(&options)?),
+        "pod" => pod(&options)?,
         "sample" => println!("{}", describe(&Tree::read()?)),
         "probe" => probe(&options)?,
         "burn" => burn(Duration::from_secs_f64(options.get("seconds")?)),
+        "speed" => println!("{}", speed::check(options.seconds("seconds")?)?),
         "delay" => {
             let listener = TcpListener::bind(("0.0.0.0", options.get("port")?))?;
             let wait = Duration::from_millis(options.get("delay-ms")?);
@@ -143,6 +151,25 @@ fn run(options: &Options) -> Result<Value, Failure> {
         "loaded": loaded,
         "settled": describe(&settled),
     }))
+}
+
+fn pod(options: &Options) -> Result<(), Failure> {
+    let target = http::Target::parse("http://127.0.0.1:8080/convert").ok_or(USAGE)?;
+    let body = std::fs::read(options.get::<String>("body")?)?;
+    let plan = load::Plan {
+        request: http::request(&target, &body),
+        target,
+        expected_bytes: None,
+        concurrency: options.get("concurrency")?,
+    };
+    println!("{}", json!({ "event": "waiting" }));
+    let life = pod::live(
+        plan,
+        options.seconds("warmup")?,
+        options.seconds("duration")?,
+    )?;
+    println!("{life}");
+    Ok(())
 }
 
 fn describe(tree: &Tree) -> Value {

@@ -1,7 +1,7 @@
 """Which bodies are conversion requests, and the 400, 413, and 415 of those that are not."""
 
 from . import pdf
-from .case import NOT_A_REQUEST, Case, deviates
+from .case import NOT_A_REQUEST, Case, deviates, either
 from .server import encode, json_headers
 
 HTML = '"html":"<title>ok</title>"'
@@ -209,12 +209,19 @@ class ContentTypeTests(Case):
                 self.assert_converted(response)
                 self.assertEqual(pdf.Pdf(response.body).title, "é" if encoding else "e")
 
-    @deviates("unknown charsets")
-    def test_an_unusable_charset_is_a_server_error(self):
-        for charset in ("bogus", "utf-7", '"utf-8"'):
+    def assert_server_error(self, response):
+        self.assert_problem(response, 500, "RenderFailed", "Internal Server Error")
+
+    def test_unknown_and_quoted_charsets(self):
+        for charset, assertion in (
+            ("bogus", self.assert_unsupported), ("utf-7", self.assert_unsupported), ('"utf-8"', self.assert_converted),
+        ):
             with self.subTest(charset):
-                response = self.server.post("{%s}" % HTML, content_type=f"application/json; charset={charset}")
-                self.assert_problem(response, 500, "RenderFailed", "Internal Server Error")
+                expected = either(
+                    rust=assertion, dotnet=self.assert_server_error,
+                    because="An unknown charset is the client's mistake, and a quoted one is none.",
+                )
+                expected(self.server.post("{%s}" % HTML, content_type=f"application/json; charset={charset}"))
 
     def test_utf_16_without_a_charset(self):
         response = self.server.post("{%s}".encode("utf-16-le"))

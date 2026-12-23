@@ -56,6 +56,13 @@ impl Message {
         self
     }
 
+    /// A parameter that is an object, as JSON.
+    pub(crate) fn object(mut self, name: &'static str, json: &'static str) -> Self {
+        self.name(name);
+        self.raw(json);
+        self
+    }
+
     pub(crate) fn int(mut self, name: &'static str, value: i32) -> Self {
         self.name(name);
         self.raw(&value.to_string());
@@ -83,8 +90,9 @@ impl Message {
     /// The finished JSON.
     pub(super) fn finish(mut self) -> Result<Vec<u8>, EngineError> {
         if let Some(name) = self.invalid {
-            return Err(EngineError::Unexpected(format!(
-                "DevTools parameter '{name}' is not a finite number."
+            // Only a conversion's options are such numbers.
+            return Err(EngineError::InvalidOptions(format!(
+                "'{name}' is not a finite number."
             )));
         }
         self.raw("}}");
@@ -144,13 +152,14 @@ mod tests {
             .number("scale", 1.0)
             .number("width", 8.27)
             .base64("body", &[0xFB, 0xFF, 0xFF])
+            .object("bounds", r#"{"a":1}"#)
             .finish()
             .unwrap();
         assert_eq!(
             String::from_utf8(written).unwrap(),
             "{\"id\":7,\"method\":\"Test.method\",\"sessionId\":\"s-1\",\"params\":{\
              \"html\":\"<p class=\\\"a\\\">é\\\\ \u{2028}\\u0001\\n</p>\",\
-             \"flag\":true,\"size\":-3,\"scale\":1,\"width\":8.27,\"body\":\"+///\"}}"
+             \"flag\":true,\"size\":-3,\"scale\":1,\"width\":8.27,\"body\":\"+///\",\"bounds\":{\"a\":1}}}"
         );
         assert_eq!(
             String::from_utf8(message(None).finish().unwrap()).unwrap(),
@@ -160,6 +169,10 @@ mod tests {
 
     #[test]
     fn a_number_json_cannot_hold_is_an_error() {
-        assert!(message(None).number("scale", f64::NAN).finish().is_err());
+        let error = message(None).number("scale", f64::NAN).finish();
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "'scale' is not a finite number."
+        );
     }
 }

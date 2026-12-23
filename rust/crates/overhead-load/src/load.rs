@@ -83,8 +83,13 @@ fn milliseconds(duration: Duration) -> f64 {
 
 /// Runs the loop until `duration` has passed, then waits for the requests in flight.
 pub(crate) fn run(plan: &Arc<Plan>, duration: Duration) -> Phase {
-    let barrier = Arc::new(Barrier::new(plan.concurrency + 1));
-    let workers: Vec<_> = (0..plan.concurrency)
+    run_with(plan, plan.concurrency, duration)
+}
+
+/// The same with another number of clients than the plan's.
+pub(crate) fn run_with(plan: &Arc<Plan>, concurrency: usize, duration: Duration) -> Phase {
+    let barrier = Arc::new(Barrier::new(concurrency + 1));
+    let workers: Vec<_> = (0..concurrency)
         .map(|_| {
             let (plan, barrier) = (Arc::clone(plan), Arc::clone(&barrier));
             thread::spawn(move || {

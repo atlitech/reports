@@ -21,30 +21,23 @@ import argparse
 import contextlib
 import csv
 import datetime
-import fcntl
 import hashlib
 import json
 import os
-import pathlib
 import platform
 import re
 import shutil
 import statistics
 import subprocess
 import sys
-import tarfile
-import tempfile
 import time
-import zlib
 
 import results
+from containers import (
+    BENCH, FIXTURES, REPOSITORY, RUST, SECCOMP, WORK, cpu_model, docker, docker_cpus, exclusive, execute, extract_tools,
+    image_id, image_urls, inspect, layer_sizes, layers, remove, request_body, settings, unix_time,
+)
 
-BENCH = pathlib.Path(__file__).resolve().parent
-RUST = BENCH.parent
-REPOSITORY = RUST.parent
-WORK = BENCH / "work"
-FIXTURES = REPOSITORY / "benchmarks" / "fixtures"
-SECCOMP = REPOSITORY / "deploy" / "seccomp" / "chromium.json"
 DRIVER = WORK / "driver" / "Atli.Reports.Benchmarks.Load.dll"
 
 PREFIX = "rustexp-bench"
@@ -197,16 +190,6 @@ def pinned(entrypoint, cpus):
     return entrypoint[0], ["--", "taskset", "-c", cpus, *entrypoint[2:]]
 
 
-def image_urls(html):
-    """The lengths of the data: image URLs that Chromium repeats in its network events."""
-    return [len(url) for url in re.findall(r"""data:image/[^"')\s]+""", html)]
-
-
-def unix_time(text):
-    """Docker's timestamps have nanoseconds, which datetime does not take."""
-    return datetime.datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", text)).timestamp()
-
-
 def overhead_defect(record, concurrency, generator_cpus):
     """Why a run of suite B measured something other than the server, if it did."""
     measured, wall = record["measured"], record["measured"]["wall_s"]
@@ -260,54 +243,6 @@ def read_trace(text):
 # --- Docker and the host --------------------------------------------------------------------------
 
 
-def execute(command, timeout=600, **options):
-    done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, **options)
-    if done.returncode:
-        raise RuntimeError(
-            f"{' '.join(map(str, command))[:300]}\nexit code {done.returncode}\n"
-            f"{done.stdout[-1500:]}{done.stderr[-4000:]}"
-        )
-    return done.stdout
-
-
-def docker(*arguments, **options):
-    return execute(["docker", *map(str, arguments)], **options)
-
-
-def docker_cpus():
-    return int(docker("info", "--format", "{{.NCPU}}"))
-
-
-def cpu_model():
-    """Which processor this is. Cloud machines of one kind have different ones."""
-    try:
-        if sys.platform == "darwin":
-            return execute(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
-        fields = dict(re.findall(r"^(.+?)\s*:\s*(.+)$", execute(["lscpu"]), re.MULTILINE))
-        return f"{fields.get('Vendor ID', '')} {fields.get('Model name', '?')}".strip()
-    except (OSError, RuntimeError):
-        return "unknown processor"
-
-
-def remove(*names):
-    subprocess.run(["docker", "rm", "--force", "--volumes", *names], capture_output=True, check=False)
-
-
-def inspect(kind, name, template):
-    return json.loads(docker(kind, "inspect", "--format", "{{json " + template + "}}", name))
-
-
-def image_id(image):
-    try:
-        return inspect("image", image, ".Id")
-    except RuntimeError:
-        sys.exit(f"The image {image} does not exist. Build it, or leave its variant out with --variants.")
-
-
-def settings(values):
-    return [part for name, value in values.items() for part in ("--env", f"{name}={value}")]
-
-
 def start_server(image, *options, entrypoint=(), command=()):
     docker(
         "run", "--detach", "--name", f"{PREFIX}-server", "--security-opt", f"seccomp={SECCOMP}",
@@ -339,22 +274,6 @@ def generate_load(url, body, concurrency, *options, cpus=None, ready=True, timeo
     return json.loads(output)
 
 
-def request_body(fixture):
-    """The request of benchmarks/Atli.Reports.Benchmarks.Load, escaped as most JSON writers do."""
-    path = WORK / "bodies" / f"{fixture}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    options = {
-        "paperSize": "a4",
-        "margins": {"top": 0.4, "bottom": 0.4, "left": 0.4, "right": 0.4},
-        "printBackground": True,
-    }
-    if fixture == "chart":
-        options |= {"waitForSignal": "reportReady", "waitTimeoutSeconds": 20}
-    html = (FIXTURES / f"{fixture}.html").read_text()
-    path.write_text(json.dumps({"html": html, "options": options}, ensure_ascii=False))
-    return path
-
-
 def environment(images):
     info = json.loads(docker("info", "--format", "{{json .}}"))
     head = execute(["git", "-C", REPOSITORY, "rev-parse", "--short", "HEAD"]).strip()
@@ -373,18 +292,6 @@ def environment(images):
         "images": {name: image_id(image) for name, image in images.items()},
         "load_before": os.getloadavg(),
     }
-
-
-@contextlib.contextmanager
-def exclusive():
-    """Two timed suites at once would measure each other."""
-    WORK.mkdir(exist_ok=True)
-    with (WORK / "lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            sys.exit("Another suite is running.")
-        yield
 
 
 class Store:
@@ -765,31 +672,11 @@ def memory_run(image, extra, load, settle):
 
 
 def image_sizes(images):
-    layers = {image: inspect("image", image, ".RootFS.Layers") for image in set(images.values())}
-    shared = set.intersection(*map(set, layers.values())) if len(layers) > 1 else set()
+    digests = {image: layers(image) for image in set(images.values())}
+    shared = set.intersection(*map(set, digests.values())) if len(digests) > 1 else set()
     sizes = {}
-    for image, ids in layers.items():
-        own = {layer.removeprefix("sha256:") for layer in ids if layer not in shared}
-        known, found = {layer.removeprefix("sha256:") for layer in ids}, {}
-        with subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE) as save:
-            with tarfile.open(fileobj=save.stdout, mode="r|", bufsize=1 << 20) as archive:
-                for member in archive:
-                    digest = pathlib.PurePosixPath(member.name).name
-                    if not member.isfile() or digest in known - own:
-                        continue
-                    stream = archive.extractfile(member)
-                    if digest in own:
-                        found[digest] = measure_layer(stream)
-                        continue
-                    # Docker with containerd's store saves layers as they were pulled, compressed and
-                    # named after that; the image lists them by the digest of their contents.
-                    with tempfile.TemporaryFile() as layer:
-                        digest = unpack_layer(stream, layer)
-                        if digest in own:
-                            layer.seek(0)
-                            found[digest] = measure_layer(layer)
-        if own != set(found):
-            raise RuntimeError(f"docker save {image} did not hold the layers {own - set(found)}")
+    for image, own in digests.items():
+        found = layer_sizes(image, set(own) - shared)
         app = docker("run", "--rm", "--entrypoint", "sh", image, "-c", "cd /app && find . -type f -printf '%s %p\\n'")
         files = {line.split(" ", 1)[1]: int(line.split(" ", 1)[0]) for line in app.splitlines()}
         sizes[image] = {
@@ -802,29 +689,6 @@ def image_sizes(images):
             "largest_file_bytes": max(files.values()),
         }
     return {variant: sizes[image] for variant, image in images.items()}
-
-
-def unpack_layer(stream, target):
-    """Writes a possibly gzipped file to `target` uncompressed and returns the SHA-256 of that."""
-    chunk = stream.read(1 << 20)
-    unpacker = zlib.decompressobj(31) if chunk[:2] == b"\x1f\x8b" else None
-    digest = hashlib.sha256()
-    while chunk:
-        data = unpacker.decompress(chunk) if unpacker else chunk
-        digest.update(data)
-        target.write(data)
-        chunk = stream.read(1 << 20)
-    return digest.hexdigest()
-
-
-def measure_layer(stream):
-    """The size of a layer's tar, and of the same tar as a registry would store it (gzip, level 6)."""
-    packer = zlib.compressobj(6, zlib.DEFLATED, 31)
-    size = packed = 0
-    while chunk := stream.read(1 << 20):
-        size += len(chunk)
-        packed += len(packer.compress(chunk))
-    return size, packed + len(packer.flush())
 
 
 def footprint_row(record):
@@ -1092,12 +956,7 @@ def without_audit(dockerfile):
 
 def prepare(options):
     """The stub outside its image, where the suites mount it from, and the load driver."""
-    (WORK / "bin").mkdir(parents=True, exist_ok=True)
-    container = docker("create", TOOLS).strip()
-    try:
-        docker("cp", "--quiet", f"{container}:/tools/.", WORK / "bin")
-    finally:
-        remove(container)
+    extract_tools(TOOLS)
     execute(["dotnet", "build", REPOSITORY / "benchmarks/Atli.Reports.Benchmarks.Load", "--configuration", "Release",
              "--nologo", "--verbosity", "quiet", "-p:NuGetAudit=false", "--output", DRIVER.parent], cwd=REPOSITORY)
     layers = {name: inspect("image", image, ".RootFS.Layers") for name, image in chosen_images(options).items()}
@@ -1143,10 +1002,14 @@ def validate(options):
 
 
 def trace(options):
-    """Records what each variant sends its browser, with Chrome and with the stub, and compares."""
+    """Records what each variant sends its browser, with Chrome and with the stub, and compares.
+
+    With `--variants rust` it says whether the stub still does what Chrome does for the Rust server.
+    """
     images = chosen_images(options)
     fixtures = ("invoice", "chart", "long-table", "assets")
-    chrome = inspect("image", IMAGES["atli"], ".Config.Env")
+    extract_tools(TOOLS)
+    chrome = inspect("image", next(iter(images.values())), ".Config.Env")
     chrome = next(value.split("=", 1)[1] for value in chrome if value.startswith("ReportsEngine__Browser__ExecutablePath="))
     logs = WORK / "traces"
     logs.mkdir(parents=True, exist_ok=True)

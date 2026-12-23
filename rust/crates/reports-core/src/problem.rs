@@ -1,15 +1,14 @@
 //! RFC 9457 problem details, in the shape the .NET server writes them.
 
 use bytes::Bytes;
-use http::{HeaderValue, Response, StatusCode, header};
+use http::{HeaderName, HeaderValue, Response, StatusCode, header};
 use serde_json::{Map, Value};
 
 use crate::{ConversionError, ConversionErrorKind};
 
 pub const CLIENT_CLOSED_REQUEST: u16 = 499;
 
-/// The request's trace ID in W3C `traceparent` form. The server's outermost middleware puts it in
-/// the request's extensions, and every problem repeats it as `traceId`.
+/// The request's trace ID in W3C `traceparent` form, which every problem repeats as `traceId`.
 #[derive(Debug, Clone)]
 pub struct TraceId(pub String);
 
@@ -104,16 +103,16 @@ fn default_detail(status: u16) -> Option<&'static str> {
     }
 }
 
-/// A problem response under construction. Unset members get the values the .NET server's
-/// `ConversionProblems.Customize` gives them.
+/// Why a request failed, as the client will read it. Unset members get the values the .NET server's
+/// `ConversionProblems.Customize` gives them. The trace ID joins at the HTTP edge.
 #[derive(Debug, Clone)]
 pub struct Problem {
-    status: u16,
-    title: Option<String>,
+    pub status: u16,
+    title: Option<&'static str>,
     detail: Option<String>,
     kind: Option<ConversionErrorKind>,
-    retry_after: Option<u32>,
     errors: Option<Value>,
+    headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl Problem {
@@ -123,14 +122,14 @@ impl Problem {
             title: None,
             detail: None,
             kind: None,
-            retry_after: None,
             errors: None,
+            headers: Vec::new(),
         }
     }
 
     #[must_use]
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
+    pub const fn title(mut self, title: &'static str) -> Self {
+        self.title = Some(title);
         self
     }
 
@@ -147,8 +146,14 @@ impl Problem {
     }
 
     #[must_use]
-    pub const fn retry_after(mut self, seconds: u32) -> Self {
-        self.retry_after = Some(seconds);
+    pub fn retry_after(self, seconds: u32) -> Self {
+        self.header(header::RETRY_AFTER, seconds.into())
+    }
+
+    /// A header of the response.
+    #[must_use]
+    pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
         self
     }
 
@@ -159,8 +164,14 @@ impl Problem {
         self
     }
 
-    pub fn into_response(self, trace: Option<&TraceId>) -> Response<Bytes> {
+    /// A canceled request gets no body: its client is gone.
+    pub fn into_response(self, trace: &TraceId) -> Response<Bytes> {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if self.status == CLIENT_CLOSED_REQUEST {
+            let mut response = Response::new(Bytes::new());
+            *response.status_mut() = status;
+            return response;
+        }
         let mut body = Map::new();
         if let Some(uri) = type_for(self.status) {
             body.insert("type".into(), uri.into());
@@ -168,7 +179,7 @@ impl Problem {
         let title = self.title.or_else(|| {
             status
                 .canonical_reason()
-                .map(|r| reason_phrase(self.status, r).to_owned())
+                .map(|r| reason_phrase(self.status, r))
         });
         if let Some(title) = title {
             body.insert("title".into(), title.into());
@@ -185,21 +196,15 @@ impl Problem {
         }
         let kind = self.kind.unwrap_or_else(|| kind_for_status(self.status));
         body.insert("kind".into(), kind.as_str().into());
-        if let Some(TraceId(id)) = trace {
-            body.insert("traceId".into(), id.as_str().into());
-        }
+        body.insert("traceId".into(), trace.0.as_str().into());
 
         let mut response = Response::new(Bytes::from(Value::Object(body).to_string()));
         *response.status_mut() = status;
+        response.headers_mut().extend(self.headers);
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if let Some(seconds) = self.retry_after {
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, seconds.into());
-        }
         response
     }
 }
@@ -213,28 +218,26 @@ fn reason_phrase(status: u16, canonical: &'static str) -> &'static str {
     }
 }
 
-/// The response for a failed conversion. A canceled one has no body: the client is gone.
-pub fn conversion_problem(error: &ConversionError, trace: Option<&TraceId>) -> Response<Bytes> {
-    let status = status_for(error.kind);
-    if error.kind == ConversionErrorKind::Canceled {
-        let mut response = Response::new(Bytes::new());
-        *response.status_mut() =
-            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        return response;
+impl From<&ConversionError> for Problem {
+    fn from(error: &ConversionError) -> Self {
+        let problem = Self::new(status_for(error.kind))
+            .title(title_for(error.kind))
+            .detail(&*error.message)
+            .kind(error.kind);
+        match error.retry_after.or(retry_after_for(error.kind)) {
+            Some(seconds) => problem.retry_after(seconds),
+            None => problem,
+        }
     }
-    let mut problem = Problem::new(status)
-        .title(title_for(error.kind))
-        .detail(error.message.clone())
-        .kind(error.kind);
-    if let Some(seconds) = error.retry_after.or(retry_after_for(error.kind)) {
-        problem = problem.retry_after(seconds);
-    }
-    problem.into_response(trace)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn respond(problem: impl Into<Problem>) -> Response<Bytes> {
+        problem.into().into_response(&TraceId("00-a-b-00".into()))
+    }
 
     fn json(response: &Response<Bytes>) -> Value {
         serde_json::from_slice(response.body()).unwrap()
@@ -243,7 +246,7 @@ mod tests {
     #[test]
     fn a_busy_error_matches_the_dotnet_problem() {
         let error = ConversionError::new(ConversionErrorKind::Busy, "Full.");
-        let response = conversion_problem(&error, Some(&TraceId("00-a-b-00".into())));
+        let response = respond(&error);
         assert_eq!(response.status(), 503);
         assert_eq!(response.headers()["retry-after"], "1");
         assert_eq!(
@@ -262,18 +265,18 @@ mod tests {
 
     #[test]
     fn a_bare_status_gets_the_kind_the_client_infers() {
-        let body = json(&Problem::new(404).into_response(None));
+        let body = json(&respond(Problem::new(404)));
         assert_eq!(body["kind"], "InvalidRequest");
         assert_eq!(body["title"], "Not Found");
         assert!(body.get("detail").is_none());
-        let body = json(&Problem::new(413).into_response(None));
+        let body = json(&respond(Problem::new(413)));
         assert_eq!(body["title"], "Content Too Large");
     }
 
     #[test]
     fn a_canceled_conversion_has_no_body() {
         let error = ConversionError::new(ConversionErrorKind::Canceled, "gone");
-        let response = conversion_problem(&error, None);
+        let response = respond(&error);
         assert_eq!(response.status().as_u16(), 499);
         assert!(response.body().is_empty());
     }

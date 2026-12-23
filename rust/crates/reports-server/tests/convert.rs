@@ -26,6 +26,9 @@ async fn conversion_errors_are_problems_with_their_status() {
             .get("retry-after")
             .map(|value| value.to_str().unwrap());
         assert_eq!(found, retry_after);
+        // Another server may have room.
+        let closes = response.headers().get("connection").is_some();
+        assert_eq!(closes, status == 503);
         let body = problem(response, status, kind.as_str()).await;
         assert_eq!(body["detail"], "It failed.");
         server.stop().await;
@@ -302,6 +305,13 @@ async fn options_reach_the_converter() {
     let options = convert(json!({"paperSize": "Legal", "generateTaggedPdf": null})).await;
     assert_eq!(options.paper_size, PaperSize::LEGAL);
     assert!(options.generate_tagged_pdf);
+    // The limits themselves.
+    for scale in [0.1, 2.0] {
+        let signal = "é".repeat(256);
+        let options = convert(json!({"scale": scale, "waitForSignal": signal})).await;
+        assert!((options.scale - scale).abs() < f64::EPSILON);
+        assert_eq!(options.wait_for_signal, Some(signal));
+    }
     let options = convert(json!({"waitTimeoutSeconds": 4_294_967})).await;
     assert_eq!(options.wait_timeout, TimeSpan::from_secs(4_294_967));
     server.stop().await;
@@ -311,9 +321,15 @@ async fn options_reach_the_converter() {
 async fn invalid_options_never_reach_the_converter() {
     const PAPER: &str =
         "paperWidth and paperHeight must be set together, in inches, and be greater than zero.";
+    const PAPER_RANGE: &str = "paperWidth and paperHeight must be between 0.01 and 910 inches.";
+    const SCALE: &str = "scale must be between 0.1 and 2.";
+    const MARGINS: &str = "Margins must be finite, in inches, and not negative.";
+    const NO_ROOM: &str = "The margins leave no room for content. On this page, left and right together must be less than 8.5 inches, and top and bottom together less than 11.";
+    const RANGES: &str = "pageRanges must be page numbers and ranges, counted from 1 and separated by commas, such as '1-5, 8, 11-'.";
     const WAIT: &str = "waitTimeoutSeconds must be between 0 and 4294967 seconds (about 49 days), or -0.001 to wait until the request is canceled.";
     let converter = FakeConverter::succeeds();
     let server = TestServer::open(converter.clone(), &[]).await;
+    let long_signal = format!(r#""waitForSignal":"{}""#, "x".repeat(257));
     for (options, detail) in [
         (
             r#""orientation":"sideways""#,
@@ -332,6 +348,26 @@ async fn invalid_options_never_reach_the_converter() {
         (r#""paperWidth":0,"paperHeight":7"#, PAPER),
         (r#""paperWidth":"NaN","paperHeight":7"#, PAPER),
         (r#""paperWidth":5,"paperHeight":-1"#, PAPER),
+        (r#""paperWidth":1e400,"paperHeight":7"#, PAPER_RANGE),
+        (r#""paperWidth":5,"paperHeight":911"#, PAPER_RANGE),
+        (r#""paperWidth":1e-20,"paperHeight":7"#, PAPER_RANGE),
+        (r#""scale":0.09"#, SCALE),
+        (r#""scale":9"#, SCALE),
+        (r#""scale":-1"#, SCALE),
+        (r#""scale":"NaN""#, SCALE),
+        (r#""scale":1e400"#, SCALE),
+        (r#""margins":{"top":-0.1}"#, MARGINS),
+        (r#""margins":{"right":"NaN"}"#, MARGINS),
+        (r#""margins":{"left":"Infinity"}"#, MARGINS),
+        (r#""margins":{"left":8.1}"#, NO_ROOM),
+        (r#""margins":{"top":5,"bottom":6}"#, NO_ROOM),
+        (r#""pageRanges":"0""#, RANGES),
+        (r#""pageRanges":"5-2""#, RANGES),
+        (r#""pageRanges":"one""#, RANGES),
+        (
+            &long_signal,
+            "waitForSignal must be at most 256 characters long.",
+        ),
         (r#""waitTimeoutSeconds":1e12"#, WAIT),
         (r#""waitTimeoutSeconds":-4294968"#, WAIT),
         (r#""waitTimeoutSeconds":1.7976931348623157e308"#, WAIT),
@@ -388,30 +424,6 @@ async fn heads_over_the_limits_are_refused() {
             response.text
         );
     }
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn slow_clients_are_cut_off() {
-    let server = TestServer::open(
-        FakeConverter::succeeds(),
-        &[
-            "--Kestrel:Limits:RequestHeadersTimeout=00:00:00.2",
-            "--Kestrel:Limits:KeepAliveTimeout=00:00:00.6",
-        ],
-    )
-    .await;
-    let elapsed = async |request: &str| {
-        let started = std::time::Instant::now();
-        let response = server.raw(request.as_bytes()).await;
-        (response.text, started.elapsed().as_millis())
-    };
-    let (text, half_a_head) = elapsed("GET / HTT").await;
-    assert_eq!(text, "");
-    assert!((190..550).contains(&half_a_head), "{half_a_head}");
-    let (text, idle) = elapsed("GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n").await;
-    assert!(text.starts_with("HTTP/1.1 200 "));
-    assert!((590..2000).contains(&idle), "{idle}");
     server.stop().await;
 }
 

@@ -1,7 +1,7 @@
 //! What happens to every request before its endpoint: Kestrel's limits on the head, host names,
 //! ASP.NET Core's reading of paths, and routing.
 
-use std::{borrow::Cow, convert::Infallible, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
 use axum::{
     Router,
@@ -10,16 +10,16 @@ use axum::{
     response::Response,
     routing::any,
 };
-use http::{HeaderValue, Method, StatusCode, Uri, header, request::Parts, uri::PathAndQuery};
+use http::{HeaderValue, Method, StatusCode, Uri, header, uri::PathAndQuery};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reports_core::problem::Problem;
 use tower_service::Service as _;
 
 use crate::{
-    app::App,
+    app::{App, Backend},
     connection::ConnectionState,
     convert, health, problems,
-    security::{Denied, Permission},
+    security::Permission,
 };
 
 const CONVERT: &str = "/convert";
@@ -43,21 +43,16 @@ impl HttpService {
             .route(LIVE, any(async || health::live()))
             .route(
                 READY,
-                any(async |State(app): State<Arc<App>>| health::ready(&app.health, false).await),
+                any(async |State(app): State<Arc<App>>| health::ready(&app, false).await),
             )
             .route(DETAILS, any(details))
             .route("/openapi/{file}", any(openapi));
-        if app
-            .gateway
-            .as_ref()
-            .is_some_and(|gateway| gateway.has_tenant_endpoints())
-        {
+        if app.backend.has_tenant_endpoints() {
             router = router.route("/tenants/{tenant}", any(delete_tenant));
         }
         let router = router
             .fallback(async |request: Request| {
-                let trace = problems::trace_id(request.extensions(), request.headers());
-                problems::respond(Problem::new(404), &trace)
+                problems::respond(Problem::new(404), &request.into_parts().0)
             })
             .with_state(Arc::clone(&app));
         Self { app, router }
@@ -67,30 +62,40 @@ impl HttpService {
         &self,
         request: Request<hyper::body::Incoming>,
         connection: Arc<ConnectionState>,
-    ) -> impl Future<Output = Result<Response, Infallible>> + Send + use<> {
+    ) -> impl Future<Output = Response> + Send + use<> {
         let app = Arc::clone(&self.app);
         let mut router = self.router.clone();
         async move {
             connection.request_started(&request);
-            if let Some(refusal) = app.refuse_head(&request) {
-                connection.request_finished();
-                return Ok(refusal);
-            }
-            let mut request = request.map(Body::new);
-            canonicalize(&mut request);
-            // A streaming response finishes the request itself.
-            let finished = Arc::clone(&connection);
-            request.extensions_mut().insert(connection);
-            let response = match &app.telemetry {
-                None => router.call(request).await,
-                Some(telemetry) => {
-                    telemetry
-                        .observe(request, |request| router.call(request))
-                        .await
-                }
+            let mut response = if let Some(refusal) = app.refuse_head(&request) {
+                refusal
+            } else {
+                let mut request = request.map(Body::new);
+                canonicalize(&mut request);
+                request.extensions_mut().insert(Arc::clone(&connection));
+                let Ok(response) = match &app.telemetry {
+                    None => router.call(request).await,
+                    Some(telemetry) => {
+                        telemetry
+                            .observe(request, |request| router.call(request))
+                            .await
+                    }
+                };
+                response
             };
-            if !finished.is_streaming() {
-                finished.request_finished();
+            // A streaming response finishes the request itself.
+            if !connection.is_streaming() {
+                connection.request_finished();
+            }
+            // A new connection may reach another server: one with room, or one that stays.
+            let refused = matches!(
+                response.status(),
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            );
+            if refused || connection.is_old() || app.is_draining() {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
             }
             response
         }
@@ -137,29 +142,6 @@ impl App {
         }
         None
     }
-
-    pub(crate) fn denied(&self, denied: &Denied, parts: &Parts) -> Response {
-        let trace = problems::trace_id(&parts.extensions, &parts.headers);
-        match denied {
-            Denied::Forbidden(_) => problems::respond(Problem::new(403), &trace),
-            Denied::Unauthorized => {
-                let mut response = problems::respond(Problem::new(401), &trace);
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, self.security.challenge());
-                response
-            }
-        }
-    }
-
-    pub(crate) fn method_not_allowed(parts: &Parts, allowed: &'static str) -> Response {
-        let trace = problems::trace_id(&parts.extensions, &parts.headers);
-        let mut response = problems::respond(Problem::new(405), &trace);
-        response
-            .headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static(allowed));
-        response
-    }
 }
 
 fn valid_host(host: &HeaderValue) -> bool {
@@ -185,8 +167,8 @@ async fn details(State(app): State<Arc<App>>, request: Request) -> Response {
         .authorize(&parts.headers, Permission::Diagnostics)
         .await
     {
-        Ok(_) => health::ready(&app.health, true).await,
-        Err(denied) => app.denied(&denied, &parts),
+        Ok(_) => health::ready(&app, true).await,
+        Err(denied) => problems::respond(app.security.problem(&denied), &parts),
     }
 }
 
@@ -198,18 +180,17 @@ async fn openapi(
     let (parts, _) = request.into_parts();
     let Some(name) = strip_suffix_ignore_case(&file, ".json").filter(|name| !name.is_empty())
     else {
-        let trace = problems::trace_id(&parts.extensions, &parts.headers);
-        return problems::respond(Problem::new(404), &trace);
+        return problems::respond(Problem::new(404), &parts);
     };
     if parts.method != Method::GET {
-        return App::method_not_allowed(&parts, "GET");
+        return problems::respond(problems::method_not_allowed("GET"), &parts);
     }
     if let Err(denied) = app
         .security
         .authorize(&parts.headers, Permission::Diagnostics)
         .await
     {
-        return app.denied(&denied, &parts);
+        return problems::respond(app.security.problem(&denied), &parts);
     }
     let (status, content_type, body) = if name.eq_ignore_ascii_case("v1") {
         let host = parts
@@ -243,25 +224,29 @@ async fn delete_tenant(
     Path(tenant): Path<String>,
     request: Request,
 ) -> Response {
-    let (mut parts, _) = request.into_parts();
-    if parts.method != Method::DELETE {
-        return App::method_not_allowed(&parts, "DELETE");
+    let (parts, _) = request.into_parts();
+    let delete = async {
+        if parts.method != Method::DELETE {
+            return Err(problems::method_not_allowed("DELETE"));
+        }
+        let caller = app
+            .security
+            .authorize(&parts.headers, Permission::Tenants)
+            .await
+            .map_err(|denied| app.security.problem(&denied))?;
+        match &app.backend {
+            Backend::Engine(_) => Err(Problem::new(404)),
+            Backend::Gateway(gateway) => gateway.delete_tenant(&caller, &tenant).await,
+        }
+    };
+    match delete.await {
+        Ok(()) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            response
+        }
+        Err(problem) => problems::respond(problem, &parts),
     }
-    let caller = match app
-        .security
-        .authorize(&parts.headers, Permission::Tenants)
-        .await
-    {
-        Ok(caller) => caller,
-        Err(denied) => return app.denied(&denied, &parts),
-    };
-    let trace = problems::trace_id(&parts.extensions, &parts.headers);
-    let Some(gateway) = &app.gateway else {
-        return problems::respond(Problem::new(404), &trace);
-    };
-    parts.extensions.insert(trace);
-    parts.extensions.insert(caller);
-    gateway.delete_tenant(&tenant, &parts).await.map(Body::from)
 }
 
 /// Rewrites the request to the spelling the router knows. ASP.NET Core decodes paths, resolves

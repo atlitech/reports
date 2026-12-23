@@ -1,115 +1,18 @@
-//! Request bodies: their content type, their size, and their pace.
+//! Request bodies: their size and their pace.
 
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::future::poll_fn;
-use http::{HeaderMap, header};
 use http_body::Body as _;
+use reports_core::problem::{CLIENT_CLOSED_REQUEST, Problem};
 use tokio::time::Instant;
 
-use crate::settings::DataRate;
+use crate::{connection::ConnectionState, settings::DataRate};
 
 /// The largest buffer set aside for a body before it arrives.
 const MAX_INITIAL_CAPACITY: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContentType {
-    Missing,
-    Json(Charset),
-    Other,
-}
-
-/// The charsets .NET knows without extra code pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Charset {
-    Utf8,
-    Utf16Le,
-    Utf16Be,
-    Latin1,
-    Ascii,
-    Unknown,
-}
-
-impl ContentType {
-    /// `application/json` and `application/*+json` are JSON, in any letter case.
-    pub(crate) fn of(headers: &HeaderMap) -> Self {
-        let mut values = headers.get_all(header::CONTENT_TYPE).iter();
-        let Some(first) = values.next() else {
-            return Self::Missing;
-        };
-        if values.next().is_some() {
-            return Self::Other;
-        }
-        match first.as_bytes() {
-            // What nearly every client sends.
-            b"application/json" => return Self::Json(Charset::Utf8),
-            b"" => return Self::Missing,
-            _ => {}
-        }
-        let Ok(text) = first.to_str() else {
-            return Self::Other;
-        };
-        let mut parts = text.split(';').map(str::trim);
-        let media_type = parts.next().unwrap_or_default().to_ascii_lowercase();
-        let token = |byte: u8| byte.is_ascii_graphic() && !b"/,*".contains(&byte);
-        let json = media_type
-            .strip_prefix("application/")
-            .is_some_and(|subtype| {
-                subtype == "json" || (subtype.ends_with("+json") && subtype.bytes().all(token))
-            });
-        if !json {
-            return Self::Other;
-        }
-        let charset = parts
-            .filter_map(|parameter| parameter.split_once('='))
-            .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-            .map_or("utf-8", |(_, value)| value.trim().trim_matches('"'));
-        Self::Json(match charset.to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" => Charset::Utf8,
-            "utf-16" | "utf-16le" | "unicode" => Charset::Utf16Le,
-            "utf-16be" => Charset::Utf16Be,
-            "iso-8859-1" | "latin1" => Charset::Latin1,
-            "us-ascii" | "ascii" => Charset::Ascii,
-            _ => Charset::Unknown,
-        })
-    }
-}
-
-impl Charset {
-    /// The text as UTF-8, or `None` for an unknown charset.
-    pub(crate) fn to_utf8(self, bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
-        let units = |read: fn([u8; 2]) -> u16| {
-            let (pairs, rest) = bytes.as_chunks::<2>();
-            let mut text: String = char::decode_utf16(pairs.iter().map(|&pair| read(pair)))
-                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .collect();
-            if !rest.is_empty() {
-                text.push(char::REPLACEMENT_CHARACTER);
-            }
-            text
-        };
-        let text: String = match self {
-            Self::Utf8 => return Some(Cow::Borrowed(bytes)),
-            Self::Utf16Le => units(u16::from_le_bytes),
-            Self::Utf16Be => units(u16::from_be_bytes),
-            Self::Latin1 => bytes.iter().map(|&byte| char::from(byte)).collect(),
-            Self::Ascii => bytes
-                .iter()
-                .map(|&byte| {
-                    if byte.is_ascii() {
-                        char::from(byte)
-                    } else {
-                        '?'
-                    }
-                })
-                .collect(),
-            Self::Unknown => return None,
-        };
-        Some(Cow::Owned(text.into_bytes()))
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadError {
@@ -120,12 +23,57 @@ pub(crate) enum ReadError {
     Disconnected,
 }
 
-/// Reads a whole body of at most `limit` bytes.
-pub(crate) async fn read(
-    mut body: Body,
+impl From<ReadError> for Problem {
+    fn from(error: ReadError) -> Self {
+        Self::new(match error {
+            ReadError::TooLarge => 413,
+            ReadError::TooSlow => 408,
+            ReadError::Malformed => 400,
+            ReadError::Disconnected => CLIENT_CLOSED_REQUEST,
+        })
+    }
+}
+
+/// A request body with everything that bounds it, so that nothing can read one without.
+pub(crate) struct Upload {
+    body: Body,
     limit: u64,
     rate: Option<DataRate>,
-) -> Result<Bytes, ReadError> {
+    connection: Arc<ConnectionState>,
+}
+
+impl Upload {
+    /// Fails when the body's declared length is over `limit`.
+    pub(crate) fn new(
+        body: Body,
+        limit: u64,
+        rate: Option<DataRate>,
+        connection: Arc<ConnectionState>,
+    ) -> Result<Self, ReadError> {
+        if body.size_hint().lower() > limit {
+            return Err(ReadError::TooLarge);
+        }
+        Ok(Self {
+            body,
+            limit,
+            rate,
+            connection,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    pub(crate) async fn whole(self) -> Result<Bytes, ReadError> {
+        let bytes = read(self.body, self.limit, self.rate).await?;
+        self.connection.body_read();
+        Ok(bytes)
+    }
+}
+
+/// Reads a whole body of at most `limit` bytes.
+async fn read(mut body: Body, limit: u64, rate: Option<DataRate>) -> Result<Bytes, ReadError> {
     let started = Instant::now();
     let mut pace = rate.map(|rate| (rate, started + rate.grace_period));
     let hint = body.size_hint().lower().min(MAX_INITIAL_CAPACITY);
@@ -193,64 +141,7 @@ fn classify(error: &axum::Error) -> ReadError {
 
 #[cfg(test)]
 mod tests {
-    use http::HeaderValue;
-
     use super::*;
-
-    /// Checked against the .NET server.
-    #[test]
-    fn content_types_are_judged_as_routing_and_binding_do() {
-        let of = |value| {
-            ContentType::of(&HeaderMap::from_iter([(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(value),
-            )]))
-        };
-        for value in [
-            "application/json",
-            "Application/JSON",
-            "application/json;",
-            "application/json; x",
-            "application/problem+json",
-            "application/vnd.a.b+json",
-            "application/json;charset=\"utf-8\"",
-        ] {
-            assert_eq!(of(value), ContentType::Json(Charset::Utf8), "{value}");
-        }
-        assert_eq!(
-            of("application/json; charset=UTF-16"),
-            ContentType::Json(Charset::Utf16Le)
-        );
-        assert_eq!(
-            of("application/json; charset=bogus"),
-            ContentType::Json(Charset::Unknown)
-        );
-        for value in [
-            "text/plain",
-            "text/json",
-            "text/x+json",
-            "application/jsonx",
-            "application/*",
-            "*/*",
-            "application/json , text/plain",
-            "text/plain;application/json",
-            "garbage",
-        ] {
-            assert_eq!(of(value), ContentType::Other, "{value}");
-        }
-        assert_eq!(of(""), ContentType::Missing);
-        assert_eq!(ContentType::of(&HeaderMap::new()), ContentType::Missing);
-    }
-
-    #[test]
-    fn known_charsets_become_utf8() {
-        let utf16: Vec<u8> = "é😀".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let to = |charset: Charset, bytes| charset.to_utf8(bytes).map(Cow::into_owned);
-        assert_eq!(to(Charset::Utf16Le, &utf16), Some("é😀".into()));
-        assert_eq!(to(Charset::Latin1, b"\xe9"), Some("é".into()));
-        assert_eq!(to(Charset::Ascii, b"a\xe9"), Some("a?".into()));
-        assert_eq!(to(Charset::Unknown, b""), None);
-    }
 
     #[tokio::test]
     async fn bodies_in_pieces_are_joined_up_to_the_limit() {

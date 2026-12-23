@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use reports_core::{PdfOptions, PdfSink, TimeSpan};
 use serde::Deserialize;
@@ -13,6 +13,9 @@ use crate::{
     telemetry::{self, category::BROWSER_INSTANCE, engine_span},
 };
 
+/// JSON-RPC's code for invalid parameters.
+const INVALID_PARAMETERS: i64 = -32602;
+
 /// Resolves once the document has loaded and its fonts are ready.
 const LOADED_SCRIPT: &str = "\
 new Promise(function (resolve) {
@@ -24,12 +27,17 @@ new Promise(function (resolve) {
 
 const MAX_LOAD_WAIT_ATTEMPTS: u32 = 3;
 
+/// How long the news that a page crashed may arrive after the error it caused. They come together.
+const CRASH_DELAY: Duration = Duration::from_millis(100);
+
 /// A page in a browser context of its own, created for one conversion and discarded with everything
 /// it stored. Dropping it discards the context in the background.
 pub(crate) struct IsolatedPage {
     session: Session,
     pdf_read_chunk_size: i32,
     signal: Arc<Notify>,
+    /// The page's window, if it may be minimized.
+    window: Option<i32>,
     /// `None` once disposal has started.
     resources: Option<PageResources>,
     runtime: Handle,
@@ -49,12 +57,14 @@ impl IsolatedPage {
         session: Session,
         context_id: Arc<str>,
         pdf_read_chunk_size: i32,
+        window: Option<i32>,
         network: Option<NetworkController>,
     ) -> Self {
         Self {
             session: session.clone(),
             pdf_read_chunk_size,
             signal: Arc::default(),
+            window,
             resources: Some(PageResources {
                 connection,
                 session,
@@ -82,10 +92,10 @@ impl IsolatedPage {
         });
 
         let session = &self.session;
-        // The Page and Runtime domains must be enabled for the script and the binding to reach
-        // documents the page navigates to. The commands run in order, so send them together.
+        // The Page (enabled for every page) and Runtime domains must be enabled for the script and the
+        // binding to reach documents the page navigates to. The commands run in order, so send them
+        // together.
         let replies = [
-            session.message("Page.enable"),
             session.message("Runtime.enable"),
             session
                 .message("Runtime.addBinding")
@@ -99,6 +109,50 @@ impl IsolatedPage {
         for reply in replies {
             reply?.wait().await?;
         }
+        Ok(())
+    }
+
+    /// The page's window, if a document that is static may have it minimized.
+    pub(crate) const fn window(&self) -> Option<i32> {
+        self.window
+    }
+
+    /// Spares Chrome the work nobody sees, for a document that cannot run a script. Call it right before
+    /// [`Self::set_content`]; the commands run in order.
+    ///
+    /// - A minimized window draws no frames. Printing does not need them.
+    /// - The `Network` domain repeats every `data:` URL of the document twice. It is needed for scripts
+    ///   alone: only it reports a WebSocket that Chrome refuses before the proxy sees it. Requests are
+    ///   still intercepted, and the proxy and the browser's switches still close every other way out.
+    ///   It is turned off here, not on for the others, so that a waiting page is never without it.
+    /// - In exchange, V8 tells when it compiles anything, which nothing can run without. That document was
+    ///   misjudged, and its conversion fails instead of going on with less protection than it needs.
+    pub(crate) async fn hold_still(&self, window: i32) -> Result<(), EngineError> {
+        let session = &self.session;
+        session.subscribe(|session, method, parameters| {
+            // The engine's own script, which waits for the page to load, has no URL.
+            let is_foreign = |(name, value): (&[u8], std::ops::Range<usize>)| {
+                name == b"url" && &parameters[value] != b"\"\""
+            };
+            if matches!(
+                method,
+                "Debugger.scriptParsed" | "Debugger.scriptFailedToParse"
+            ) && members(parameters).flatten().any(is_foreign)
+            {
+                session.fail(&EngineError::Unexpected(
+                    "The document ran a script, but was taken for one without any.".to_owned(),
+                ));
+            }
+            Ok(())
+        });
+        session.send(session.message("Debugger.enable")).await?;
+        session.post(session.message("Network.disable"));
+        session.post(
+            session
+                .message("Browser.setWindowBounds")
+                .int("windowId", window)
+                .object("bounds", r#"{"windowState":"minimized"}"#),
+        );
         Ok(())
     }
 
@@ -160,7 +214,9 @@ impl IsolatedPage {
             match self.session.send(evaluate).await {
                 // The document navigated, which destroyed the script's context. Wait for the new
                 // document instead.
-                Err(EngineError::Protocol(_)) if attempt < MAX_LOAD_WAIT_ATTEMPTS => attempt += 1,
+                Err(EngineError::Protocol { .. }) if attempt < MAX_LOAD_WAIT_ATTEMPTS => {
+                    attempt += 1;
+                }
                 reply => break reply?,
             }
         };
@@ -195,10 +251,22 @@ impl IsolatedPage {
             stream: Option<String>,
         }
         let message = pdf::print_message(self.session.message("Page.printToPDF"), options);
-        let printed: Printed = serde_json::from_slice(&self.session.send(message).await?)
+        let printed = match self.session.send(message).await {
+            Err(EngineError::Protocol { code, message }) if code == INVALID_PARAMETERS => {
+                return Err(EngineError::InvalidOptions(message));
+            }
+            Err(error @ EngineError::Protocol { .. }) => {
+                // "Printing failed" is all it says when the page crashed.
+                let crashed = timeout(CRASH_DELAY, self.session.terminated()).await;
+                return Err(crashed.unwrap_or(error));
+            }
+            printed => printed?,
+        };
+        let printed: Printed = serde_json::from_slice(&printed)
             .map_err(|error| EngineError::Unexpected(error.to_string()))?;
-        let handle = printed.stream.ok_or_else(|| {
-            EngineError::Protocol("Page.printToPDF returned no PDF stream.".to_owned())
+        let handle = printed.stream.ok_or_else(|| EngineError::Protocol {
+            code: 0,
+            message: "Page.printToPDF returned no PDF stream.".to_owned(),
         })?;
 
         // The browser has printed; what remains is moving the PDF out of it.

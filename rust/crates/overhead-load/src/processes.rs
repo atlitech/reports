@@ -109,7 +109,7 @@ impl Tree {
     }
 }
 
-/// CPU time the whole machine has spent working: `/proc/stat` is not confined to the container.
+/// CPU time the whole machine has spent working, idle-priority work included: `/proc/stat` is not confined to the container.
 pub(crate) fn machine_busy() -> io::Result<f64> {
     let text = fs::read_to_string("/proc/stat")?;
     busy(&text).ok_or_else(|| io::Error::other("unreadable /proc/stat"))
@@ -122,6 +122,17 @@ fn busy(text: &str) -> Option<f64> {
     let times = times?;
     let idle = times.get(3)? + times.get(4)?;
     Some((times.iter().take(8).sum::<f64>() - idle) / TICKS_PER_SECOND)
+}
+
+/// The part of it that ran at a low priority, as compare.py's spinners do.
+pub(crate) fn machine_nice() -> io::Result<f64> {
+    let text = fs::read_to_string("/proc/stat")?;
+    nice(&text).ok_or_else(|| io::Error::other("unreadable /proc/stat"))
+}
+
+fn nice(text: &str) -> Option<f64> {
+    let line = text.lines().next()?.strip_prefix("cpu ")?;
+    Some(line.split_whitespace().nth(1)?.parse::<f64>().ok()? / TICKS_PER_SECOND)
 }
 
 /// The machine's one-minute load average.
@@ -229,6 +240,7 @@ mod tests {
     fn busy_time_leaves_out_idling_and_guests() {
         let text = "cpu  100 20 30 4000 500 6 7 8 90 9\ncpu0 1 2 3 4\n";
         assert!((busy(text).unwrap() - 1.71).abs() < 1e-9);
+        assert!((nice(text).unwrap() - 0.2).abs() < 1e-9);
     }
 
     #[test]

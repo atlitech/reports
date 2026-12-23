@@ -92,17 +92,16 @@ impl Process {
             .unwrap()
     }
 
+    async fn signal(&self) {
+        let id = self.child.id().unwrap().to_string();
+        let mut kill = Command::new("kill");
+        let status = kill.args(["-TERM", &id]).status().await.unwrap();
+        assert!(status.success());
+    }
+
     /// Asks the server to stop, and returns its output once it has.
     async fn terminate(mut self) -> String {
-        let id = self.child.id().unwrap().to_string();
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &id])
-                .status()
-                .await
-                .unwrap()
-                .success()
-        );
+        self.signal().await;
         let exit = tokio::time::timeout(Duration::from_secs(30), self.child.wait()).await;
         assert!(exit.unwrap().unwrap().success());
         self.output.lock().unwrap().clone()
@@ -217,6 +216,55 @@ async fn without_warm_up_the_server_is_ready_before_the_browser_starts() {
         .as_str()
         .unwrap();
     assert!(description.contains("does not exist"), "{description}");
+    server.terminate().await;
+}
+
+/// A load balancer goes on sending for a while. It gets answers, and learns to go elsewhere.
+#[tokio::test]
+async fn a_server_told_to_stop_drains_until_it_is_told_again() {
+    let server = Process::start(&[
+        "--ReportsEngine:Browser:WarmUpOnStartup=false",
+        "--HostOptions:DrainDelay=00:10:00",
+    ])
+    .await;
+    let get = async |path: &str| {
+        let url = format!("{}{path}", server.url);
+        server.client.get(url).send().await.unwrap()
+    };
+    let live = get("/health/live").await;
+    assert!(live.headers().get("connection").is_none());
+    server.signal().await;
+    let draining = eventually(Duration::from_secs(10), async || {
+        get("/health/ready").await.status() == 503
+    });
+    assert!(draining.await);
+    let live = get("/health/live").await;
+    assert_eq!(live.status(), 200);
+    assert_eq!(live.headers()["connection"], "close");
+    let (status, details) = server.get("/health/details").await;
+    assert_eq!(status, 503);
+    let shutdown = &details["checks"]["shutdown"]["description"];
+    assert_eq!(shutdown, "The server is shutting down.");
+    // It still converts, or would if this were a valid request.
+    let blank = server.convert(r#"{"html":" "}"#).await;
+    support::problem(blank, 400, "InvalidRequest").await;
+    server.terminate().await;
+}
+
+/// Chrome's processes run as the same user. Without a test for root, which may read everything.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn other_processes_cannot_read_the_servers_memory_or_environment() {
+    let server = Process::start(&["--ReportsEngine:Browser:WarmUpOnStartup=false"]).await;
+    let id = server.child.id().unwrap();
+    let read = |file: &str| std::fs::read(format!("/proc/{id}/{file}"));
+    // What the pod's metrics are made of.
+    assert!(read("stat").is_ok() && read("status").is_ok() && read("cmdline").is_ok());
+    if std::fs::read("/proc/1/environ").is_ok() {
+        eprintln!("Skipped: this user may read every process.");
+    } else {
+        assert!(read("environ").is_err() && read("maps").is_err());
+    }
     server.terminate().await;
 }
 

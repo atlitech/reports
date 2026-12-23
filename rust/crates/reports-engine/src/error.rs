@@ -27,8 +27,15 @@ pub(crate) enum EngineError {
     #[error("The page crashed or was closed while it was rendering.")]
     TargetCrashed,
     /// The browser answered with an error, or without something the protocol promises.
+    #[error("{message}")]
+    Protocol {
+        /// The JSON-RPC error code, or 0 if there is none.
+        code: i64,
+        message: String,
+    },
+    /// The browser cannot print with these options, whatever the document.
     #[error("{0}")]
-    Protocol(String),
+    InvalidOptions(String),
     #[error("The browser did not answer {method} within {}s.", seconds(*.timeout))]
     CommandTimeout {
         method: &'static str,
@@ -87,7 +94,9 @@ impl EngineError {
                 "Atli.Reports.Engine.Chromium.BrowserConnectionClosedException"
             }
             Self::TargetCrashed => "Atli.Reports.Engine.Chromium.TargetCrashedException",
-            Self::Protocol(_) => "Atli.Reports.Engine.Chromium.Protocol.DevToolsProtocolException",
+            Self::Protocol { .. } | Self::InvalidOptions(_) => {
+                "Atli.Reports.Engine.Chromium.Protocol.DevToolsProtocolException"
+            }
             Self::CommandTimeout { .. } => {
                 "Atli.Reports.Engine.Chromium.Protocol.DevToolsTimeoutException"
             }
@@ -113,7 +122,8 @@ impl EngineError {
             | Self::SandboxUnavailable { .. }
             | Self::ConnectionClosed(_) => Kind::BrowserUnavailable,
             Self::CommandTimeout { .. } => Kind::Timeout,
-            Self::Protocol(_) | Self::TargetCrashed => Kind::RenderFailed,
+            Self::InvalidOptions(_) => Kind::InvalidRequest,
+            Self::Protocol { .. } | Self::TargetCrashed => Kind::RenderFailed,
         };
         ConversionError::new(kind, format!("{stage}: {self}"))
     }
@@ -186,6 +196,12 @@ mod tests {
                 "Failed waiting for the page",
                 Kind::RenderFailed,
                 "Failed waiting for the page: The page crashed or was closed while it was rendering.",
+            ),
+            (
+                EngineError::InvalidOptions("scale is outside of [0.1 - 2] range".into()),
+                "PDF generation failed",
+                Kind::InvalidRequest,
+                "PDF generation failed: scale is outside of [0.1 - 2] range",
             ),
             (
                 EngineError::PolicyDenied,

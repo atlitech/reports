@@ -50,7 +50,7 @@ async fn invalid_security_settings_fail_at_startup() {
     ] {
         let arguments: Vec<String> = arguments.iter().map(|&argument| argument.into()).collect();
         assert!(
-            support::build(None, None, &arguments).await.is_err(),
+            support::build(None, None, &arguments).is_err(),
             "{arguments:?}"
         );
     }
@@ -229,6 +229,7 @@ async fn a_caller_has_one_quota_whatever_its_key_or_headers_say() {
         .await
         .unwrap();
     assert_eq!(busy.headers()["retry-after"], "1");
+    assert_eq!(busy.headers()["connection"], "close");
     let body = problem(busy, 429, "Busy").await;
     assert_eq!(body["title"], "Conversion capacity is exhausted.");
     assert_eq!(
@@ -414,6 +415,8 @@ async fn the_deadline_resets_a_response_that_started() {
 struct Provider {
     documents: Mutex<HashMap<String, String>>,
     requests: Mutex<Vec<String>>,
+    /// It takes requests and never answers.
+    hangs: bool,
 }
 
 impl Provider {
@@ -432,7 +435,13 @@ impl MetadataSource for Provider {
     fn fetch(&self, url: String) -> BoxFuture<'static, Result<Vec<u8>, String>> {
         let document = self.documents.lock().unwrap().get(&url).cloned();
         self.requests.lock().unwrap().push(url);
-        Box::pin(async move { document.map(String::into_bytes).ok_or("not found".into()) })
+        let hangs = self.hangs;
+        Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            document.map(String::into_bytes).ok_or("not found".into())
+        })
     }
 }
 
@@ -488,6 +497,14 @@ fn claims() -> Value {
 }
 
 async fn jwt_server(provider: &Arc<Provider>, arguments: &[&str]) -> TestServer {
+    jwt_server_with(FakeConverter::succeeds(), provider, arguments).await
+}
+
+async fn jwt_server_with(
+    converter: Arc<FakeConverter>,
+    provider: &Arc<Provider>,
+    arguments: &[&str],
+) -> TestServer {
     let mut settings = vec![
         "--ReportsServer:Authentication:Mode=JwtBearer".to_owned(),
         format!("--ReportsServer:Authentication:Jwt:Authority={ISSUER}"),
@@ -495,7 +512,7 @@ async fn jwt_server(provider: &Arc<Provider>, arguments: &[&str]) -> TestServer 
     ];
     settings.extend(arguments.iter().map(|&argument| argument.to_owned()));
     let metadata: Arc<dyn MetadataSource> = provider.clone();
-    TestServer::start_with(Some(FakeConverter::succeeds()), Some(metadata), &settings).await
+    TestServer::start_with(Some(converter), Some(metadata), &settings).await
 }
 
 async fn convert_with(server: &TestServer, token: &str) -> reqwest::Response {
@@ -579,6 +596,12 @@ async fn the_configured_claims_carry_permission_and_caller() {
     let key = SigningKey::new("trusted", Algorithm::ES256);
     let provider = Arc::new(Provider::default());
     provider.publish(&[&key]);
+    let converter = FakeConverter::succeeds();
+    let server = jwt_server_with(Arc::clone(&converter), &provider, &[]).await;
+    convert_with(&server, &key.sign(&claims())).await;
+    // Turns go by the same key as limits: a caller is one only within its issuer.
+    assert_eq!(*converter.caller(), format!("{ISSUER}\nbilling"));
+    server.stop().await;
     for (claim, status) in [("scp", 200), ("permissions", 403), ("roles", 200)] {
         let setting = format!("--ReportsServer:Authentication:Jwt:PermissionClaimType={claim}");
         let server = jwt_server(&provider, &[&setting]).await;
@@ -600,15 +623,8 @@ async fn signing_keys_are_discovered_once_and_again_when_they_rotate() {
     let server = jwt_server(&provider, &[]).await;
     let requests = || provider.requests.lock().unwrap().len();
 
-    // Without metadata nobody gets in, and each request tries again.
     assert_eq!(convert_with(&server, "x").await.status(), 401);
     assert_eq!(requests(), 0, "a token that is not one costs no request");
-    assert_eq!(
-        convert_with(&server, &old.sign(&claims())).await.status(),
-        401
-    );
-    assert_eq!(requests(), 1);
-
     provider.publish(&[&old]);
     for _ in 0..3 {
         assert_eq!(
@@ -616,7 +632,7 @@ async fn signing_keys_are_discovered_once_and_again_when_they_rotate() {
             200
         );
     }
-    assert_eq!(requests(), 3, "the discovery document and the keys, once");
+    assert_eq!(requests(), 2, "the discovery document and the keys, once");
 
     provider.publish(&[&old, &new]);
     for key in [&new, &old] {
@@ -625,7 +641,7 @@ async fn signing_keys_are_discovered_once_and_again_when_they_rotate() {
             200
         );
     }
-    assert_eq!(requests(), 5);
+    assert_eq!(requests(), 4);
 
     // Forged key IDs cannot make the server fetch over and over.
     for _ in 0..3 {
@@ -636,6 +652,39 @@ async fn signing_keys_are_discovered_once_and_again_when_they_rotate() {
             401
         );
     }
-    assert_eq!(requests(), 5);
+    assert_eq!(requests(), 4);
+    server.stop().await;
+}
+
+/// The deadline covers authentication, and nobody gets in without metadata.
+#[tokio::test]
+async fn an_identity_provider_that_hangs_costs_no_more_than_the_deadline() {
+    let key = SigningKey::new("trusted", Algorithm::ES256);
+    let token = key.sign(&claims());
+    let hanging = Arc::new(Provider {
+        hangs: true,
+        ..Provider::default()
+    });
+    let limit = "--ReportsServer:Limits:RequestTimeout=00:00:00.300";
+    let server = jwt_server(&hanging, &[limit]).await;
+    let started = std::time::Instant::now();
+    let answers = futures_util::future::join_all((0..10).map(|_| convert_with(&server, &token)));
+    for response in answers.await {
+        problem(response, 504, "Timeout").await;
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(hanging.requests.lock().unwrap().len(), 1);
+    server.stop().await;
+
+    let down = Arc::new(Provider::default());
+    let server = jwt_server(&down, &[]).await;
+    for _ in 0..3 {
+        problem(convert_with(&server, &token).await, 401, "Unauthorized").await;
+    }
+    assert_eq!(
+        down.requests.lock().unwrap().len(),
+        1,
+        "the failure is remembered"
+    );
     server.stop().await;
 }

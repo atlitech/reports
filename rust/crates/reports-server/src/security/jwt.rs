@@ -1,11 +1,15 @@
 //! Bearer tokens, validated with the keys the identity provider publishes.
 
 use std::{
-    sync::{Arc, PoisonError, RwLock},
-    time::{Duration, Instant},
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
-use futures_util::future::BoxFuture;
+use futures_util::{
+    FutureExt as _,
+    future::{BoxFuture, Shared},
+};
 use http::{HeaderMap, header};
 use jsonwebtoken::{
     AlgorithmFamily, DecodingKey, Header, Validation, decode, decode_header,
@@ -14,7 +18,7 @@ use jsonwebtoken::{
 };
 use reports_core::Caller;
 use serde_json::{Map, Value};
-use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::{options::JwtOptions, valid_identifier};
 
@@ -23,6 +27,11 @@ const REFRESH_AFTER: Duration = Duration::from_hours(12);
 /// The least time between refreshes that an unknown signing key asks for, so that forged tokens
 /// cannot make the server hammer the provider.
 const FORCED_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
+/// How long reading the provider's metadata may take, both documents together.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a failed fetch answers for the next ones, so that an unreachable provider costs most
+/// requests no wait.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 const CLOCK_SKEW_SECONDS: u64 = 30;
 
 /// Fetches identity metadata.
@@ -43,7 +52,6 @@ impl HttpsMetadata {
         }
         let client = reqwest::Client::builder()
             .https_only(true)
-            .timeout(Duration::from_mins(1))
             .build()
             .map_err(|error| error.to_string())?;
         Ok(self.0.get_or_init(|| client).clone())
@@ -82,19 +90,29 @@ struct SigningKey {
     key: DecodingKey,
 }
 
-struct Shared {
-    metadata_url: String,
+struct Metadata {
+    url: String,
     source: Arc<dyn MetadataSource>,
-    provider: RwLock<Option<Arc<Provider>>>,
-    /// Held while fetching, so requests share one fetch. The time of the last forced refresh.
-    fetching: Mutex<Option<Instant>>,
+    state: Mutex<State>,
 }
+
+#[derive(Default)]
+struct State {
+    provider: Option<Arc<Provider>>,
+    /// The fetch under way, which everybody who needs one waits for.
+    fetch: Option<Fetch>,
+    failed: Option<Instant>,
+    /// The last refresh that an unknown signing key asked for.
+    forced: Option<Instant>,
+}
+
+type Fetch = Shared<BoxFuture<'static, Option<Arc<Provider>>>>;
 
 pub(super) struct JwtBearer {
     audience: String,
     caller_claim: String,
     permission_claim: String,
-    shared: Arc<Shared>,
+    metadata: Arc<Metadata>,
 }
 
 enum Invalid {
@@ -110,11 +128,10 @@ impl JwtBearer {
             audience: options.audience.clone(),
             caller_claim: options.caller_id_claim_type.clone(),
             permission_claim: options.permission_claim_type.clone(),
-            shared: Arc::new(Shared {
-                metadata_url: format!("{authority}/.well-known/openid-configuration"),
+            metadata: Arc::new(Metadata {
+                url: format!("{authority}/.well-known/openid-configuration"),
                 source,
-                provider: RwLock::new(None),
-                fetching: Mutex::new(None),
+                state: Mutex::default(),
             }),
         }
     }
@@ -132,12 +149,12 @@ impl JwtBearer {
         let token = token.trim();
         // A token that is not one costs no metadata request.
         let header = decode_header(token).ok()?;
-        let provider = self.shared.provider().await?;
+        let provider = self.metadata.provider().await?;
         let claims = match self.validate(token, &header, &provider) {
             Ok(claims) => claims,
             Err(Invalid::Token) => return None,
             Err(Invalid::Provider) => {
-                let provider = self.shared.newer_than(&provider).await?;
+                let provider = self.metadata.newer_than(&provider).await?;
                 self.validate(token, &header, &provider).ok()?
             }
         };
@@ -217,65 +234,91 @@ fn claim_values(claims: &Map<String, Value>, name: &str) -> Vec<String> {
     }
 }
 
-impl Shared {
-    fn current(&self) -> Option<Arc<Provider>> {
-        self.provider
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+impl Metadata {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The provider's metadata. The first request waits for it; later ones use what there is while
-    /// an old copy is refreshed in the background.
+    /// The provider's metadata. The first requests wait for it; later ones use what there is while an
+    /// old copy is refreshed in the background.
     async fn provider(self: &Arc<Self>) -> Option<Arc<Provider>> {
-        if let Some(provider) = self.current() {
-            if provider.fetched.elapsed() >= REFRESH_AFTER {
-                let shared = Arc::clone(self);
-                tokio::spawn(async move {
-                    if let Ok(_fetching) = shared.fetching.try_lock() {
-                        shared.fetch().await;
+        let fetch = {
+            let mut state = self.state();
+            match state.provider.clone() {
+                None => self.fetch(&mut state)?,
+                Some(provider) => {
+                    if provider.fetched.elapsed() >= REFRESH_AFTER {
+                        let _ = self.fetch(&mut state);
                     }
-                });
+                    return Some(provider);
+                }
             }
-            return Some(provider);
-        }
-        let _fetching = self.fetching.lock().await;
-        match self.current() {
-            Some(provider) => Some(provider),
-            None => self.fetch().await,
-        }
+        };
+        fetch.await
     }
 
     /// Metadata fetched after `used`, reading it again unless that happened recently.
-    async fn newer_than(&self, used: &Arc<Provider>) -> Option<Arc<Provider>> {
-        let mut last_forced = self.fetching.lock().await;
-        if let Some(provider) = self.current()
-            && !Arc::ptr_eq(&provider, used)
-        {
-            return Some(provider);
-        }
-        if last_forced.is_some_and(|at| at.elapsed() < FORCED_REFRESH_INTERVAL) {
-            return None;
-        }
-        *last_forced = Some(Instant::now());
-        self.fetch().await
+    async fn newer_than(self: &Arc<Self>, used: &Arc<Provider>) -> Option<Arc<Provider>> {
+        let fetch = {
+            let mut state = self.state();
+            if let Some(provider) = &state.provider
+                && !Arc::ptr_eq(provider, used)
+            {
+                return Some(Arc::clone(provider));
+            }
+            let recently = |at: Instant| at.elapsed() < FORCED_REFRESH_INTERVAL;
+            if state.fetch.is_none() && state.forced.is_some_and(recently) {
+                return None;
+            }
+            let fetch = self.fetch(&mut state)?;
+            state.forced = Some(Instant::now());
+            fetch
+        };
+        fetch.await
     }
 
-    async fn fetch(&self) -> Option<Arc<Provider>> {
-        match self.read_provider().await {
+    /// The fetch under way, or a new one unless the last has just failed. It runs as a task, outside
+    /// the request that happens to start it, and goes on when that request ends.
+    fn fetch(self: &Arc<Self>, state: &mut State) -> Option<Fetch> {
+        if let Some(fetch) = &state.fetch {
+            return Some(fetch.clone());
+        }
+        if state.failed.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+            return None;
+        }
+        let metadata = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let read = tokio::time::timeout(FETCH_TIMEOUT, metadata.read_provider());
+            // A panic must not leave the fetch under way for ever.
+            let result = match AssertUnwindSafe(read).catch_unwind().await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(format!("no answer within {} s", FETCH_TIMEOUT.as_secs())),
+                Err(_) => Err("reading it failed unexpectedly".into()),
+            };
+            metadata.fetched(result)
+        });
+        let fetch = task.map(|joined| joined.ok().flatten()).boxed().shared();
+        state.fetch = Some(fetch.clone());
+        Some(fetch)
+    }
+
+    fn fetched(&self, result: Result<Provider, String>) -> Option<Arc<Provider>> {
+        let mut state = self.state();
+        state.fetch = None;
+        match result {
             Ok(provider) => {
-                let provider = Arc::new(provider);
-                *self
-                    .provider
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&provider));
-                Some(provider)
+                state.failed = None;
+                state.provider = Some(Arc::new(provider));
+                state.provider.clone()
             }
             Err(error) => {
-                tracing::debug!(
+                state.failed = Some(Instant::now());
+                state.forced = None;
+                tracing::warn!(
                     target: "Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerHandler",
-                    "Identity metadata could not be read from {}: {error}",
-                    self.metadata_url
+                    "Identity metadata could not be read from {}: {error}. The next attempt is in {} s at the earliest.",
+                    self.url,
+                    RETRY_AFTER.as_secs()
                 );
                 None
             }
@@ -283,7 +326,7 @@ impl Shared {
     }
 
     async fn read_provider(&self) -> Result<Provider, String> {
-        let discovery = self.fetch_json(self.metadata_url.clone()).await?;
+        let discovery = self.fetch_json(self.url.clone()).await?;
         let text = |name: &str| {
             discovery
                 .get(name)
@@ -323,4 +366,113 @@ fn signing_key(value: &Value) -> Option<SigningKey> {
         id: jwk.common.key_id,
         key,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    use super::*;
+
+    /// A provider that answers after `delay`, and may be down.
+    struct Source {
+        delay: Duration,
+        down: bool,
+        fetches: AtomicU32,
+    }
+
+    impl MetadataSource for Source {
+        fn fetch(&self, url: String) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+            let (delay, down) = (self.delay, self.down);
+            if url.ends_with("openid-configuration") {
+                self.fetches.fetch_add(1, SeqCst);
+            }
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                if down {
+                    return Err("connection refused".into());
+                }
+                Ok(br#"{"issuer":"i","jwks_uri":"https://i/keys","keys":[]}"#.to_vec())
+            })
+        }
+    }
+
+    fn metadata(delay: Duration, down: bool) -> (Arc<Metadata>, Arc<Source>) {
+        let source = Arc::new(Source {
+            delay,
+            down,
+            fetches: AtomicU32::new(0),
+        });
+        let metadata = Metadata {
+            url: "https://i/.well-known/openid-configuration".into(),
+            source: Arc::clone(&source) as _,
+            state: Mutex::default(),
+        };
+        (Arc::new(metadata), source)
+    }
+
+    /// Asks 40 times at once. Returns how many got the metadata, and how long all of them took.
+    async fn ask(metadata: &Arc<Metadata>) -> (usize, Duration) {
+        let started = Instant::now();
+        let asked = (0..40).map(|_| metadata.provider());
+        let answers = futures_util::future::join_all(asked).await;
+        (answers.iter().flatten().count(), started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn everybody_waits_for_the_same_fetch() {
+        let (metadata, source) = metadata(Duration::from_secs(3), false);
+        assert_eq!(ask(&metadata).await, (40, Duration::from_secs(6)));
+        assert_eq!(ask(&metadata).await, (40, Duration::ZERO));
+        assert_eq!(source.fetches.load(SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_provider_is_asked_again_only_after_a_pause() {
+        // One that refuses after 3 s, and one that never answers.
+        for (delay, down, waited) in [(3, true, 3), (3600, false, 10)] {
+            let (metadata, source) = metadata(Duration::from_secs(delay), down);
+            let waited = Duration::from_secs(waited);
+            assert_eq!(ask(&metadata).await, (0, waited));
+            tokio::time::advance(Duration::from_millis(4999)).await;
+            assert_eq!(ask(&metadata).await, (0, Duration::ZERO));
+            assert_eq!(source.fetches.load(SeqCst), 1);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(ask(&metadata).await, (0, waited));
+            assert_eq!(source.fetches.load(SeqCst), 2);
+        }
+    }
+
+    /// The first request starts the fetch, but does not own it.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_outlives_the_request_that_started_it() {
+        let (metadata, source) = metadata(Duration::from_secs(3), false);
+        let first = tokio::time::timeout(Duration::from_secs(1), metadata.provider());
+        assert!(first.await.is_err());
+        assert_eq!(ask(&metadata).await, (40, Duration::from_secs(5)));
+        assert_eq!(source.fetches.load(SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_metadata_serves_while_it_is_refreshed() {
+        let (metadata, source) = metadata(Duration::from_secs(1), false);
+        let first = metadata.provider().await.unwrap();
+        tokio::time::advance(REFRESH_AFTER).await;
+        assert!(Arc::ptr_eq(&metadata.provider().await.unwrap(), &first));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!Arc::ptr_eq(&metadata.provider().await.unwrap(), &first));
+        assert_eq!(source.fetches.load(SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_keys_force_a_refresh_only_now_and_then() {
+        let (metadata, source) = metadata(Duration::ZERO, false);
+        let first = metadata.provider().await.unwrap();
+        let second = metadata.newer_than(&first).await.unwrap();
+        assert!(metadata.newer_than(&second).await.is_none());
+        assert_eq!(source.fetches.load(SeqCst), 2);
+        tokio::time::advance(FORCED_REFRESH_INTERVAL).await;
+        assert!(metadata.newer_than(&second).await.is_some());
+        assert_eq!(source.fetches.load(SeqCst), 3);
+    }
 }

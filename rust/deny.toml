@@ -1,0 +1,34 @@
+# What may be in Cargo.lock. .github/workflows/rust.yml runs `cargo deny check` on every change and the
+# advisories every night. To accept an advisory for a while, add its ID to `ignore` with the reason.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# All permissive. The image distributes a binary, so a copyleft license needs a decision first.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[bans]
+# Two versions of a crate are often another crate's choice, so they only show.
+multiple-versions = "warn"
+wildcards = "deny"
+# Crates in this workspace refer to each other by path alone.
+allow-wildcard-paths = true
+# TLS is rustls. OpenSSL would come back through a feature of an HTTP client.
+deny = ["openssl-sys", "native-tls"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

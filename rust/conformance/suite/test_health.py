@@ -5,7 +5,7 @@ import shutil
 import time
 
 from . import gate, http, pdf
-from .case import FAILED, UNAVAILABLE, Case
+from .case import FAILED, REFUSAL_CLOSES, UNAVAILABLE, Case, either, only
 from .server import Target, wait_for
 from .test_convert import NOISE
 
@@ -47,6 +47,7 @@ class HealthTests(Case):
         server.convert("<p>x")
         self.assertEqual(details(server)["checks"]["conversion_health"]["description"], "1/1 succeeded (100 %)")
 
+    @only("dotnet", because="A document's failure does not count on the Rust server: see BadDocumentTests.")
     def test_failed_conversions_make_the_server_unready_until_enough_succeed(self):
         server = self.serve({})
 
@@ -72,13 +73,124 @@ class HealthTests(Case):
         server.convert("<p>x")
         self.assertEqual(health(), (200, "Healthy", "3/6 succeeded (50 %)"))
 
-    def test_a_signal_that_never_comes_counts_as_a_failure(self):
+    def test_failures_of_the_browser_make_the_server_unready_until_enough_succeed(self):
+        held = self.open_gate()
+        server = self.serve(gate.ENV)
+        connections = [self.start(server, held.document(name)) for name in "abc"]
+        for name in "abc":
+            held.wait_started(name)
+        server.kill(server.browser().pid)
+        for connection in connections:
+            self.assertEqual(connection.read_response().status, 503)
+        check = details(server)["checks"]["conversion_health"]
+        self.assertEqual(check, {
+            "status": "Unhealthy", "description": "0/3 succeeded (0 %) — 3 consecutive failure(s)"})
+        response = server.get("/health/ready")
+        self.assertEqual((response.status, response.json()), (503, {"status": "Unhealthy"}))
+        self.assertEqual(response.header("connection"), REFUSAL_CLOSES)
+        self.assertEqual(server.get("/health/live").status, 200)
+        for _ in range(3):
+            self.assert_converted(server.convert("<p>x"))
+        self.assertEqual(server.get("/health/ready").status, 200)
+
+    def test_whether_a_signal_that_never_comes_is_a_failure(self):
         server = self.serve({})
         server.convert("<p>x", waitForSignal="done", waitTimeoutSeconds=0)
-        self.assertEqual(
+        self.assertRegex(
             details(server)["checks"]["conversion_health"]["description"],
-            "0/1 succeeded (0 %) — 1 consecutive failure(s)",
+            either(
+                rust=r"\ANo conversions yet\.", dotnet=r"\A0/1 succeeded \(0 %\) — 1 consecutive failure\(s\)\Z",
+                because="It says something about the document, and nothing about the engine.",
+            ),
         )
+
+
+class BadDocumentTests(Case):
+    """Twenty bad documents in a row, of each kind: whether the server still counts as ready."""
+
+    cost = 14
+    READY = either(rust=200, dotnet=503, because="One caller's documents must not take the server from all others.")
+
+    def serve(self, env=None, **options):
+        limits = {"ReportsEngine__Concurrency__MaxConcurrentConversions": 4, "ReportsEngine__ConversionTimeout": "00:00:01.5"}
+        return super().serve({**limits, **(env or {})}, **options)
+
+    def assert_harmless(self, server, convert, *expected):
+        """`convert` takes the numbers of four documents and returns their responses."""
+        browser = server.browser().pid
+        ready = set()
+        for batch in range(5):
+            for response in convert(range(4 * batch, 4 * batch + 4)):
+                self.assertEqual((response.status, response.json()["kind"]), expected, response)
+            ready.add(server.get("/health/ready").status)
+        # The .NET server is ready until the third failure in a row.
+        self.assertEqual(ready - {self.READY}, set(), "readiness along the way")
+        self.assertEqual(server.pdf("<title>good</title>").title, "good")
+        self.assertEqual(server.get("/health/live").status, 200)
+        self.assertEqual(server.browser().pid, browser, "the browser was replaced for nothing")
+
+    def check(self, html, *expected, **options):
+        server = self.serve()
+        self.assert_harmless(
+            server, lambda numbers: self.convert_all({n: (html, options) for n in numbers}, server).values(), *expected
+        )
+
+    def test_impossible_options(self):
+        self.check("<p>x", *either(
+            rust=(400, "InvalidRequest"), dotnet=(500, "RenderFailed"), because="It is the caller's mistake."), scale=9)
+
+    def test_pages_that_do_not_exist(self):
+        self.check("<p>x", 500, "RenderFailed", pageRanges="7")
+
+    def test_a_signal_that_never_comes(self):
+        self.check("<p>x", 422, "SignalTimeout", waitForSignal="never", waitTimeoutSeconds=0.05)
+
+    def test_a_script_without_end(self):
+        self.check("<p>x<script>for (;;);</script>", 504, "Timeout")
+
+    def test_a_document_that_closes_its_window(self):
+        self.check("<p>x<script>window.close()</script>", 500, "RenderFailed")
+
+    def test_a_page_that_crashes(self):
+        if not Target.in_docker():
+            self.skipTest("reads /proc")
+        held = self.open_gate()
+        server = self.serve({**gate.ENV, "ReportsEngine__ConversionTimeout": "00:01:00"})
+
+        # Their memory tells the documents' processes from those that wait for the next document.
+        ballast = "<script>const ballast = new Uint8Array(150e6).fill(1)</script>"
+
+        def crash(numbers):
+            names = [f"crash-{n}" for n in numbers]
+            connections = [self.start(server, ballast + held.document(name)) for name in names]
+            for name in names:
+                held.wait_started(name)
+            server.shell(
+                "for pid in %s; do awk '/^RssAnon/ && $2 > 120000 { exit 1 }' /proc/$pid/status || kill -KILL $pid; done"
+                % " ".join(str(process.pid) for process in server.renderers())
+            )
+            return [connection.read_response() for connection in connections]
+
+        self.assert_harmless(server, crash, 500, "RenderFailed")
+
+
+@only("rust", because="The .NET server never replaces a browser that hangs: NOTES.md, a browser that hangs.")
+class FrozenBrowserTests(Case):
+    cost = 20
+
+    def test_a_browser_that_hangs_is_replaced(self):
+        server = self.serve({"ReportsEngine__Browser__CommandTimeout": "00:00:02"})
+        frozen = server.browser().pid
+        server.kill(frozen, "STOP")
+        started = time.monotonic()
+        response = server.convert("<p>x")
+        self.assertIn(response.status, (200, 503, 504), response)
+        wait_for(lambda: server.convert("<p>x").status == 200, timeout=45, interval=0.3, message="a conversion that succeeds")
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertNotEqual(server.browser().pid, frozen)
+        wait_for(lambda: frozen not in [p.pid for p in server.processes() if p.state != "Z"], message="the end of the frozen one")
+        wait_for(lambda: server.get("/health/ready").status == 200, message="a ready server")
+        wait_for(lambda: len(profiles(server)) == 1, message="one profile directory")
 
 
 class MissingBrowserTests(Case):

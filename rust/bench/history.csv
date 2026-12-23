@@ -1,0 +1,16 @@
+date,revision,architecture,tools,metric,scenario,value,unit
+2026-12-23,1428a7a85798,arm64,3ff2bf47,instructions,images,31.249,M
+2026-12-23,1428a7a85798,arm64,3ff2bf47,instructions,long,43.348,M
+2026-12-23,1428a7a85798,arm64,3ff2bf47,instructions,scripted,0.95567,M
+2026-12-23,1428a7a85798,arm64,3ff2bf47,instructions,short,0.87363,M
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocated_kb,images,9395.3,KB
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocated_kb,long,19105,KB
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocated_kb,scripted,226.18,KB
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocated_kb,short,232.67,KB
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocations,images,228,
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocations,long,230,
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocations,scripted,191,
+2026-12-23,1428a7a85798,arm64,3ff2bf47,allocations,short,167,
+2026-12-23,1428a7a85798,arm64,3ff2bf47,binary_mb,image,9.9818,MB
+2026-12-23,1428a7a85798,arm64,3ff2bf47,image_mb,image,715.65,MB
+2026-12-23,1428a7a85798,arm64,3ff2bf47,image_gzip_mb,image,258.96,MB

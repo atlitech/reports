@@ -60,7 +60,9 @@ pub(super) fn build(
                 "--disable-quic",
                 "--dns-prefetch-disable",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
+                // The first is chrome-headless-shell's, the second Chrome's.
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
             .map(str::to_owned),
         );
@@ -126,12 +128,13 @@ mod tests {
         };
         let arguments = arguments(&options, true);
         assert_eq!(
-            arguments[arguments.len() - 4..],
+            arguments[arguments.len() - 5..],
             [
                 "--disable-quic",
                 "--dns-prefetch-disable",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
         );
     }

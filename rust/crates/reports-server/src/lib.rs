@@ -6,8 +6,10 @@ mod app;
 mod body;
 mod connection;
 mod convert;
+mod ending;
 mod health;
 mod http_service;
+mod intake;
 mod logging;
 mod openapi;
 mod options;
@@ -64,7 +66,7 @@ async fn serve(config: &Config, exporting: bool) -> Result<(), StartupError> {
     let mut terminate = listen(SignalKind::terminate())?;
     let mut interrupt = listen(SignalKind::interrupt())?;
 
-    let server = Server::build(config, exporting, Overrides::default()).await?;
+    let server = Server::build(config, exporting, Overrides::default())?;
     let running = server.start().await?;
     if exporting {
         telemetry::started_listening();
@@ -72,11 +74,16 @@ async fn serve(config: &Config, exporting: bool) -> Result<(), StartupError> {
     tracing::info!(target: LIFETIME, "Application started. Press Ctrl+C to shut down.");
     tracing::info!(target: LIFETIME, "Hosting environment: {}", settings::environment(config));
     tracing::info!(target: LIFETIME, "Content root path: {}", settings::content_root(config).display());
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
-    }
+    let mut told_to_stop = async || {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    told_to_stop().await;
     tracing::info!(target: LIFETIME, "Application is shutting down...");
+    // Whoever says it twice does not want to wait.
+    running.drain(told_to_stop()).await;
     running.shutdown().await;
     Ok(())
 }

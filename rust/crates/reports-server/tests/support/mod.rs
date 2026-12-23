@@ -14,8 +14,7 @@ use aws_lc_rs::digest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use reports_core::{
-    BoxFuture, ConversionContext, ConversionError, ConversionErrorKind, ConvertRequest, Converter,
-    PdfOptions, PdfSink,
+    BoxFuture, ConversionError, ConversionErrorKind, ConvertRequest, Converter, PdfOptions, PdfSink,
 };
 use reports_server::{MetadataSource, Overrides, Running, Server, StartupError};
 use serde_json::Value;
@@ -37,6 +36,7 @@ pub(crate) struct FakeConverter {
     script: Box<Script>,
     calls: AtomicUsize,
     options: Mutex<Option<PdfOptions>>,
+    caller: Mutex<Option<Arc<str>>>,
 }
 
 impl FakeConverter {
@@ -49,7 +49,8 @@ impl FakeConverter {
         Arc::new(Self {
             script: Box::new(move |call, sink, cancel| Box::pin(script(call, sink, cancel))),
             calls: AtomicUsize::new(0),
-            options: Mutex::new(None),
+            options: Mutex::default(),
+            caller: Mutex::default(),
         })
     }
 
@@ -72,18 +73,24 @@ impl FakeConverter {
             .clone()
             .expect("a conversion ran")
     }
+
+    /// Whose turn the last conversion was.
+    pub(crate) fn caller(&self) -> Arc<str> {
+        let caller = self.caller.lock().unwrap();
+        Arc::clone(caller.as_ref().expect("a conversion ran"))
+    }
 }
 
 impl Converter for FakeConverter {
     fn convert(
         &self,
         request: ConvertRequest,
-        _: ConversionContext,
         sink: PdfSink,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<u64, ConversionError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         *self.options.lock().unwrap() = Some(request.options);
+        *self.caller.lock().unwrap() = Some(request.caller);
         let run = (self.script)(call, sink, cancel);
         Box::pin(async move { run.await.map(|()| 0) })
     }
@@ -103,7 +110,7 @@ pub(crate) struct TestServer {
     running: Option<Running>,
 }
 
-pub(crate) async fn build(
+pub(crate) fn build(
     converter: Option<Arc<FakeConverter>>,
     metadata: Option<Arc<dyn MetadataSource>>,
     arguments: &[String],
@@ -119,7 +126,7 @@ pub(crate) async fn build(
         converter: converter.map(|converter| converter as _),
         metadata,
     };
-    Server::build(&config, false, overrides).await
+    Server::build(&config, false, overrides)
 }
 
 impl TestServer {
@@ -139,7 +146,7 @@ impl TestServer {
         metadata: Option<Arc<dyn MetadataSource>>,
         arguments: &[String],
     ) -> Self {
-        let server = build(converter, metadata, arguments).await.unwrap();
+        let server = build(converter, metadata, arguments).unwrap();
         let running = server.start().await.unwrap();
         Self {
             address: running.addresses()[0],

@@ -5,7 +5,7 @@ import threading
 import time
 
 from . import gate
-from .case import BUSY, CONVERT, LATE, Case, api_keys, deviates, key
+from .case import BUSY, CONVERT, LATE, REFUSAL_CLOSES, Case, api_keys, either, key
 from .server import encode, json_headers, wait_for
 from .test_convert import NOISE
 
@@ -78,6 +78,19 @@ class CallerLimitTests(LimitCase):
         self.assert_converted(connection.read_response())
         self.wait_admitted(self.server, key("one"))
 
+    def test_whether_a_refusal_ends_the_connection(self):
+        held = self.open_gate()
+        self.hold(self.server, held, "only", key("one"))
+        with self.server.connect() as connection:
+            connection.send_request("POST", "/convert", json_headers("application/json", key("one")), encode({"html": "x"}))
+            self.assert_caller_busy(connection.read_response())
+            if REFUSAL_CLOSES:
+                self.assertTrue(connection.closed_by_server())
+            else:
+                connection.send_request("GET", "/health/live")
+                self.assertEqual(connection.read_response().status, 200)
+        held.release("only")
+
     def test_the_servers_limit_across_callers(self):
         held = self.open_gate()
         connections = [self.hold(self.server, held, f"a{n}", key("a")) for n in range(4)]
@@ -112,8 +125,9 @@ class CallerLimitTests(LimitCase):
                 self.assertLess(time.monotonic() - started, 5)
 
     def test_refused_requests_free_their_slot(self):
+        out_of_range = either(rust=400, dotnet=500, because="An impossible option is the caller's mistake.")
         for _ in range(3):
-            for body, status in (("{", 400), ('{"html":" "}', 400), ('{"html":"x","options":{"scale":9}}', 500)):
+            for body, status in (("{", 400), ('{"html":" "}', 400), ('{"html":"x","options":{"scale":9}}', out_of_range)):
                 self.assertEqual(self.server.post(body, key("one")).status, status)
         self.assert_converted(self.server.convert("<p>x", key("one")))
 
@@ -189,8 +203,7 @@ class DeadlineTests(LimitCase):
             connection.send(b'{"html":')
             self.assert_problem(connection.read_response(), 504, "Timeout", LATE, DEADLINE)
 
-    @deviates("the deadline during an upload")
-    def test_a_steady_upload_outlives_the_deadline(self):
+    def test_a_steady_upload(self):
         stop = threading.Event()
         with self.server.connect(timeout=5) as connection:
             connection.send_head("POST", "/convert", json_headers("application/json", key("s") + [("Content-Length", "1000000")]))
@@ -205,22 +218,32 @@ class DeadlineTests(LimitCase):
 
             sender = threading.Thread(target=upload)
             sender.start()
-            try:
+            def is_stopped():
+                connection.socket.settimeout(15)
+                self.assert_problem(connection.read_response(), 504, "Timeout", LATE, DEADLINE)
+
+            def goes_on():
                 with self.assertRaises(TimeoutError):
                     connection.read_response()
                 self.assert_caller_busy(self.server.convert("<p>x", key("s")))
+
+            try:
+                either(
+                    rust=is_stopped, dotnet=goes_on,
+                    because="The deadline is documented to cover the upload, which else holds its slot for hours.",
+                )()
             finally:
                 stop.set()
                 sender.join()
         self.wait_admitted(self.server, key("s"))
 
     def test_a_deadline_after_the_first_byte_breaks_the_response(self):
-        started = time.monotonic()
-        connection = self.start(self.server, NOISE % 3, key("stream"))
+        connection = self.start(self.server, NOISE % 5, key("stream"))
         response = connection.read_head()
         self.assertEqual(response.status, 200)
-        # Until then, do not read: some 23 MB do not fit into the buffers on the way.
-        time.sleep(max(0, started + 7 - time.monotonic()))
+        # Until the deadline, which runs since before the response began, do not read. The buffers on
+        # the way, Docker's forwarding included, were seen to take 18 MB; this PDF has 38.
+        time.sleep(6.5)
         connection.read_body(response)
         self.assertFalse(response.complete, "a PDF cut short must not look complete")
         self.assert_converted(self.server.convert("<p>x", key("stream")))
@@ -324,6 +347,28 @@ class QueueTests(Case):
         self.assertEqual(held.started, ["first", "second", "fourth", "fifth"])
         for connection in connections[:2] + connections[3:]:
             self.assert_converted(connection.read_response())
+
+    def test_a_caller_with_many_conversions_does_not_hold_up_another(self):
+        held = self.open_gate()
+        server = self.serve({**self.ENV, **api_keys(("many", "many", [CONVERT]), ("one", "one", [CONVERT]))})
+        crowd = [f"crowd-{n}" for n in range(8)]
+        connections = []
+        for name in crowd:
+            connections.append(self.start(server, held.document(name), key("many")))
+            time.sleep(0.2)
+        connections.append(self.start(server, held.document("other"), key("one")))
+        time.sleep(0.4)  # as above: let it arrive
+        for turn in range(9):
+            wait_for(lambda: len(held.started) > turn, message=f"turn {turn}")
+            held.release(held.started[turn])
+        for connection in connections:
+            self.assert_converted(connection.read_response())
+        # The first runs when the other caller arrives, and the next may have been chosen already.
+        latest = either(rust=2, dotnet=8, because="Callers take turns, so that none can fill the queue for all.")
+        self.assertLessEqual(held.started.index("other"), latest, held.started)
+        self.assertEqual([name for name in held.started if name != "other"], crowd)
+        if latest == 8:
+            self.assertEqual(held.started[-1], "other")
 
     def test_conversions_run_side_by_side_up_to_the_limit(self):
         held = self.open_gate()

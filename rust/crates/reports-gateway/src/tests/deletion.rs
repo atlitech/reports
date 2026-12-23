@@ -47,8 +47,11 @@ async fn a_lookup_from_before_a_deletion_is_neither_joined_nor_cached() {
     let held = service.store.hold(TENANT);
     let gateway = under.gateway.clone();
     let stale = tokio::spawn(async move {
-        let mut parts = parts("anonymous", &[TENANT]);
-        gateway.admit(&mut parts).await.is_ok()
+        let headers = headers(&[TENANT]);
+        gateway
+            .admit(&identity("anonymous"), &headers)
+            .await
+            .is_ok()
     });
     held.read.notified().await;
     under.delete_as("anonymous", TENANT).await;
@@ -199,8 +202,7 @@ async fn each_callers_deletions_in_flight_are_limited() {
     let delete = |caller: &'static str, tenant: &'static str| {
         let gateway = under.gateway.clone();
         tokio::spawn(async move {
-            let response = gateway.delete_tenant(tenant, &parts(caller, &[])).await;
-            Answer::from_response(&response)
+            Answer::of_deletion(gateway.delete_tenant(&identity(caller), tenant).await)
         })
     };
     // The default limit: two in flight per caller.

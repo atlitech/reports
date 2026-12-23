@@ -1,4 +1,4 @@
-"""Reads what the tests need from a PDF: pages and their boxes, text, fills, title, and tags.
+"""Reads what the tests need from a PDF: pages and their boxes, text, fonts, fills, title, and tags.
 
 A real, if small, parser: it follows the cross-reference table and decompresses streams, so a test
 asserts what a reader would show rather than what bytes happen to appear in the file.
@@ -325,6 +325,23 @@ class Page:
             elif operator in ("n", "S", "s", "B"):
                 boxes = []
         return found
+
+    @property
+    def images(self):
+        """How many times a bitmap is drawn."""
+        def bitmap(name, resources):
+            return self.pdf.get(self.pdf.get(resources["XObject"])[name]).dictionary.get("Subtype") == "Image"
+
+        return sum(op == "Do" and bitmap(operands[0], resources) for op, operands, _, resources in self.operations())
+
+    @property
+    def fonts(self):
+        """The names of the fonts that text is shown in, without the prefix of a subset."""
+        used = {
+            self.pdf.get(self.pdf.get(resources["Font"])[operands[0]])["BaseFont"]
+            for operator, operands, _, resources in self.operations() if operator == "Tf"
+        }
+        return {re.sub(r"\A[A-Z]{6}\+", "", name) for name in used}
 
     def _to_unicode(self, font):
         if "ToUnicode" not in font:

@@ -1,14 +1,15 @@
-# Builds the Rust port of the Reports server and runs it next to chrome-headless-shell.
+# Builds the Reports server and runs it next to chrome-headless-shell.
 #
 # The build context is the repository root:
 #   docker build -f rust/Dockerfile -t reports-server-rust .
 #
-# Everything from the browser stage on is src/Atli.Reports.Server/Dockerfile's, instruction for
-# instruction, so both images share those layers and differ only in /app.
-#
 # Build arguments:
-#   ALLOCATOR       The global allocator: system (the default), mimalloc, or jemalloc.
-#   CHROME_VERSION  As in the .NET Dockerfile.
+#   ALLOCATOR            The global allocator: system (the default), mimalloc, or jemalloc.
+#   CHROME_VERSION       The chrome-headless-shell version from Chrome for Testing, with the SHA-256 of its two
+#   CHROME_SHA256_AMD64  downloads. .github/scripts/chrome-headless-shell.sh writes all three, here and the version in
+#   CHROME_SHA256_ARM64  src/Atli.Reports.Server/Dockerfile. To build another version, pass its checksums as well.
+#
+# The base images are pinned by the digest of their multi-arch index; Dependabot updates them.
 
 # The workspace without its sources: every manifest, and an empty stand-in for each crate. It only
 # changes when a dependency or a crate does, whatever happens to the code.
@@ -41,66 +42,92 @@ RUN find crates -name '*.rs' -exec touch {} + \
     && cp target/release/reports-server crates/reports-server/appsettings.json /app/ \
     && chmod -R u=rwX,go=rX /app
 
-# Stage 2: download chrome-headless-shell, Chromium's dedicated headless build. Compared with the full
-# browser it starts faster, prints faster, and creates the per-conversion browser contexts the engine
-# isolates documents with several times faster.
-FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9 AS browser
+# Stage 2: Chromium's dedicated headless build. Compared with the full browser it starts faster, prints
+# faster, and creates the browser contexts that isolate documents several times faster.
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS browser
 ARG TARGETARCH
-# The version src/Atli.Reports.Server/Dockerfile pins; keep the two the same.
+# Keep these plain ARG <name>=<value> lines: .github/scripts/chrome-headless-shell.sh rewrites them.
 ARG CHROME_VERSION=158.0.8127.91
+ARG CHROME_SHA256_AMD64=95fd6e7f5c7244545102abd33ae7a01b58d84e19e646416a5a50f34d13c92a01
+ARG CHROME_SHA256_ARM64=8d7a9a98ef485a4bf084381a46f54feb19636b7c7eb6d30ddac631ac2397d680
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
-    case "${TARGETARCH:-amd64}" in \
-      amd64) platform=linux64 ;; \
-      arm64) platform=linux-arm64 ;; \
-      *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    case "$TARGETARCH" in \
+      amd64) platform=linux64; sha256="$CHROME_SHA256_AMD64" ;; \
+      arm64) platform=linux-arm64; sha256="$CHROME_SHA256_ARM64" ;; \
+      *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    version="${CHROME_VERSION}"; \
-    if [ "${version}" = "stable" ]; then \
-      version="$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE)"; \
-    fi; \
-    curl -fsSLo /tmp/chrome-headless-shell.zip \
-      "https://storage.googleapis.com/chrome-for-testing-public/${version}/${platform}/chrome-headless-shell-${platform}.zip"; \
-    unzip -q /tmp/chrome-headless-shell.zip -d /opt; \
-    mv "/opt/chrome-headless-shell-${platform}" /opt/chrome-headless-shell; \
-    rm /tmp/chrome-headless-shell.zip
+    curl -fsSLo /tmp/chrome.zip --retry 3 \
+      "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${platform}/chrome-headless-shell-${platform}.zip"; \
+    echo "$sha256  /tmp/chrome.zip" | sha256sum --check --strict; \
+    unzip -q /tmp/chrome.zip -d /tmp; \
+    mkdir -p /chrome/opt; \
+    mv "/tmp/chrome-headless-shell-${platform}" /chrome/opt/chrome-headless-shell; \
+    rm /tmp/chrome.zip
+# The locale files are 13 MB compressed, and their strings do not show in a PDF. Which of them exist does matter:
+# LANG selects the format of numbers and dates only when Chrome finds a file for that language.
+# The fixed times give the same layer in every build of one Chrome version, so nodes keep it across releases.
+RUN set -eu; \
+    cd /chrome/opt/chrome-headless-shell/locales; \
+    for file in *; do [ "$file" = en-US.pak ] || ln -sf en-US.pak "$file"; done; \
+    find /chrome -exec touch --no-dereference --date=@0 {} +
 
 # Stage 3: runtime.
-FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 # tini runs as PID 1: it forwards SIGTERM to the server (whose shutdown closes the browser cleanly)
-# and reaps the browser's exited child processes, so none linger as zombies.
+# and reaps the browser's exited child processes, so none linger as zombies. It has the server's environment, and
+# Chrome runs as the same user: the kernel keeps /proc/1/environ from that user only while it cannot read tini's
+# file, hence the mode 711. The server protects itself.
 # The lib* packages are the browser's shared libraries that the base image lacks: the NEEDED entries
 # of chrome-headless-shell (readelf -d). The linux64 and linux-arm64 builds differ (only linux64
 # links libatk-bridge-2.0), so the ldd check below runs on every architecture.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    tini \
-    fontconfig \
-    fonts-liberation \
-    fonts-noto-color-emoji \
-    libasound2t64 \
-    libatk-bridge2.0-0t64 \
-    libatk1.0-0t64 \
-    libatspi2.0-0t64 \
-    libdbus-1-3 \
-    libexpat1 \
-    libgbm1 \
-    libglib2.0-0t64 \
-    libnspr4 \
-    libnss3 \
-    libx11-6 \
-    libxcb1 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxext6 \
-    libxfixes3 \
-    libxkbcommon0 \
-    libxrandr2 \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=browser /opt/chrome-headless-shell /opt/chrome-headless-shell
+# Without tzdata, Chrome takes a mounted /etc/localtime for another zone with a similar offset.
+#
+# libgbm1 depends on Mesa's drivers, and those on LLVM: 60 MB compressed for graphics cards. Chrome links libgbm
+# but draws with the SwiftShader it brings, also for WebGL. An empty package takes the drivers' place, so apt and
+# vulnerability scanners see what is really installed.
+RUN set -eu; \
+    apt-get update; \
+    version="$(apt-cache show --no-all-versions libgbm1 | sed -n 's/^Version: //p')"; \
+    mkdir -p /tmp/no-mesa/DEBIAN; \
+    printf '%s\n' 'Package: reports-no-mesa' 'Version: 1' 'Architecture: all' 'Maintainer: Atli Reports' \
+      "Provides: mesa-libgallium (= $version)" 'Description: Stands in for the graphics drivers, which are not used' \
+      > /tmp/no-mesa/DEBIAN/control; \
+    dpkg-deb --build /tmp/no-mesa; \
+    apt-get install -y --no-install-recommends \
+      /tmp/no-mesa.deb \
+      ca-certificates \
+      fontconfig \
+      fonts-liberation \
+      fonts-noto-color-emoji \
+      libasound2t64 \
+      libatk-bridge2.0-0t64 \
+      libatk1.0-0t64 \
+      libatspi2.0-0t64 \
+      libdbus-1-3 \
+      libexpat1 \
+      libgbm1 \
+      libglib2.0-0t64 \
+      libnspr4 \
+      libnss3 \
+      libx11-6 \
+      libxcb1 \
+      libxcomposite1 \
+      libxdamage1 \
+      libxext6 \
+      libxfixes3 \
+      libxkbcommon0 \
+      libxrandr2 \
+      tini \
+      tzdata; \
+    chmod 711 /usr/bin/tini; \
+    rm -r /tmp/no-mesa /tmp/no-mesa.deb /var/lib/apt/lists/*; \
+    useradd --uid 1654 --user-group --no-create-home --no-log-init app
+COPY --link --from=browser /chrome /
 # Fail the image build when the browser or a library it bundles needs a shared library that is not
 # installed; otherwise it only shows when the browser first starts, as failed conversions.
 RUN set -eu; \
@@ -116,16 +143,16 @@ RUN set -eu; \
       fi; \
     done; \
     exit "$status"
-# The base image sets ASPNETCORE_HTTP_PORTS=8080, the port the server listens on.
-ENV ReportsEngine__Browser__ExecutablePath=/opt/chrome-headless-shell/chrome-headless-shell
+ENV ASPNETCORE_HTTP_PORTS=8080 \
+    ReportsEngine__Browser__ExecutablePath=/opt/chrome-headless-shell/chrome-headless-shell
 WORKDIR /app
 COPY --from=build /app .
-# The non-root user the .NET images provide, app (UID 1654), by number so that Kubernetes'
-# runAsNonRoot can verify it. The browser runs with Chromium's own sandbox, which needs user
-# namespaces that Docker's default seccomp profile denies: run the container with
-# deploy/seccomp/chromium.json (docker run --security-opt seccomp=deploy/seccomp/chromium.json ...).
-# Without it the browser cannot start and readiness reports why. Only for trusted HTML on a
-# platform that cannot allow user namespaces, opt out with ReportsEngine__Browser__NoSandbox=true.
-USER $APP_UID
+# The user the .NET image has too, app, by number so that Kubernetes' runAsNonRoot can verify it. Nothing in the
+# image is writable to it, and the server only writes to /tmp: run with a read-only root file system.
+# The browser runs with Chromium's own sandbox, which needs user namespaces that Docker's default seccomp profile
+# denies: run the container with deploy/seccomp/chromium.json (docker run --security-opt
+# seccomp=deploy/seccomp/chromium.json ...). Without it the browser cannot start and readiness reports why. Only for
+# trusted HTML on a platform that cannot allow user namespaces, opt out with ReportsEngine__Browser__NoSandbox=true.
+USER 1654
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/tini", "--", "./reports-server"]

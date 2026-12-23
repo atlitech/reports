@@ -206,7 +206,10 @@ pub(crate) struct HttpLimits {
     pub(crate) max_request_line_size: usize,
     pub(crate) max_request_headers_total_size: usize,
     pub(crate) max_request_header_count: usize,
+    /// `None` for no limit.
     pub(crate) max_concurrent_connections: Option<usize>,
+    /// Older connections close after their response, so that clients spread over new servers.
+    pub(crate) max_connection_age: Duration,
     pub(crate) keep_alive_timeout: Duration,
     pub(crate) request_headers_timeout: Duration,
     pub(crate) min_request_body_data_rate: Option<DataRate>,
@@ -245,7 +248,10 @@ impl HttpLimits {
             None => Some(30_000_000),
             Some(_) => config.parse(&key("MaxRequestBodySize"))?,
         };
-        let max_concurrent_connections = config.parse(&key("MaxConcurrentConnections"))?;
+        let max_concurrent_connections = match config.get(&key("MaxConcurrentConnections")) {
+            None => Some(1000),
+            Some(_) => config.parse(&key("MaxConcurrentConnections"))?,
+        };
         if max_concurrent_connections == Some(0) {
             return Err(not_positive());
         }
@@ -271,6 +277,7 @@ impl HttpLimits {
             max_request_headers_total_size: size("MaxRequestHeadersTotalSize", 32 * 1024)?,
             max_request_header_count: size("MaxRequestHeaderCount", 100)?,
             max_concurrent_connections,
+            max_connection_age: timeout("MaxConnectionAge", 30)?,
             keep_alive_timeout: timeout("KeepAliveTimeout", 130)?,
             request_headers_timeout: timeout("RequestHeadersTimeout", 30)?,
             min_request_body_data_rate: data_rate("MinRequestBodyDataRate")?,
@@ -296,6 +303,17 @@ pub(crate) fn shutdown_timeout(config: &Config) -> Result<Duration, StartupError
         ));
     }
     Ok(timeout.limit().unwrap_or(FOREVER))
+}
+
+/// How long the server keeps accepting once it was told to stop, before that budget starts.
+pub(crate) fn drain_delay(config: &Config) -> Result<Duration, StartupError> {
+    let delay: TimeSpan = config.parse_or("HostOptions:DrainDelay", TimeSpan::ZERO)?;
+    if delay < TimeSpan::ZERO || delay > TimeSpan::from_secs(86_400) {
+        return Err(StartupError::invalid(
+            "HostOptions:DrainDelay must be between zero and one day.",
+        ));
+    }
+    Ok(delay.limit().unwrap_or_default())
 }
 
 /// `AllowedHosts`: the host names the server answers to. `None` for any.
@@ -441,19 +459,27 @@ mod tests {
         let defaults = limits(&[]).unwrap();
         assert_eq!(defaults.max_request_body_size, Some(30_000_000));
         assert_eq!(defaults.keep_alive_timeout, Duration::from_secs(130));
+        assert_eq!(defaults.max_concurrent_connections, Some(1000));
+        assert_eq!(defaults.max_connection_age, Duration::from_secs(30));
         let changed = limits(&[
             "--Kestrel:Limits:MaxRequestBodySize=",
             "--Kestrel:Limits:MinRequestBodyDataRate=",
             "--Kestrel:Limits:KeepAliveTimeout=00:00:10",
+            "--Kestrel:Limits:MaxConcurrentConnections=",
+            "--Kestrel:Limits:MaxConnectionAge=-00:00:00.001",
         ])
         .unwrap();
         assert_eq!(changed.max_request_body_size, None);
         assert_eq!(changed.min_request_body_data_rate, None);
         assert_eq!(changed.keep_alive_timeout, Duration::from_secs(10));
+        assert_eq!(changed.max_concurrent_connections, None);
+        assert_eq!(changed.max_connection_age, FOREVER);
         for bad in [
             "--Kestrel:Limits:MaxRequestBodySize=x",
             "--Kestrel:Limits:MaxRequestHeadersTotalSize=0",
             "--Kestrel:Limits:KeepAliveTimeout=00:00:00",
+            "--Kestrel:Limits:MaxConcurrentConnections=0",
+            "--Kestrel:Limits:MaxConnectionAge=-00:00:01",
         ] {
             assert!(limits(&[bad]).is_err(), "{bad}");
         }
@@ -472,6 +498,17 @@ mod tests {
         );
         assert_eq!(of("00:00:05").unwrap(), Duration::from_secs(5));
         for bad in ["00:00:00", "-00:00:01", "1.00:00:01", "x"] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_drain_delay_may_be_zero_but_not_negative() {
+        let of =
+            |value: &str| drain_delay(&config(&[&format!("--HostOptions:DrainDelay={value}")]));
+        assert_eq!(drain_delay(&config(&[])).unwrap(), Duration::ZERO);
+        assert_eq!(of("00:00:05").unwrap(), Duration::from_secs(5));
+        for bad in ["-00:00:00.001", "1.00:00:01", "5s"] {
             assert!(of(bad).is_err(), "{bad}");
         }
     }

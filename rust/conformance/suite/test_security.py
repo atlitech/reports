@@ -1,11 +1,14 @@
 """Who may call what: API keys, access tokens, and the endpoints that need diagnostics."""
 
 import base64
+import concurrent.futures
 import hashlib
+import socket
+import time
 
-from .case import CONVERT, DIAGNOSTICS, KEY_HEADER, Case, api_keys, credential, key
+from .case import CONVERT, DIAGNOSTICS, KEY_HEADER, Case, api_keys, credential, key, only
 from .issuer import Issuer
-from .server import Server
+from .server import Server, Target, bind_address
 
 HTML = "<!DOCTYPE html><p>x</p>"
 
@@ -259,3 +262,45 @@ class JwtSettingsTests(Case):
         response = server.convert(HTML, [("Authorization", f"Bearer {token}")])
         self.assert_unauthorized(response, "Bearer")
         self.assertEqual(server.get("/health/ready").status, 200)
+
+
+@only("rust", because="On the .NET server each request waits 60 s longer than the last: NOTES.md, a silent identity provider.")
+class SilentIssuerTests(Case):
+    """An identity provider that accepts connections and never says a word."""
+
+    cost = 14
+
+    def ask(self, count, **settings):
+        """Sends as many requests at once; their status codes, and their durations in seconds."""
+        issuer = Issuer()
+        self.addCleanup(issuer.close)
+        with socket.create_server((bind_address(), 0), backlog=128) as silent:
+            authority = f"https://{Target.host()}:{silent.getsockname()[1]}"
+            server = self.serve(
+                {**issuer.env(), "ReportsServer__Authentication__Jwt__Authority": authority, **settings}, mounts=issuer.mounts())
+            headers = [("Authorization", f"Bearer {issuer.token(iss=authority)}")]
+
+            def send(_):
+                started = time.monotonic()
+                try:
+                    status = server.post({"html": HTML}, headers, timeout=40).status
+                except TimeoutError:
+                    status = "no answer"
+                return status, time.monotonic() - started
+
+            with concurrent.futures.ThreadPoolExecutor(count) as pool:
+                answers = list(pool.map(send, range(count)))
+            self.assertEqual(server.get("/health/ready").status, 200)
+        return {status for status, _ in answers}, sorted(seconds for _, seconds in answers)
+
+    def test_requests_at_once_wait_for_one_answer_only(self):
+        statuses, durations = self.ask(40)
+        self.assertEqual(statuses, {401})
+        # Whatever the limit of a request to the provider is, nobody waits for a second one.
+        self.assertLess(durations[-1], 35)
+        self.assertLess(durations[-1] - durations[0], max(3, durations[0] / 2), durations)
+
+    def test_the_deadline_covers_the_wait(self):
+        statuses, durations = self.ask(4, ReportsServer__Limits__RequestTimeout="00:00:03")
+        self.assertLessEqual(statuses, {401, 504})
+        self.assertLess(durations[-1], 3 + 4)

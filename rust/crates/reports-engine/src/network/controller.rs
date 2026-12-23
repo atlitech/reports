@@ -90,10 +90,11 @@ impl NetworkController {
         }
     }
 
-    /// Turns interception on. No content may load if this fails.
+    /// Turns interception on, on a page whose `Page` domain is enabled. No content may load if this fails.
     pub(crate) async fn enable(&self, session: &Session) -> Result<(), EngineError> {
-        // Fetch.enable without patterns pauses every request.
-        for method in ["Page.enable", "Network.enable", "Fetch.enable"] {
+        // One at a time: enabled before the page has answered, Fetch misses beacons. Without patterns it
+        // pauses every request.
+        for method in ["Network.enable", "Fetch.enable"] {
             session.send(session.message(method)).await?;
         }
         Ok(())

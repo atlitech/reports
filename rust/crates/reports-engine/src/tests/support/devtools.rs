@@ -225,6 +225,7 @@ impl State {
             }
             "Target.createTarget" => json!({"targetId": format!("target-{id}")}),
             "Target.attachToTarget" => json!({"sessionId": format!("session-{id}")}),
+            "Browser.getWindowForTarget" => json!({"windowId": id}),
             "Page.printToPDF" => json!({"stream": format!("pdf-{id}")}),
             "IO.read" => json!({
                 "base64Encoded": true,

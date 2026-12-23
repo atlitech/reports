@@ -16,11 +16,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{Request, Response, request::Parts};
+use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use reports_core::{
     BoxFuture, Caller, ConversionErrorKind, ConvertRequest, Converter, PdfOptions,
     config::Config,
-    problem::{TraceId, conversion_problem},
+    problem::{Problem as CoreProblem, TraceId},
 };
 use reports_hosting::{
     RendererRecord, RendererRecordStore, Secret, StoreError, address,
@@ -162,21 +162,20 @@ impl Harness {
         let request = ConvertRequest {
             html: html.into(),
             options: PdfOptions::default(),
+            caller: caller.into(),
         };
-        let mut parts = parts(caller, tenants);
+        let (caller, headers) = (identity(caller), headers(tenants));
         let (gateway, cancel) = (self.gateway.clone(), CancellationToken::new());
         let (sink, chunks) = mpsc::channel(4);
         let canceled = cancel.clone();
         let result = tokio::spawn(async move {
-            let lease = gateway.admit(&mut parts).await?;
-            let context = parts.extensions.clone();
-            let result = gateway.convert(request, context, sink, canceled).await;
+            let (converter, lease) = gateway
+                .admit(&caller, &headers)
+                .await
+                .map_err(|problem| (None, respond(problem)))?;
+            let result = converter.convert(request, sink, canceled).await;
             drop(lease);
-            result.map_err(|error| {
-                let mut response = conversion_problem(&error, parts.extensions.get());
-                response.extensions_mut().insert(error.kind);
-                response
-            })
+            result.map_err(|error| (Some(error.kind), respond(CoreProblem::from(&error))))
         });
         Conversion {
             cancel,
@@ -186,8 +185,7 @@ impl Harness {
     }
 
     async fn delete_as(&self, caller: &str, tenant: &str) -> Answer {
-        let parts = parts(caller, &[]);
-        Answer::from_response(&self.gateway.delete_tenant(tenant, &parts).await)
+        Answer::of_deletion(self.gateway.delete_tenant(&identity(caller), tenant).await)
     }
 }
 
@@ -200,34 +198,47 @@ fn store_settings(settings: &[&str]) -> Vec<String> {
     all
 }
 
-fn parts(caller: &str, tenants: &[&str]) -> Parts {
-    let mut request = Request::post("/convert")
-        .header("x-reports-api-key", "caller-key")
-        .header("authorization", "Bearer caller-token")
-        .header("cookie", "session=caller-cookie")
-        .header(
-            "traceparent",
-            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
-        )
-        .header("baggage", "secret=caller-baggage")
-        .header("x-forwarded-for", "203.0.113.7");
-    for tenant in tenants {
-        request = request.header(TENANT_HEADER, tenant.as_bytes());
-    }
-    let (mut parts, ()) = request.body(()).unwrap().into_parts();
-    parts.extensions.insert(TraceId("00-trace-00".into()));
-    parts.extensions.insert(Caller {
+fn identity(caller: &str) -> Caller {
+    Caller {
         id: caller.into(),
         partition: caller.into(),
         permissions: Arc::from([]),
-    });
-    parts
+    }
 }
+
+fn headers(tenants: &[&str]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-reports-api-key", "caller-key"),
+        ("authorization", "Bearer caller-token"),
+        ("cookie", "session=caller-cookie"),
+        (
+            "traceparent",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        ),
+        ("baggage", "secret=caller-baggage"),
+        ("x-forwarded-for", "203.0.113.7"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    for tenant in tenants {
+        let value = HeaderValue::from_bytes(tenant.as_bytes()).unwrap();
+        headers.append(TENANT_HEADER, value);
+    }
+    headers
+}
+
+fn respond(problem: CoreProblem) -> Response<Bytes> {
+    problem.into_response(&TraceId("00-trace-00".into()))
+}
+
+/// The response of a failed conversion, and its kind unless admission refused it.
+type Failed = (Option<ConversionErrorKind>, Response<Bytes>);
 
 struct Conversion {
     cancel: CancellationToken,
     chunks: mpsc::Receiver<Bytes>,
-    result: tokio::task::JoinHandle<Result<u64, Response<Bytes>>>,
+    result: tokio::task::JoinHandle<Result<u64, Failed>>,
 }
 
 impl Conversion {
@@ -241,8 +252,8 @@ impl Conversion {
                 assert_eq!(length, pdf.len() as u64);
                 Answer::Pdf(String::from_utf8(pdf).unwrap())
             }
-            Err(response) if pdf.is_empty() => Answer::from_response(&response),
-            Err(response) => Answer::Aborted(*response.extensions().get().unwrap()),
+            Err((_, response)) if pdf.is_empty() => Answer::from_response(&response),
+            Err((kind, _)) => Answer::Aborted(kind.unwrap()),
         }
     }
 }
@@ -266,6 +277,13 @@ struct Problem {
 }
 
 impl Answer {
+    fn of_deletion(result: Result<(), CoreProblem>) -> Self {
+        match result {
+            Ok(()) => Self::Empty(StatusCode::NO_CONTENT.as_u16()),
+            Err(problem) => Self::from_response(&respond(problem)),
+        }
+    }
+
     fn from_response(response: &Response<Bytes>) -> Self {
         let status = response.status().as_u16();
         if response.body().is_empty() {

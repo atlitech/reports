@@ -25,6 +25,7 @@
 mod browser;
 mod conversion;
 mod devtools;
+mod document;
 mod engine;
 mod error;
 mod format;
