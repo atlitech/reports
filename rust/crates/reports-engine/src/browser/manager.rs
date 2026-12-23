@@ -198,6 +198,7 @@ impl BrowserManager {
             );
             match lease.browser.create_page().await {
                 Ok(page) => {
+                    lease.browser.serves();
                     self.works(lease.browser.generation());
                     return Ok((page, lease));
                 }
@@ -207,7 +208,7 @@ impl BrowserManager {
                     retried = true;
                 }
                 Err(error) => {
-                    self.page_failed(&error);
+                    self.page_failed(&lease.browser, &error);
                     return Err(error);
                 }
             }
@@ -567,6 +568,8 @@ impl BrowserManager {
                 in_flight: 0,
                 died_in_use: false,
             });
+            // Perhaps nobody uses it, and the timer still counts from the last use of the one before it.
+            self.schedule_idle_close(&mut state);
         }
         self.metrics.browser_launched();
         Ok(())
@@ -594,9 +597,23 @@ impl BrowserManager {
         );
     }
 
-    /// Notes that a running browser opened no page.
-    fn page_failed(self: &Arc<Self>, error: &EngineError) {
-        self.failed(&mut self.lock(), FailureKind::Page, error.to_string());
+    /// Notes that `browser` opened no page.
+    fn page_failed(self: &Arc<Self>, browser: &BrowserInstance, error: &EngineError) {
+        let mut state = self.lock();
+        let is_current = |entry: &Entry| entry.browser.generation() == browser.generation();
+        let is_its_own_fault = if browser.is_alive() {
+            // An old browser says nothing about the one that new conversions go to.
+            state.current.as_ref().is_some_and(is_current)
+        } else {
+            // Perhaps a document killed it. One that never got as far as a document has only itself to blame.
+            !browser.has_served()
+        };
+        if is_its_own_fault {
+            self.failed(&mut state, FailureKind::Page, error.to_string());
+        } else {
+            state.is_doubtful = true;
+            self.start_checking(&mut state);
+        }
     }
 
     fn failed(self: &Arc<Self>, state: &mut State, kind: FailureKind, reason: String) {
@@ -710,7 +727,7 @@ impl BrowserManager {
             Ok(()) => self.works(generation),
             // One that has died is replaced by the next attempt anyway.
             Err(error) => {
-                self.page_failed(&error);
+                self.page_failed(&lease.browser, &error);
                 let mut state = self.lock();
                 let is_current = |entry: &Entry| entry.browser.generation() == generation;
                 if again && state.current.as_ref().is_some_and(is_current) {

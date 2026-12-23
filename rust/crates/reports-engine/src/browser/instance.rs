@@ -1,6 +1,9 @@
 use std::{
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -36,6 +39,7 @@ pub(crate) struct BrowserInstance {
     prepared: Mutex<Prepared>,
     /// Held while a check has the prepared page.
     checking: tokio::sync::Mutex<()>,
+    has_served: AtomicBool,
 }
 
 #[derive(Default)]
@@ -101,6 +105,7 @@ impl BrowserInstance {
             connection,
             prepared: Mutex::default(),
             checking: tokio::sync::Mutex::default(),
+            has_served: AtomicBool::new(false),
         })
     }
 
@@ -120,6 +125,16 @@ impl BrowserInstance {
     /// Whether the browser is still running and reachable.
     pub(crate) fn is_alive(&self) -> bool {
         self.connection.is_open() && !self.process.has_exited()
+    }
+
+    /// Notes that a conversion got a page in it.
+    pub(super) fn serves(&self) {
+        self.has_served.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a conversion ever got a page in it.
+    pub(super) fn has_served(&self) -> bool {
+        self.has_served.load(Ordering::Relaxed)
     }
 
     /// Completes when the process exits or its connection drops. Does not keep the browser alive.

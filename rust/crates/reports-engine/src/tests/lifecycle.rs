@@ -775,6 +775,87 @@ async fn a_conversion_that_ends_before_its_dead_browser_is_noticed_leaves_the_en
 }
 
 #[tokio::test]
+async fn a_document_that_kills_the_browser_during_a_check_leaves_the_engine_ready() {
+    let (browser, _script, engine) = quick(|_| {}).await;
+    let (page, lease) = engine.browsers().open_page().await.unwrap();
+    browser.on("Target.createTarget", |_| Answer::Hold);
+    engine.browsers().check_soon();
+    eventually("the check opens a page", || {
+        browser.count("Target.createTarget") == 2
+    })
+    .await;
+    browser.forget("Target.createTarget");
+    browser.abort();
+    drop((page, lease));
+    eventually("another browser works", || {
+        assert!(engine.browsers().status().failure.is_none());
+        engine.browsers().launches() == 2 && !engine.browsers().status().retrying
+    })
+    .await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_recycled_browser_that_opens_no_page_says_nothing_about_the_next_one() {
+    let (browser, _script, engine) = quick(|options| {
+        options.browser.max_conversions_per_process = 1;
+        options.browser.command_timeout = TimeSpan::from_millis(600);
+    })
+    .await;
+    let mut first = true;
+    browser.on("Target.createTarget", move |_| {
+        if std::mem::take(&mut first) {
+            Answer::Hold
+        } else {
+            Answer::Default
+        }
+    });
+    let is_over = std::cell::Cell::new(false);
+    let old = async {
+        let result = engine.convert("<p>x</p>", PdfOptions::default()).await;
+        is_over.set(true);
+        result
+    };
+    let stays_ready = async {
+        while !is_over.get() {
+            assert!(engine.browsers().status().failure.is_none());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let (failed, ()) = tokio::join!(old, stays_ready);
+    assert_eq!(failed.unwrap_err().kind, Kind::Timeout);
+    assert!(engine.browsers().status().failure.is_none());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_browser_has_an_idle_time_of_its_own() {
+    let (browser, _script, engine) = quick(|options| {
+        options.browser.max_conversions_per_process = 2;
+        options.browser.idle_timeout = TimeSpan::from_millis(800);
+    })
+    .await;
+    engine.pdf("<p>x</p>").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The second conversion is the browser's last, and holds it longer than the next one is watched.
+    browser.on("Page.printToPDF", |_| Answer::Hold);
+    let next = async {
+        eventually("the next browser runs", || {
+            let current = engine.browsers().current();
+            current.is_some_and(|browser| browser.generation() == 2)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert!(engine.browsers().current().is_some(), "closed too early");
+        // Nobody has used it, and it closes all the same.
+        eventually("it closes", || engine.browsers().current().is_none()).await;
+        browser.release("Page.printToPDF");
+    };
+    tokio::join!(engine.pdf("<p>x</p>"), next);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn documents_that_kill_the_browser_leave_the_engine_ready_if_another_one_works() {
     let (browser, script, engine) = quick(|_| {}).await;
     let kill = async |died: usize| {

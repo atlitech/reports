@@ -22,7 +22,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::Notify,
-    time::{Instant, Sleep},
+    time::{Instant, Sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -39,6 +39,10 @@ const LINGER: Duration = Duration::from_secs(5);
 /// How long the rest of a request's head may take once the server is stopping. Its client has not been
 /// promised anything yet, and without this it would hold the exit up for the whole head timeout.
 const HEAD_WHILE_STOPPING: Duration = Duration::from_secs(2);
+
+/// How long a stopping server looks for the next client that the system has connected already, and for all.
+const NEXT_WAITING: Duration = Duration::from_millis(10);
+const ALL_WAITING: Duration = Duration::from_millis(100);
 
 /// How much of a response may still be unsent when its request counts as over. Kestrel lets a
 /// handler finish with as much in its output buffer.
@@ -96,18 +100,29 @@ impl Connections {
             loop {
                 let accepted = tokio::select! {
                     accepted = listener.accept() => accepted,
-                    () = connections.stopping.cancelled() => return,
+                    () = connections.stopping.cancelled() => break,
                 };
                 match accepted {
-                    Ok((stream, _)) => {
-                        // Without it a small write can wait for the client's delayed acknowledgement.
-                        let _ = stream.set_nodelay(true);
-                        connections.serve(stream);
-                    }
+                    Ok((stream, _)) => connections.serve_tcp(stream),
                     Err(error) => pause_after(&error).await,
                 }
             }
+            // Clients that the system has connected already may have sent their request. Closing the
+            // listener would reset them.
+            let waiting = async {
+                while let Ok(Ok((stream, _))) = timeout(NEXT_WAITING, listener.accept()).await {
+                    connections.serve_tcp(stream);
+                }
+            };
+            // Under load there is always another one.
+            let _ = timeout(ALL_WAITING, waiting).await;
         });
+    }
+
+    fn serve_tcp(self: &Arc<Self>, stream: TcpStream) {
+        // Without it a small write can wait for the client's delayed acknowledgement.
+        let _ = stream.set_nodelay(true);
+        self.serve(stream);
     }
 
     /// Serves one connection in a task of its own.
@@ -134,6 +149,8 @@ impl Connections {
             let connections = &place.connections;
             let mut connection = pin!(connection);
             tokio::select! {
+                // hyper closes a connection at once if it has not read the request that waits there.
+                biased;
                 // An error is the client's doing, or an abort of ours: nothing to report.
                 _ = connection.as_mut() => return,
                 () = state.abort_requested.notified() => return,
@@ -810,6 +827,47 @@ mod tests {
             assert_eq!(idle, NOW);
             assert_eq!(rest.0.ends_with("0\r\n\r\n"), complete, "{}", rest.0);
             assert_eq!(started.elapsed().as_secs(), if complete { 60 } else { 10 });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_waits_when_the_server_stops_is_answered() {
+        // The order in which a task looks at its events must not matter, so a few times.
+        for _ in 0..50 {
+            let connections = connections(&[]);
+            let (client, server) = duplex(64 * 1024);
+            let mut client = Client(client);
+            client.0.write_all(PROBE.as_bytes()).await.unwrap();
+            connections.serve(server);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let ((response, _), ()) = tokio::join!(client.closed(), connections.close(deadline));
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_that_wait_to_be_accepted_when_the_server_stops_are_answered() {
+        use std::io::{Read as _, Write as _};
+
+        let connections = connections(&[]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        connections.listen(listener);
+        // The server's task does not run until the first await.
+        let clients: Vec<_> = (0..10)
+            .map(|_| {
+                let mut client = std::net::TcpStream::connect(address).unwrap();
+                client.write_all(PROBE.as_bytes()).unwrap();
+                client
+            })
+            .collect();
+        connections
+            .close(Instant::now() + Duration::from_secs(5))
+            .await;
+        for mut client in clients {
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
         }
     }
 
