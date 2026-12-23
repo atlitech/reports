@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Version, header};
 use http_body::Frame;
 use opentelemetry::{
     KeyValue, Value,
-    metrics::{Histogram, UpDownCounter},
+    metrics::{Counter, Histogram, UpDownCounter},
     propagation::{Extractor, TextMapPropagator as _},
     trace::{TraceContextExt as _, TracerProvider as _},
 };
@@ -35,14 +35,33 @@ use reports_core::{config::Config, problem::TraceId};
 use tracing::{Instrument as _, Span, field::Empty};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-use crate::settings::StartupError;
+use crate::{
+    prometheus::{self, TextExporter},
+    security::Refusal,
+    settings::StartupError,
+};
 
 const SERVICE_NAME: &str = "atli-reports-server";
 /// The target of request spans.
 pub(crate) const REQUESTS: &str = "Microsoft.AspNetCore";
 
+/// When the process started, as good as its first statement can tell.
+pub(crate) static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Records how long the server took from its start until it listened, which is when it is ready.
+pub(crate) fn started_listening() {
+    opentelemetry::global::meter("Atli.Reports.Server")
+        .f64_gauge("atli.reports.start.duration")
+        .with_unit("s")
+        .with_description("Time from the start of the process until it listened.")
+        .build()
+        .record(STARTED.elapsed().as_secs_f64(), &[]);
+}
+
 /// The exporters' pipelines.
 pub(crate) struct Exporters {
+    /// What the metrics endpoint answers with, when metrics are scraped and not pushed.
+    scraped: Option<TextExporter>,
     pub(crate) tracer: SdkTracerProvider,
     pub(crate) meter: SdkMeterProvider,
     pub(crate) logger: SdkLoggerProvider,
@@ -54,8 +73,26 @@ impl Exporters {
         let endpoint = config
             .get("OTEL_EXPORTER_OTLP_ENDPOINT")
             .unwrap_or_default();
+        let scraped = match config.get("OTEL_METRICS_EXPORTER").map(str::trim) {
+            None | Some("" | "otlp") => None,
+            Some("prometheus") => Some(TextExporter::default()),
+            Some(other) => {
+                return Err(StartupError::invalid(format!(
+                    "OTEL_METRICS_EXPORTER must be otlp or prometheus, not '{other}'."
+                )));
+            }
+        };
         if endpoint.trim().is_empty() {
-            return Ok(None);
+            // Without an OTLP endpoint, spans and logs have nowhere to go.
+            return Ok(scraped.map(|text| Self {
+                tracer: SdkTracerProvider::builder().build(),
+                meter: SdkMeterProvider::builder()
+                    .with_reader(text.reader())
+                    .with_resource(resource(config))
+                    .build(),
+                logger: SdkLoggerProvider::builder().build(),
+                scraped: Some(text),
+            }));
         }
         let failed = |error: &dyn std::fmt::Display| {
             StartupError::invalid(format!("The OTLP exporter could not be created: {error}"))
@@ -95,15 +132,54 @@ impl Exporters {
                 .with_batch_exporter(spans)
                 .with_resource(resource.clone())
                 .build(),
-            meter: SdkMeterProvider::builder()
-                .with_reader(reader.build())
-                .with_resource(resource.clone())
-                .build(),
+            meter: match &scraped {
+                Some(text) => SdkMeterProvider::builder().with_reader(text.reader()),
+                None => SdkMeterProvider::builder().with_reader(reader.build()),
+            }
+            .with_resource(resource.clone())
+            .build(),
+            scraped,
             logger: SdkLoggerProvider::builder()
                 .with_batch_exporter(records)
                 .with_resource(resource)
                 .build(),
         }))
+    }
+
+    /// Whether spans and logs go anywhere.
+    pub(crate) fn traces(config: &Config) -> bool {
+        config
+            .get("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .is_some_and(|endpoint| !endpoint.trim().is_empty())
+    }
+
+    /// Opens the metrics endpoint, when metrics are scraped. Its port is not the server's, so that a Service
+    /// or an ingress for documents does not publish it.
+    pub(crate) async fn serve_metrics(&self, config: &Config) -> Result<(), StartupError> {
+        let Some(text) = &self.scraped else {
+            return Ok(());
+        };
+        let host = config
+            .get("OTEL_EXPORTER_PROMETHEUS_HOST")
+            .filter(|host| !host.is_empty())
+            .unwrap_or("localhost");
+        let port: u16 = config
+            .parse("OTEL_EXPORTER_PROMETHEUS_PORT")?
+            .unwrap_or(9464);
+        let listener = tokio::net::TcpListener::bind((host, port))
+            .await
+            .map_err(|error| {
+                StartupError::Io(
+                    format!("Failed to bind the metrics endpoint to {host}:{port}: {error}"),
+                    error,
+                )
+            })?;
+        tokio::spawn(prometheus::serve(
+            listener,
+            self.meter.clone(),
+            text.clone(),
+        ));
+        Ok(())
     }
 
     pub(crate) fn tracer(&self) -> SdkTracer {
@@ -262,6 +338,7 @@ fn resource(config: &Config) -> Resource {
 pub(crate) struct RequestTelemetry {
     duration: Histogram<f64>,
     active: UpDownCounter<i64>,
+    rejections: Counter<u64>,
     propagator: TraceContextPropagator,
 }
 
@@ -283,8 +360,21 @@ impl RequestTelemetry {
                 .with_unit("{request}")
                 .with_description("Number of active HTTP server requests.")
                 .build(),
+            rejections: opentelemetry::global::meter("Atli.Reports.Server")
+                .u64_counter("atli.reports.server.rejections")
+                .with_unit("{request}")
+                .with_description("Requests refused for the caller's limit or the server's.")
+                .build(),
             propagator: TraceContextPropagator::new(),
         }
+    }
+
+    pub(crate) fn rejected(&self, refusal: Refusal) {
+        let reason = match refusal {
+            Refusal::CallerBusy => "caller_limit",
+            Refusal::ServerBusy => "server_limit",
+        };
+        self.rejections.add(1, &[KeyValue::new("reason", reason)]);
     }
 
     pub(crate) async fn observe<F, E>(

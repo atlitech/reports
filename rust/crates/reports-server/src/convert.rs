@@ -93,6 +93,9 @@ async fn respond(
     };
     audit.caller = Arc::clone(&caller.id);
     let (limits, lease) = app.security.admit(&caller).map_err(|refusal| {
+        if let Some(telemetry) = &app.telemetry {
+            telemetry.rejected(refusal);
+        }
         busy(
             refusal,
             &problems::trace_id(&parts.extensions, &parts.headers),

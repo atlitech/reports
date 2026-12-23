@@ -318,7 +318,7 @@ impl BrowserManager {
             },
             "atli.reports.browser.recycle"
         );
-        self.metrics.browser_recycled();
+        self.metrics.browser_recycled(reason);
     }
 
     /// Takes the current browser out of service; it closes once nothing runs on it.
@@ -431,10 +431,15 @@ impl BrowserManager {
         );
         drop(parent);
 
+        let started = Instant::now();
         let launched =
             BrowserInstance::launch(&self.options, self.tuning, generation, &self.stopping)
                 .instrument(span.clone())
                 .await;
+        self.metrics.launch_finished(
+            started.elapsed(),
+            if launched.is_ok() { "success" } else { "error" },
+        );
         match launched {
             Ok(browser) => {
                 span.record("atli.reports.browser.pid", i64::from(browser.process_id()));

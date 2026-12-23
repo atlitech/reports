@@ -1,0 +1,22 @@
+# How much worse a change may make a number before compare.py fails, as a fraction of the previous version.
+# A number fails only when its whole confidence interval is beyond the allowance. Raise one here, with the
+# reason in the commit, when a change is worth its price. `max` is an absolute limit.
+
+[per-document]
+instructions = { allowed = 0.02, better = "lower", unit = "M", title = "Server instructions per PDF" }
+allocated    = { allowed = 0.05, better = "lower", unit = "KB", title = "Server allocations per PDF" }
+cpu_ms       = { allowed = 0.02, better = "lower", unit = "ms", title = "CPU per PDF" }
+server_cpu_ms = { allowed = 0.05, better = "lower", unit = "ms", title = "Server CPU per PDF" }
+pdfs_s       = { allowed = 0.02, better = "higher", unit = "/s", title = "PDFs per second" }
+p50_ms       = { allowed = 0.03, better = "lower", unit = "ms", title = "Median latency" }
+p95_ms       = { allowed = 0.05, better = "lower", unit = "ms", title = "95th percentile latency" }
+container_mb = { allowed = 0.05, better = "lower", unit = "MB", title = "Container memory under load" }
+server_mb    = { allowed = 0.05, better = "lower", unit = "MB", title = "Server memory, highest" }
+first_ms     = { allowed = 0.10, better = "lower", unit = "ms", title = "First PDF of a new pod" }
+
+[per-start]
+ready_ms     = { allowed = 0.05, better = "lower", unit = "ms", title = "Start to ready" }
+
+[size]
+binary_mb    = { allowed = 0.02, better = "lower", unit = "MB", title = "Server binary", max = 12.0 }
+image_mb     = { allowed = 0.01, better = "lower", unit = "MB", title = "Image, uncompressed" }

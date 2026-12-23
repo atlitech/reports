@@ -13,7 +13,7 @@ use crate::{
     health::ConversionTracker,
     limiter::{Admission, Limiter, Permit},
     page::IsolatedPage,
-    telemetry::{self, Metrics, category::CONVERTER, engine_span},
+    telemetry::{self, Metrics, StageClock, category::CONVERTER, engine_span},
 };
 
 const OPEN_STAGE: &str = "Failed to open a browser page";
@@ -56,6 +56,7 @@ struct Progress {
     stage: &'static str,
     /// The span of the current stage.
     span: Span,
+    clock: StageClock,
     held: Held,
 }
 
@@ -197,11 +198,14 @@ impl HtmlToPdf {
                 "atli.reports.page.open",
                 atli.reports.browser.generation = tracing::field::Empty,
             ),
+            clock: StageClock::new(Arc::clone(&self.metrics)),
             held: Held {
                 page: None,
                 permit: Some(permit),
             },
         };
+        self.metrics.html_received(request.html.len());
+        progress.clock.enter("open");
         // Stopping drops the work wherever it is; what it holds is in `progress`.
         let worked = tokio::select! {
             biased;
@@ -233,6 +237,7 @@ impl HtmlToPdf {
 
         // The last stage ends here; closing the page is not part of it.
         progress.span = Span::none();
+        progress.clock.enter("close");
         if let Some(released) = progress.held.release() {
             let _ = released.await;
         }
@@ -260,6 +265,7 @@ impl HtmlToPdf {
             .map(|name| (name, options.wait_timeout));
 
         progress.span = engine_span!(parent: conversion.id(), "atli.reports.page.set_content");
+        progress.clock.enter("content");
         if let Some((name, _)) = signal {
             progress.stage = SIGNAL_STAGE;
             tracing::debug!(
@@ -277,6 +283,7 @@ impl HtmlToPdf {
             .await?;
 
         progress.stage = WAIT_STAGE;
+        progress.clock.enter("wait");
         progress.span = engine_span!(
             parent: conversion.id(),
             "atli.reports.page.wait",
@@ -285,15 +292,17 @@ impl HtmlToPdf {
         wait(page, signal).instrument(progress.span.clone()).await?;
 
         progress.stage = PRINT_STAGE;
+        progress.clock.enter("print");
         progress.span = engine_span!(
             parent: conversion.id(),
             "atli.reports.pdf.print",
             atli.reports.pdf.size = tracing::field::Empty,
         );
         let size = page
-            .print(&options, sink)
+            .print(&options, sink, || progress.clock.enter("stream"))
             .instrument(progress.span.clone())
             .await?;
+        self.metrics.pdf_written(size);
         for span in [&progress.span, conversion] {
             span.record("atli.reports.pdf.size", telemetry::integer(size));
         }

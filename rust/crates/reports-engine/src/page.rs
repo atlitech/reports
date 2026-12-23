@@ -188,6 +188,7 @@ impl IsolatedPage {
         &self,
         options: &PdfOptions,
         sink: &PdfSink,
+        printed_all: impl FnOnce(),
     ) -> Result<u64, EngineError> {
         #[derive(Deserialize)]
         struct Printed {
@@ -201,6 +202,7 @@ impl IsolatedPage {
         })?;
 
         // The browser has printed; what remains is moving the PDF out of it.
+        printed_all();
         let span = engine_span!(
             parent: Span::current().id(),
             "atli.reports.pdf.stream",

@@ -403,7 +403,7 @@ class Store:
             now = self.environment["images"].get(record["variant"])
             if now and record["image"] != now:
                 sys.exit(f"{self.directory} holds results of another {record['variant']} image. Use --fresh or --name.")
-        self.session = self.directory / f"session-{int(time.time())}.json"
+        self.session = self.directory / f"session-{time.time_ns()}.json"
         self.session.write_text(json.dumps(self.environment, indent=1))
         print(f"{suite}: {planned} measurements into {self.directory}, load {os.getloadavg()[0]:.1f}", flush=True)
 

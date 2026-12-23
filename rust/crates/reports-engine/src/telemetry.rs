@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use opentelemetry::{
     InstrumentationScope, KeyValue,
@@ -130,8 +136,74 @@ const QUEUE_WAIT_BUCKETS: [f64; 15] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0,
 ];
 
+/// In seconds. A stage takes milliseconds of a simple document and a minute of one that times out.
+const STAGE_BUCKETS: [f64; 14] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 30.0, 60.0,
+];
+
+/// In bytes, by fours: a one-page invoice is about 70 KB, and 64 MiB is over the default request limit.
+const SIZE_BUCKETS: [f64; 8] = [
+    4096.0,
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    4_194_304.0,
+    16_777_216.0,
+    67_108_864.0,
+];
+
+/// Bytes of `DevTools` messages this process has sent and received. Plain counters, because a conversion
+/// has dozens of messages and an instrument costs more than an atomic addition.
+pub(crate) static DEVTOOLS_SENT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DEVTOOLS_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// The stages of a conversion as a metric. They follow each other without gaps, so with the wait in the
+/// queue they add up to the conversion.
+#[derive(Debug)]
+pub(crate) struct StageClock {
+    metrics: Arc<Metrics>,
+    current: Option<(&'static str, Instant)>,
+}
+
+impl StageClock {
+    pub(crate) const fn new(metrics: Arc<Metrics>) -> Self {
+        Self {
+            metrics,
+            current: None,
+        }
+    }
+
+    /// Ends the current stage, however it went, and starts `stage`.
+    pub(crate) fn enter(&mut self, stage: &'static str) {
+        let now = Instant::now();
+        self.end(now);
+        self.current = Some((stage, now));
+    }
+
+    fn end(&mut self, now: Instant) {
+        if let Some((stage, since)) = self.current.take() {
+            self.metrics.stage_duration.record(
+                (now - since).as_secs_f64(),
+                &[KeyValue::new("stage", stage)],
+            );
+        }
+    }
+}
+
+impl Drop for StageClock {
+    fn drop(&mut self) {
+        self.end(Instant::now());
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Metrics {
+    stage_duration: Histogram<f64>,
+    html_size: Histogram<u64>,
+    pdf_size: Histogram<u64>,
+    rejections: Counter<u64>,
+    launch_duration: Histogram<f64>,
     conversion_duration: Histogram<f64>,
     active_conversions: UpDownCounter<i64>,
     queue_length: UpDownCounter<i64>,
@@ -152,7 +224,58 @@ impl Metrics {
     }
 
     pub(crate) fn new(meter: &Meter) -> Self {
+        meter
+            .u64_observable_counter("atli.reports.devtools.io")
+            .with_unit("By")
+            .with_description("Bytes of DevTools messages to and from the browser.")
+            .with_callback(|observer| {
+                for (counter, direction) in [
+                    (&DEVTOOLS_SENT, "transmit"),
+                    (&DEVTOOLS_RECEIVED, "receive"),
+                ] {
+                    observer.observe(
+                        counter.load(Ordering::Relaxed),
+                        &[KeyValue::new("network.io.direction", direction)],
+                    );
+                }
+            })
+            .build();
+        let size = |name, description| {
+            meter
+                .u64_histogram(name)
+                .with_unit("By")
+                .with_description(description)
+                .with_boundaries(SIZE_BUCKETS.to_vec())
+                .build()
+        };
         Self {
+            stage_duration: meter
+                .f64_histogram("atli.reports.stage.duration")
+                .with_unit("s")
+                .with_description("Duration of each stage of a conversion after the queue.")
+                .with_boundaries(STAGE_BUCKETS.to_vec())
+                .build(),
+            html_size: size(
+                "atli.reports.html.size",
+                "Size of the HTML of conversions that got a slot.",
+            ),
+            pdf_size: size(
+                "atli.reports.pdf.size",
+                "Size of the PDFs of successful conversions.",
+            ),
+            rejections: meter
+                .u64_counter("atli.reports.queue.rejections")
+                .with_unit("{conversion}")
+                .with_description(
+                    "Conversions refused because the queue was full or the wait too long.",
+                )
+                .build(),
+            launch_duration: meter
+                .f64_histogram("atli.reports.browser.launch.duration")
+                .with_unit("s")
+                .with_description("Time to start a browser and connect to it, or to fail.")
+                .with_boundaries(vec![0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0])
+                .build(),
             conversion_duration: meter
                 .f64_histogram("atli.reports.conversion.duration")
                 .with_unit("s")
@@ -207,6 +330,24 @@ impl Metrics {
             .record(duration.as_secs_f64(), &[KeyValue::new("outcome", outcome)]);
     }
 
+    pub(crate) fn html_received(&self, bytes: usize) {
+        self.html_size.record(bytes as u64, &[]);
+    }
+
+    pub(crate) fn pdf_written(&self, bytes: u64) {
+        self.pdf_size.record(bytes, &[]);
+    }
+
+    /// `reason` is `queue_full` or `queue_timeout`.
+    pub(crate) fn rejected(&self, reason: &'static str) {
+        self.rejections.add(1, &[KeyValue::new("reason", reason)]);
+    }
+
+    pub(crate) fn launch_finished(&self, duration: Duration, outcome: &'static str) {
+        self.launch_duration
+            .record(duration.as_secs_f64(), &[KeyValue::new("outcome", outcome)]);
+    }
+
     pub(crate) fn slot_taken(&self) {
         self.active_conversions.add(1, &[]);
     }
@@ -232,8 +373,9 @@ impl Metrics {
         self.browser_crashes.add(1, &[]);
     }
 
-    pub(crate) fn browser_recycled(&self) {
-        self.browser_recycles.add(1, &[]);
+    pub(crate) fn browser_recycled(&self, reason: &'static str) {
+        self.browser_recycles
+            .add(1, &[KeyValue::new("reason", reason)]);
     }
 }
 

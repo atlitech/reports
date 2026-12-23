@@ -28,7 +28,10 @@ use super::{
     json::{Malformed, members, string_contents},
     pipe::{self, PipeReader},
 };
-use crate::{error::EngineError, telemetry::category::CONNECTION};
+use crate::{
+    error::EngineError,
+    telemetry::{DEVTOOLS_RECEIVED, DEVTOOLS_SENT, category::CONNECTION},
+};
 
 /// The largest message the connection accepts. A bigger one means something is badly wrong.
 const MAX_MESSAGE_SIZE: usize = 512 * 1024 * 1024;
@@ -365,6 +368,7 @@ impl Connection {
                     // The sender gave up before its turn came.
                     continue;
                 }
+                DEVTOOLS_SENT.fetch_add(json.len() as u64, Ordering::Relaxed);
                 writer.send(json).await?;
                 if let Some(command) = self.0.lock().pending.get_mut(&id) {
                     command.sent = Some(Instant::now());
@@ -390,6 +394,7 @@ impl Connection {
             loop {
                 match reader.next().await {
                     Ok(message) => {
+                        DEVTOOLS_RECEIVED.fetch_add(message.len() as u64, Ordering::Relaxed);
                         if let Err(error) = self.dispatch(&message) {
                             // One malformed message must not take the connection down.
                             tracing::warn!(

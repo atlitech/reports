@@ -11,7 +11,9 @@ mod http_service;
 mod logging;
 mod openapi;
 mod options;
+mod pod;
 mod problems;
+mod prometheus;
 mod request;
 mod security;
 mod settings;
@@ -30,6 +32,7 @@ use tracing_subscriber::{
 
 /// Runs the server until SIGTERM or SIGINT.
 pub async fn run(arguments: Vec<String>) -> Result<(), StartupError> {
+    std::sync::LazyLock::force(&telemetry::STARTED);
     let config = load(std::env::vars(), arguments)?;
 
     // Every line is kept: a full queue holds the writer up, as in .NET.
@@ -39,6 +42,10 @@ pub async fn run(arguments: Vec<String>) -> Result<(), StartupError> {
     let exporters = telemetry::Exporters::from_config(&config)?;
     install_subscriber(&config, console, exporters.as_ref())?;
 
+    if let Some(exporters) = &exporters {
+        exporters.serve_metrics(&config).await?;
+        pod::observe(&opentelemetry::global::meter("Atli.Reports.Server"));
+    }
     let result = serve(&config, exporters.is_some()).await;
     if let Some(exporters) = exporters {
         // It waits for threads that need this runtime.
@@ -59,6 +66,9 @@ async fn serve(config: &Config, exporting: bool) -> Result<(), StartupError> {
 
     let server = Server::build(config, exporting, Overrides::default()).await?;
     let running = server.start().await?;
+    if exporting {
+        telemetry::started_listening();
+    }
     tracing::info!(target: LIFETIME, "Application started. Press Ctrl+C to shut down.");
     tracing::info!(target: LIFETIME, "Hosting environment: {}", settings::environment(config));
     tracing::info!(target: LIFETIME, "Content root path: {}", settings::content_root(config).display());
@@ -83,6 +93,10 @@ fn install_subscriber(
         .with_filter(FilterFn::new(move |metadata| levels.enabled(metadata)));
     let exported = match exporters {
         None => None,
+        Some(exporters) if !telemetry::Exporters::traces(config) => {
+            opentelemetry::global::set_meter_provider(exporters.meter.clone());
+            None
+        }
         Some(exporters) => {
             opentelemetry::global::set_meter_provider(exporters.meter.clone());
             let of_request = |metadata: &tracing::Metadata<'_>| {
@@ -112,9 +126,11 @@ fn install_subscriber(
             Some(traces.and_then(logs))
         }
     };
-    tracing_subscriber::registry()
-        .with(console)
-        .with(exported)
-        .try_init()
-        .map_err(|error| StartupError::invalid(error.to_string()))
+    let subscriber = tracing_subscriber::registry().with(console);
+    // Not an absent layer: that one wants every span, and then each request makes its spans for nobody.
+    match exported {
+        None => subscriber.try_init(),
+        Some(exported) => subscriber.with(exported).try_init(),
+    }
+    .map_err(|error| StartupError::invalid(error.to_string()))
 }

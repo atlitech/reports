@@ -66,6 +66,7 @@ impl Limiter {
             return Ok(Admission::Granted(Permit(Arc::clone(self))));
         }
         if state.queue.len() >= self.max_queue_length {
+            self.metrics.rejected("queue_full");
             return Err(EngineError::Busy(format!(
                 "The engine is busy: {} conversions are running and {} are waiting, the most allowed.",
                 state.active,
@@ -169,6 +170,7 @@ impl Waiting {
             .ok_or_else(|| EngineError::Unexpected("the wait had already ended".to_owned()))?;
         // A slot handed over just as the wait timed out is kept: the conversion got its turn.
         if !in_time && limiter.leave_queue(self.id) {
+            limiter.metrics.rejected("queue_timeout");
             return Err(EngineError::Busy(format!(
                 "The engine is busy: the conversion waited {}s for a turn.",
                 seconds(timeout)
