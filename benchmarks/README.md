@@ -91,7 +91,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s benchmarks/azure-sandb
 
 | Suite | Project | Measures |
 |---|---|---|
-| Load comparison | [`Atli.Reports.Benchmarks.Load`](Atli.Reports.Benchmarks.Load) + [`load/compose.yaml`](load/compose.yaml) | Throughput, latency percentiles, errors, CPU and memory of `Atli.Reports.Server` and Gotenberg, each in a container with the same limits |
+| Load comparison | [`Atli.Reports.Benchmarks.Load`](Atli.Reports.Benchmarks.Load) + [`load/compose.yaml`](load/compose.yaml) | Throughput, latency percentiles, errors, CPU and memory of the Reports server and Gotenberg, each in a container with the same limits |
 | Micro-benchmarks | [`Atli.Reports.Benchmarks`](Atli.Reports.Benchmarks) (BenchmarkDotNet) | Latency and managed allocations of both `IHtmlToPdfConverter.ConvertAsync` overloads, in-process |
 
 ### Fixtures
@@ -178,10 +178,10 @@ between targets, and *Anomalies* flags any mismatch.
 Each side runs with its **shipped defaults**; the only per-request settings are those needed to
 print the same document.
 
-| | Atli.Reports.Server | Gotenberg |
+| | Reports server | Gotenberg |
 |---|---|---|
-| Image | Built from [`src/Atli.Reports.Server/Dockerfile`](../src/Atli.Reports.Server/Dockerfile) as `atli-reports-server:bench`: the NativeAOT server on Ubuntu 26.04 with `chrome-headless-shell` from Chrome for Testing (the version the Dockerfile pins, unless the `CHROME_VERSION` build argument overrides it) | Gotenberg 9, pinned in [Compose](load/compose.yaml) by multi-arch digest (Chromium only, no LibreOffice) |
-| Server settings | The image's defaults: [`appsettings.json`](../src/Atli.Reports.Server/appsettings.json) sets `WarmUpOnStartup`, `Headless`, `DisableDevShmUsage`, a 30 s `CommandTimeout`, a 60 s `ConversionTimeout`, and a queue of 100 with a 30 s `QueueTimeout`; the Dockerfile sets `Browser:ExecutablePath`. Chromium's sandbox is on, under the Compose file's `seccomp` profile ([`deploy/seccomp`](../deploy/seccomp/README.md)); results recorded before that change ran with `NoSandbox`. `MaxConcurrentConversions` keeps its default, the processor count clamped to 2–8 (2 under `cpus: 2`). No `ReportsEngine__*` overrides | Defaults: `--chromium-max-concurrency=6`, `--chromium-max-queue-size=0` (unbounded), `--chromium-restart-after=100`, `--chromium-auto-start=false`, `--api-timeout=30s` |
+| Image | Built from [`rust/Dockerfile`](../rust/Dockerfile) as `atli-reports-server:bench`: the Rust server on Ubuntu 26.04 with `chrome-headless-shell` from Chrome for Testing (the version the Dockerfile pins, unless the `CHROME_VERSION` build argument overrides it) | Gotenberg 9, pinned in [Compose](load/compose.yaml) by multi-arch digest (Chromium only, no LibreOffice) |
+| Server settings | The image's defaults: [`appsettings.json`](../rust/crates/reports-server/appsettings.json) sets `WarmUpOnStartup`, `Headless`, `DisableDevShmUsage`, a 30 s `CommandTimeout`, a 60 s `ConversionTimeout`, and a queue of 100 with a 30 s `QueueTimeout`; the Dockerfile sets `Browser:ExecutablePath`. Chromium's sandbox is on, under the Compose file's `seccomp` profile ([`deploy/seccomp`](../deploy/seccomp/README.md)); results recorded before that change ran with `NoSandbox`. `MaxConcurrentConversions` keeps its default, one for each CPU, up to 8 (2 under `cpus: 2`). No `ReportsEngine__*` overrides | Defaults: `--chromium-max-concurrency=6`, `--chromium-max-queue-size=0` (unbounded), `--chromium-restart-after=100`, `--chromium-auto-start=false`, `--api-timeout=30s` |
 | Logging | Default (`Information`) | Default (`info`, one access line per request) |
 | Per request | `paperSize: a4`, margins 0.4, `printBackground: true`; `waitForSignal` for `chart` | `paperWidth=8.27`, `paperHeight=11.69`, margins 0.4, `printBackground=true`, `nativeTaggedPdf=true`; `waitForExpression` for `chart` |
 

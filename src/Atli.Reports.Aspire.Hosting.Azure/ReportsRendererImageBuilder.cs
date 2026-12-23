@@ -10,16 +10,14 @@ namespace Aspire.Hosting;
 
 internal static class ReportsRendererImageBuilder
 {
+  private const string Dockerfile = "rust/Dockerfile";
+
   private static readonly string[] SourcePaths =
   [
-    "global.json",
-    "Directory.Build.props",
-    "Directory.Packages.props",
-    ".editorconfig",
-    "src/Atli.Reports.Engine",
-    "src/Atli.Reports.Client",
-    "src/Atli.Reports.Hosting",
-    "src/Atli.Reports.Server",
+    Dockerfile,
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/crates",
   ];
 
   internal static async Task CheckPrerequisitesAsync(
@@ -27,10 +25,10 @@ internal static class ReportsRendererImageBuilder
     CancellationToken cancellationToken
   )
   {
-    if (!File.Exists(Path.Combine(resource.RepositoryRoot, "src/Atli.Reports.Server/Dockerfile")))
+    if (!File.Exists(Path.Combine(resource.RepositoryRoot, Dockerfile)))
     {
       throw new InvalidOperationException(
-        "The renderer source must be an Atli Reports checkout containing src/Atli.Reports.Server/Dockerfile."
+        $"The renderer source must be an Atli Reports checkout containing {Dockerfile}."
       );
     }
     await RunAsync("git", ["--version"], null, cancellationToken).ConfigureAwait(false);
@@ -116,7 +114,7 @@ internal static class ReportsRendererImageBuilder
       .Split('\0', StringSplitOptions.RemoveEmptyEntries)
       .Order(StringComparer.Ordinal)
       .ToArray();
-    if (!files.Contains("src/Atli.Reports.Server/Dockerfile", StringComparer.Ordinal))
+    if (!files.Contains(Dockerfile, StringComparer.Ordinal))
     {
       throw new InvalidOperationException(
         "The renderer Dockerfile must be tracked in the Reports checkout."
@@ -152,10 +150,7 @@ internal static class ReportsRendererImageBuilder
       hash.AppendData(SHA256.HashData(bytes));
       await File.WriteAllBytesAsync(destination, bytes, cancellationToken).ConfigureAwait(false);
     }
-    File.Copy(
-      Path.Combine(staging, "src/Atli.Reports.Server/Dockerfile"),
-      Path.Combine(staging, "Dockerfile")
-    );
+    File.Copy(Path.Combine(staging, Dockerfile), Path.Combine(staging, "Dockerfile"));
     return "reports-" + Convert.ToHexStringLower(hash.GetHashAndReset())[..24];
   }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise JWT discovery and RSA validation in the shipped NativeAOT container.
+"""Exercise JWT discovery and RSA validation in the shipped container.
 
 Usage: python3 .github/scripts/smoke-test-server-jwt.py <image>
 Requires Python 3.10+, OpenSSL, and Docker; no Python packages are needed. A temporary HTTPS
@@ -148,7 +148,7 @@ def request(url, token=None, convert=False):
     body = None
     if convert:
         headers["Content-Type"] = "application/json"
-        body = json.dumps({"html": "<!doctype html><h1>Authenticated NativeAOT conversion</h1>"}).encode()
+        body = json.dumps({"html": "<!doctype html><h1>Authenticated conversion</h1>"}).encode()
     if token is not None:
         headers["Authorization"] = "Bearer " + token
     outgoing = urllib.request.Request(url, data=body, headers=headers)
@@ -277,7 +277,7 @@ def main():
             run("docker", "stop", "--time", "30", container, timeout=40)
             if run("docker", "inspect", "--format", "{{.State.ExitCode}}", container).strip() != b"0":
                 raise RuntimeError("The JWT container did not stop cleanly")
-            print(f"NativeAOT JWT smoke test passed: {arguments.image}", flush=True)
+            print(f"JWT smoke test passed: {arguments.image}", flush=True)
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             print(f"::error::{error}", file=sys.stderr)
             if started_container:

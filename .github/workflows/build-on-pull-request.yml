@@ -97,6 +97,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      server: ${{ steps.paths.outputs.server }}
+      aspire: ${{ steps.paths.outputs.aspire }}
       runtime: ${{ steps.paths.outputs.runtime }}
       devcontainer: ${{ steps.paths.outputs.devcontainer }}
       benchmark: ${{ steps.paths.outputs.benchmark }}
@@ -113,12 +115,12 @@ jobs:
 
   server-dependencies:
     needs: dependency-paths
-    if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.runtime == 'true'
-    uses: ./.github/workflows/server-image.yml
+    if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.server == 'true'
+    uses: ./.github/workflows/rust.yml
 
   aspire-dependencies:
     needs: dependency-paths
-    if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.runtime == 'true'
+    if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.aspire == 'true'
     uses: ./.github/workflows/aspire-e2e.yml
 
   provisioner-dependencies:

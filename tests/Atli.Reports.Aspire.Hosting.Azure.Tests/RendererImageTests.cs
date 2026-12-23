@@ -31,9 +31,7 @@ public class RendererImageTests
     );
     await Assert.That(File.Exists(System.IO.Path.Combine(first.Path, "private-key"))).IsFalse();
     await Assert
-      .That(
-        File.Exists(System.IO.Path.Combine(first.Path, "src/Atli.Reports.Server/untracked.txt"))
-      )
+      .That(File.Exists(System.IO.Path.Combine(first.Path, "rust/crates/untracked.txt")))
       .IsFalse();
     await Assert
       .That(File.ReadAllText(System.IO.Path.Combine(first.Path, "Dockerfile")))
@@ -46,7 +44,7 @@ public class RendererImageTests
     );
     await Assert.That(sameName).IsEqualTo(firstName);
     File.WriteAllText(
-      System.IO.Path.Combine(checkout.Path, "src/Atli.Reports.Server/Program.cs"),
+      System.IO.Path.Combine(checkout.Path, "rust/crates/main.rs"),
       "changed working tree"
     );
     using var changed = new TemporaryDirectory();
@@ -57,9 +55,7 @@ public class RendererImageTests
     );
     await Assert.That(changedName).IsNotEqualTo(firstName);
     await Assert
-      .That(
-        File.ReadAllText(System.IO.Path.Combine(changed.Path, "src/Atli.Reports.Server/Program.cs"))
-      )
+      .That(File.ReadAllText(System.IO.Path.Combine(changed.Path, "rust/crates/main.rs")))
       .IsEqualTo("changed working tree");
   }
 
@@ -69,7 +65,7 @@ public class RendererImageTests
     using var checkout = new SourceCheckout();
     await checkout.InitializeAsync();
     using var external = new TemporaryDirectory();
-    var source = System.IO.Path.Combine(checkout.Path, "src/Atli.Reports.Server");
+    var source = System.IO.Path.Combine(checkout.Path, "rust/crates");
     Directory.Move(source, System.IO.Path.Combine(external.Path, "server"));
     Directory.CreateSymbolicLink(source, System.IO.Path.Combine(external.Path, "server"));
     using var staged = new TemporaryDirectory();
@@ -113,23 +109,14 @@ public class RendererImageTests
 
     public async Task InitializeAsync()
     {
-      Directory.CreateDirectory(System.IO.Path.Combine(Path, "src/Atli.Reports.Server"));
-      File.WriteAllText(
-        System.IO.Path.Combine(Path, "src/Atli.Reports.Server/Dockerfile"),
-        "FROM scratch\n"
-      );
-      File.WriteAllText(
-        System.IO.Path.Combine(Path, "src/Atli.Reports.Server/Program.cs"),
-        "original"
-      );
-      File.WriteAllText(System.IO.Path.Combine(Path, "global.json"), "{}");
+      Directory.CreateDirectory(System.IO.Path.Combine(Path, "rust/crates"));
+      File.WriteAllText(System.IO.Path.Combine(Path, "rust/Dockerfile"), "FROM scratch\n");
+      File.WriteAllText(System.IO.Path.Combine(Path, "rust/crates/main.rs"), "original");
+      File.WriteAllText(System.IO.Path.Combine(Path, "rust/Cargo.toml"), "[workspace]");
       await GitAsync("init");
-      await GitAsync("add", "global.json", "src");
+      await GitAsync("add", "rust");
       File.WriteAllText(System.IO.Path.Combine(Path, "private-key"), "secret");
-      File.WriteAllText(
-        System.IO.Path.Combine(Path, "src/Atli.Reports.Server/untracked.txt"),
-        "secret"
-      );
+      File.WriteAllText(System.IO.Path.Combine(Path, "rust/crates/untracked.txt"), "secret");
     }
 
     private async Task GitAsync(params string[] arguments)

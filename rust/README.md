@@ -12,15 +12,14 @@ curl http://localhost:8080/convert --output hello.pdf \
 
 ## State
 
-**Not in production, and not published.** The workflows on GitHub check every change and keep nothing for users. What is
-missing first: a pipeline that publishes the image, and runs on AMD64 nodes, on a managed cluster, and for days.
-[deploy/README.md](deploy/README.md#publishing) has the steps, and beside them what was measured and what was not.
+**A preview, not yet proven in production.** A GitHub release publishes it as `ghcr.io/atlitech/reports-server`, from
+0.27.0 on. What it has not done yet: serve real traffic, run on a managed cluster or in Azure Container Apps Sandboxes, and
+run for days. [deploy/README.md](../deploy/README.md) has what was measured, how it is published, and the way back.
 
-The [.NET server](../src/Atli.Reports.Server) is the one that is released. This one started as its port and is meant to
-replace it as the server. The .NET *engine* stays, for Blazor and for applications that embed it. Both servers have the same
-`POST /convert`, kinds of error, and names of settings, so `Atli.Reports.Client` works with either, which
-[a check](conformance-dotnet-client/run.sh) proves on every change. [DIFFERENCES.md](DIFFERENCES.md) has everything that
-is not the same.
+It replaced a .NET server, which the image was up to 0.26.2 and whose port it started as. The .NET *engine* stays, for
+Blazor and for applications that embed it. `POST /convert`, the kinds of error, and the names of settings are the same, so
+`Atli.Reports.Client` works with both, which [a check](conformance-dotnet-client/run.sh) proves on every change.
+[DIFFERENCES.md](DIFFERENCES.md) has everything that is not the same.
 
 ## Build and run
 
@@ -43,7 +42,7 @@ cargo run --package reports-server -- --ReportsServer:Authentication:Mode=None -
 [docs/engine/server.md](../docs/engine/server.md) describes the endpoints and settings. A setting is an environment
 variable (`ReportsEngine__ConversionTimeout`) or an argument (`--ReportsEngine:ConversionTimeout=00:00:30`). One that
 cannot work stops the start and is named with its value and what is allowed; one that does nothing, for example because it
-is misspelled, is a warning in the log. Where [DIFFERENCES.md](DIFFERENCES.md) disagrees with those documents, it is right.
+is misspelled, is a warning in the log.
 
 ## Test
 
@@ -62,7 +61,7 @@ round? `bun rust/bench/compare.ts` has the last word: first what users notice, w
 
 ## Deploy
 
-[deploy/README.md](deploy/README.md) has the Kubernetes manifests, sizes for pods, the reason for each value, and what to
+[deploy/README.md](../deploy/README.md) has the Kubernetes manifests, sizes for pods, the reason for each value, and what to
 do with tenants that distrust each other.
 
 ## Where to read on

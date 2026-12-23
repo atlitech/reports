@@ -17,7 +17,7 @@ Compares two versions of the Rust server in small containers: better, worse, or 
 
   compare.ts                                 the working tree against the previous round (about 15 minutes)
   compare.ts --base REV --candidate REV      any two Git revisions, or names of images
-  compare.ts --base dotnet                   against the .NET server of the working tree
+  compare.ts --base dotnet                   against the last .NET server, 0.26.2
   compare.ts --only counts,size              what needs no quiet machine (about 2 minutes)
   compare.ts --cells short@1 --only load     one scenario (about 4 minutes)
   compare.ts --set full                      every scenario at every size (over an hour)

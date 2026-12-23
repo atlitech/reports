@@ -109,7 +109,7 @@ builder.AddReportsServer("reports").WithImageTag("0.26.2");
 
 builder
   .AddReportsServer("reports")
-  .WithDockerfile("../reports", "src/Atli.Reports.Server/Dockerfile");
+  .WithDockerfile("../reports", "rust/Dockerfile");
 ```
 
 `WithDockerfile` builds the image from a clone of the repository (the context path is relative to
@@ -157,6 +157,6 @@ deletion separately with `allowTenantManagement: true` on gateway API-key authen
 
 - [Aspire guide](https://github.com/atlitech/reports/blob/main/docs/aspire.md): the AppHost, the
   app, Blazor reports, image versions, and deployment
-- [Atli.Reports.Server](https://github.com/atlitech/reports/blob/main/docs/engine/server.md): the
+- [The Reports server](https://github.com/atlitech/reports/blob/main/docs/engine/server.md): the
   `/convert` contract and the container image
 - [Engine configuration reference](https://github.com/atlitech/reports/blob/main/docs/engine/architecture.md#configuration-reference)

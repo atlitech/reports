@@ -6,7 +6,7 @@ use reports_core::{TimeSpan, config::Config};
 use reports_engine::EngineOptions;
 use reports_server::{Overrides, Server};
 
-const MANIFEST: &str = include_str!("../../../deploy/kubernetes/reports.yaml");
+const MANIFEST: &str = include_str!("../../../../deploy/kubernetes/reports.yaml");
 
 /// What follows `key:` in the first line of the manifest that starts with it and is no comment.
 fn value(key: &str) -> &'static str {

@@ -7,25 +7,26 @@ name: Rust server
 # Every night, only the advisories: a dependency can become vulnerable without a change here.
 
 on:
-  pull_request:
+  # For a pull request, build-on-pull-request.yml calls it when .github/scripts/dependency-paths.py says so, and
+  # requires it to pass.
+  workflow_call:
+  push:
     branches: [ "main" ]
-    paths: &paths
+    paths:
       - "rust/**"
       - "!rust/**.md"
-      - "deploy/seccomp/**"
+      - "deploy/**"
       - "benchmarks/fixtures/**"
       - "scripts/create-reports-api-key.sh"
       - ".devcontainer/tools/chrome-headless-shell-install.sh"
       - ".github/dependency-pins.json"
       - ".github/scripts/chrome-headless-shell.sh"
+      - ".github/scripts/chromium-seccomp-profile.py"
       - ".github/scripts/seccomp-probe.pl"
       - ".github/scripts/smoke-test-*"
       - ".github/scripts/validate-kubernetes-security.sh"
       - ".github/workflows/rust.yml"
       - "src/Atli.Reports.Client/**"
-  push:
-    branches: [ "main" ]
-    paths: *paths
   schedule:
     - cron: "7 5 * * *"
   workflow_dispatch:
@@ -55,6 +56,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The profile the image is tested with must be the pinned upstream one and Chromium's rules, nothing else.
+      - name: Check the seccomp profile against moby/profiles
+        if: github.event_name != 'schedule'
+        run: python3 .github/scripts/chromium-seccomp-profile.py check
       - name: Install cargo-deny
         run: |
           curl -fsSLo "$RUNNER_TEMP/cargo-deny.tar.gz" \
@@ -80,7 +85,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C "$RUNNER_TEMP/tools" kubeconform
           for version in 1.33.0 1.36.0; do
             for manifests in kubernetes beside-dotnet; do
-              kubectl kustomize "rust/deploy/$manifests" > "$RUNNER_TEMP/$manifests.yaml"
+              kubectl kustomize "deploy/$manifests" > "$RUNNER_TEMP/$manifests.yaml"
               kubeconform -strict -summary -kubernetes-version "$version" "$RUNNER_TEMP/$manifests.yaml"
             done
           done
@@ -168,7 +173,7 @@ jobs:
       matrix: *machines
     steps:
       - *checkout
-      # As in server-image.yml: an image that depended on the builder's umask would fail its smoke test.
+      # An image that depended on the builder's umask would fail its smoke test.
       - name: Give the checkout a umask 077 checkout's modes
         run: chmod -R go-rwx .
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -263,8 +268,6 @@ jobs:
           name: rust-image-amd64
       - *load
       - name: Validate the manifests in a disposable cluster
-        env:
-          MANIFESTS: rust/deploy/kubernetes
         run: |
           curl -fsSLo "$RUNNER_TEMP/kind" \
             "https://github.com/kubernetes-sigs/kind/releases/download/$(jq -r .kind.version .github/dependency-pins.json)/kind-linux-amd64"

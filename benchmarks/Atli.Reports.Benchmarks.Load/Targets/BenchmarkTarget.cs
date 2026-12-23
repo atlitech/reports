@@ -68,7 +68,7 @@ internal abstract class BenchmarkTarget(
 }
 
 /// <summary>
-/// Atli.Reports.Server: <c>POST /convert</c> with a JSON body.
+/// The reports server: <c>POST /convert</c> with a JSON body.
 /// </summary>
 internal sealed class AtliTarget(int port, string name = "atli")
   : BenchmarkTarget(name, name, new Uri($"http://localhost:{port}/"), "health/ready")

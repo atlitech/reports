@@ -697,8 +697,7 @@ def tenants(ctx):
 
 
 def build_tools():
-    for project in ["Atli.Reports.Provisioner", "Atli.Reports.Server"]:
-        run(["dotnet", "build", str(REPO / "src" / project), "-c", "Release", "-nologo", "-v", "q"], timeout=900)
+    run(["dotnet", "build", str(REPO / "src/Atli.Reports.Provisioner"), "-c", "Release", "-nologo", "-v", "q"], timeout=900)
 
 
 # ---------------------------------------------------------------------------------------------

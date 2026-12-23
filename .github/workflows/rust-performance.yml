@@ -7,7 +7,7 @@ name: Rust performance
 # machine, and each scenario has a machine of its own, so nothing is compared across machines.
 #
 # Every change is measured on arm64 in about ten minutes. At night, and by hand, every scenario at every size on both
-# architectures. By hand it also compares any two revisions, or a revision with the .NET server (base: dotnet).
+# architectures. By hand it also compares any two revisions.
 
 on:
   push:
@@ -27,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: "Compare with this revision, or `dotnet` (default: the previous round)"
+        description: "Compare with this revision (default: the previous round)"
         type: string
       candidate:
         description: "The revision to judge (default: the branch above)"
@@ -86,9 +86,7 @@ jobs:
           # A branch of the repository exists here only as origin's.
           commit() { git rev-parse --verify --quiet "$1^{commit}" || git rev-parse --verify "origin/$1^{commit}"; }
           candidate="$(commit "${CANDIDATE:-HEAD}")"
-          if [ "$BASE" = dotnet ]; then
-            base=dotnet
-          elif [ -n "$BASE" ]; then
+          if [ -n "$BASE" ]; then
             base="$(commit "$BASE")"
           else
             base="$(bun rust/bench/compare.ts --candidate "$candidate" --print-base)"
@@ -120,7 +118,6 @@ jobs:
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
         run: |
           mkdir "$RUNNER_TEMP/base" "$RUNNER_TEMP/candidate"
-          if [ "$BASE" = dotnet ]; then BASE=$CANDIDATE; fi
           git archive "$BASE" | tar -x -C "$RUNNER_TEMP/base"
           git archive "$CANDIDATE" | tar -x -C "$RUNNER_TEMP/candidate"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -132,13 +129,13 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ runner.temp }}/base
-          file: ${{ runner.temp }}/base/${{ needs.plan.outputs.base == 'dotnet' && 'src/Atli.Reports.Server' || 'rust' }}/Dockerfile
+          file: ${{ runner.temp }}/base/rust/Dockerfile
           tags: rustexp-compare:base
-          labels: ${{ needs.plan.outputs.base != 'dotnet' && format('org.opencontainers.image.revision={0}', needs.plan.outputs.base) || '' }}
+          labels: org.opencontainers.image.revision=${{ needs.plan.outputs.base }}
           load: true
           provenance: false
           cache-from: type=gha,scope=rust-performance-${{ matrix.machine.arch }}
-          cache-to: ${{ needs.plan.outputs.base != 'dotnet' && github.event_name != 'pull_request' && matrix.machine.arch == 'arm64' && 'type=gha,mode=max,scope=rust-performance-arm64' || '' }}
+          cache-to: ${{ github.event_name != 'pull_request' && matrix.machine.arch == 'arm64' && 'type=gha,mode=max,scope=rust-performance-arm64' || '' }}
       - name: Build the candidate
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -245,7 +242,7 @@ jobs:
       # valgrind does not run the .NET server.
       - name: Count
         env:
-          PARTS: ${{ needs.plan.outputs.base == 'dotnet' && 'size' || 'counts,size' }}
+          PARTS: counts,size
         run: |
           bun rust/bench/compare.ts --base rustexp-compare:base --candidate rustexp-compare:candidate --no-build \
             --only "$PARTS" --name ci --no-summary

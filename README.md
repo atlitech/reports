@@ -19,7 +19,7 @@ browser over the Chrome DevTools Protocol, and turns Blazor components into PDF 
 | [`Atli.Reports.Blazor`](src/Atli.Reports.Blazor) and [`Atli.Reports.Blazor.Components`](src/Atli.Reports.Blazor.Components) | Turn Blazor components into PDF or HTML reports. Map a component to an HTTP endpoint, or render it from your own code. | NuGet [Blazor](https://www.nuget.org/packages/Atli.Reports.Blazor) and [Components](https://www.nuget.org/packages/Atli.Reports.Blazor.Components) |
 | [`Atli.Reports.Blazor.Tailwind`](src/Atli.Reports.Blazor.Tailwind) | Compiles a separate Tailwind v4 stylesheet for each report during build and publish. Includes the standalone compiler integration and report registration helpers. | [NuGet](https://www.nuget.org/packages/Atli.Reports.Blazor.Tailwind) |
 | [`Atli.Reports.Blazor.Tailwind.Discovery`](src/Atli.Reports.Blazor.Tailwind.Discovery) | Exports component dependency and class manifests from Razor libraries for automatic nested component discovery. | [Build-only NuGet package](https://www.nuget.org/packages/Atli.Reports.Blazor.Tailwind.Discovery) |
-| [`Atli.Reports.Server`](src/Atli.Reports.Server) | A NativeAOT HTTP service that converts HTML to PDF at `POST /convert`. Its image includes `chrome-headless-shell`. | `ghcr.io/atlitech/reports-server:0.26.2` |
+| [The server](rust) | An HTTP service in Rust that converts HTML to PDF at `POST /convert`. Its image includes `chrome-headless-shell`. Up to 0.26.2 it was a .NET service with the same API. | `ghcr.io/atlitech/reports-server:0.26.2` |
 | [`Atli.Reports.Provisioner`](src/Atli.Reports.Provisioner) | Creates, updates, and deletes per-tenant renderers in Azure Container Apps Sandboxes. | `ghcr.io/atlitech/reports-provisioner:0.26.2` |
 | [`Atli.Reports.Aspire.Hosting`](src/Atli.Reports.Aspire.Hosting) | Runs the Reports server in an Aspire AppHost and configures health checks, telemetry, and the connection string for clients. See the [Aspire guide](docs/aspire.md). | [NuGet](https://www.nuget.org/packages/Atli.Reports.Aspire.Hosting) |
 | [`Atli.Reports.Aspire.Hosting.Azure`](src/Atli.Reports.Aspire.Hosting.Azure) | Deploys the gateway, provisioning service, and isolated Azure Sandbox renderers through Aspire, including networking, identities, Key Vault records, and renderer-image preparation. See the [Azure deployment guide](docs/azure-hosted-reports.md). | [NuGet](https://www.nuget.org/packages/Atli.Reports.Aspire.Hosting.Azure) |
@@ -150,7 +150,7 @@ curl --config .reports-secrets/client.curl -X POST http://localhost:8080/convert
   --output hello.pdf
 ```
 
-To build the server from source, run `docker compose up --build` in `src/Atli.Reports.Server`.
+To build the server from source, run `docker compose -f deploy/docker-compose.yml up --build`.
 Compose uses the same generated credentials.
 
 The options mirror `PdfOptions`: `orientation`, `paperSize` (`letter`, `a4`, `a3`, `legal`),
@@ -549,7 +549,7 @@ aspire stop
 
 | Resource | What it is |
 | --- | --- |
-| `reports-server` | `Atli.Reports.Server` in a container built from its Dockerfile, with a generated development API key wired to the remote example and dashboard test command. Direct conversions require that key; OpenAPI requires a separate diagnostics permission. The first build compiles the NativeAOT server and downloads `chrome-headless-shell`, so it takes a few minutes. |
+| `reports-server` | The server in a container built from its Dockerfile, with a generated development API key wired to the remote example and dashboard test command. Direct conversions require that key; OpenAPI requires a separate diagnostics permission. The first build compiles the server and downloads `chrome-headless-shell`, so it takes a few minutes. |
 | `remote-report-server` | [`examples/RemoteReportServer`](examples/RemoteReportServer), which converts on `reports-server` and starts no browser; `POST /reports/reportwithrepeatingheaderperpage` and `POST /html-to-pdf` with `{"html": "..."}` |
 | `simple-report-server` | [`examples/SimpleReportServer`](examples/SimpleReportServer); `POST /reports/helloreport` and the other requests in its [`ReportServer.http`](examples/SimpleReportServer/ReportServer.http), and the dashboard links its OpenAPI document |
 | `tailwind-report-server` | [`examples/TailwindReportServer`](examples/TailwindReportServer); `POST /reports/reportwithtailwind` and `POST /reports/summaryreport`. Report CSS compiles during the .NET build. |
@@ -583,7 +583,7 @@ The project started as **BlazorReports**, which turned Blazor components into PD
 published on NuGet as `BlazorReports` and `BlazorReports.Components` up to version 0.25.1. It is
 now **Atli Reports**. The Blazor packages are renamed `Atli.Reports.Blazor` and
 `Atli.Reports.Blazor.Components`. They run on `Atli.Reports.Engine`, a standalone HTML-to-PDF
-engine that also powers `Atli.Reports.Server`.
+engine. The server ran on it too, until it was rewritten in Rust for 0.27.
 
 ## Contributing
 

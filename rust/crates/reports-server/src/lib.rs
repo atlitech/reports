@@ -1,6 +1,6 @@
 //! The Reports HTTP server: `POST /convert` over the engine, or over tenants' renderers in gateway
-//! mode, with authentication, admission, health, `OpenAPI`, and telemetry. The port of
-//! `src/Atli.Reports.Server`; `docs/engine/server.md` describes the contract both share.
+//! mode, with authentication, admission, health, `OpenAPI`, and telemetry. It began as
+//! the port of a .NET server; `docs/engine/server.md` describes the contract they share.
 
 mod app;
 mod body;

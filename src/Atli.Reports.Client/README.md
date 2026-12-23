@@ -179,7 +179,7 @@ Components render in the app, the server converts the HTML, and the app needs no
 ## Learn more
 
 - [Atli Reports README](https://github.com/atlitech/reports#readme): quick starts and benchmarks
-- [Atli.Reports.Server](https://github.com/atlitech/reports/blob/main/docs/engine/server.md): the
+- [The Reports server](https://github.com/atlitech/reports/blob/main/docs/engine/server.md): the
   `/convert` contract and the container image
 - [Engine architecture](https://github.com/atlitech/reports/blob/main/docs/engine/architecture.md):
   lifecycle, isolation, concurrency, streaming, and metrics

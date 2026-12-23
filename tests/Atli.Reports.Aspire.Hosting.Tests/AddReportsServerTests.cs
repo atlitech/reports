@@ -169,14 +169,12 @@ public class AddReportsServerTests
 
     var server = builder
       .AddReportsServer("reports-server")
-      .WithDockerfile("../reports", "src/Atli.Reports.Server/Dockerfile");
+      .WithDockerfile("../reports", "rust/Dockerfile");
 
     var context = Path.GetFullPath("../reports", builder.AppHostDirectory);
     var build = server.Resource.Annotations.OfType<DockerfileBuildAnnotation>().Single();
     await Assert.That(build.ContextPath).IsEqualTo(context);
-    await Assert
-      .That(build.DockerfilePath)
-      .IsEqualTo(Path.GetFullPath("src/Atli.Reports.Server/Dockerfile", context));
+    await Assert.That(build.DockerfilePath).IsEqualTo(Path.GetFullPath("rust/Dockerfile", context));
 
     // The built image replaces the released one; the endpoint, health check, and telemetry stay.
     await Assert.That(server.Resource.TryGetContainerImageName(out var image)).IsTrue();

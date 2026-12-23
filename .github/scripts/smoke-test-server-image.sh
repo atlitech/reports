@@ -13,13 +13,13 @@
 # architecture's pushed image, before any tag points at it, for a release or a Chrome refresh). Run
 # it locally against an image you built:
 #
-#   docker build -f src/Atli.Reports.Server/Dockerfile -t atli-reports-server .
+#   docker build -f rust/Dockerfile -t atli-reports-server .
 #   .github/scripts/smoke-test-server-image.sh atli-reports-server
 #
 # Environment: READY_TIMEOUT_SECONDS (default 90) bounds the wait for /health/ready;
 # SECCOMP_PROFILE (default deploy/seccomp/chromium.json in this checkout) is the profile to run with;
-# SERVER_PROCESS (default Atli.Reports.Server) is the server's executable. smoke-test-rust-image.sh
-# runs these checks for the Rust server, and more.
+# SERVER_PROCESS (default reports-server) is the server's executable. smoke-test-rust-image.sh runs
+# these checks, and more.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -31,7 +31,7 @@ image="$1"
 ready_timeout_seconds="${READY_TIMEOUT_SECONDS:-90}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 seccomp_profile="${SECCOMP_PROFILE:-$repo/deploy/seccomp/chromium.json}"
-server_process="${SERVER_PROCESS:-Atli.Reports.Server}"
+server_process="${SERVER_PROCESS:-reports-server}"
 probe="$repo/.github/scripts/seccomp-probe.pl"
 container="reports-server-smoke-$$-$RANDOM"
 unprofiled_container="$container-default-seccomp"
@@ -151,8 +151,6 @@ if [ "$(head -c 4 "$work/output.pdf")" != "%PDF" ]; then
 fi
 echo "POST /convert: 200, $(wc -c <"$work/output.pdf" | tr -d ' ') bytes of PDF"
 
-# The server builds its OpenAPI document at runtime, so only the NativeAOT binary itself shows that it
-# can: a type the document needs but the trimmed binary lacks fails the request, not the build.
 status="$(
   curl --config "$work/client.curl" --silent --show-error --max-time 10 \
     --output "$work/openapi.json" \

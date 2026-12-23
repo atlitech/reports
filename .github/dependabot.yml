@@ -9,22 +9,8 @@ updates:
       github-actions:
         patterns: [ "*" ]
 
-  # Keeps the server image's base images (dotnet/sdk and dotnet/runtime-deps) current. The Dockerfile
-  # pins each as tag@digest (the multi-arch index digest), and Dependabot updates the digest when
-  # Microsoft republishes the tag (and the tag itself for a newer version), on every FROM line that
-  # uses the image. They share Ubuntu 26.04 so the NativeAOT binary runs against the glibc it was
-  # linked with, so they move together in one pull request. The chrome-headless-shell version is not
-  # a Docker image; .github/workflows/chrome-headless-shell-bump.yml updates it.
-  - package-ecosystem: docker
-    directory: /src/Atli.Reports.Server
-    schedule:
-      interval: daily
-    groups:
-      server-base-images:
-        patterns: [ "*" ]
-
   # Keeps the provisioning service image's base images (dotnet/sdk and the chiseled dotnet/aspnet)
-  # current, pinned as tag@digest like the server's.
+  # current, pinned as tag@digest (the multi-arch index digest).
   - package-ecosystem: docker
     directory: /src/Atli.Reports.Provisioner
     schedule:
@@ -33,8 +19,8 @@ updates:
       provisioner-base-images:
         patterns: [ "*" ]
 
-  # The Rust server: its image's base images (rust and ubuntu), pinned as tag@digest, its crates, and its
-  # toolchain. .github/workflows/chrome-headless-shell-bump.yml updates the browser, as in the .NET image.
+  # The server: its image's base images (rust and ubuntu), pinned as tag@digest, its crates, and its
+  # toolchain. .github/workflows/chrome-headless-shell-bump.yml updates the browser.
   - package-ecosystem: docker
     directory: /rust
     schedule:

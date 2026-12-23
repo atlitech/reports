@@ -6,7 +6,6 @@
     <PackageVersion Include="OneOf" Version="3.0.271" />
     <PackageVersion Include="Microsoft.AspNetCore.Components.Web" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
-    <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="11.0.0" />
     <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="11.0.0" />
   </ItemGroup>
   <ItemGroup Label="Atli.Reports.Engine">
@@ -40,7 +39,7 @@
     <!-- Starts the AppHost in tests/Atli.Reports.AppHost.Tests; keep it on the AppHost's Aspire version. -->
     <PackageVersion Include="Aspire.Hosting.Testing" Version="17.0.0" />
   </ItemGroup>
-  <ItemGroup Label="OpenTelemetry (Atli.Reports.Server and the examples' service defaults)">
+  <ItemGroup Label="OpenTelemetry (the examples' service defaults)">
     <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
     <PackageVersion Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
@@ -54,8 +53,6 @@
   <!-- Transitive packages raised to a version without a known vulnerability. Drop an entry, and its
        references, once the package that brings it in asks for a fixed version itself. -->
   <ItemGroup Label="Security overrides">
-    <!-- CVE-2026-128145 (GHSA-jhxf-6qff-p2jg); through Microsoft.IdentityModel.Tokens. -->
-    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <!-- GHSA-r5w3-c3gf-w53h; through Aspire.Hosting. -->
     <PackageVersion Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>

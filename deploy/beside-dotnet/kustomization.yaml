@@ -1,6 +1,6 @@
-# The Rust server beside the .NET one of deploy/kubernetes, in the same namespace and with the same API keys: a Service
+# This server beside the .NET one that the image was up to 0.26.2, in the same namespace and with the same API keys: a Service
 # of its own (reports-rust), so that one caller after another can move to it, and back.
-#   kubectl -n <namespace> apply -k rust/deploy/beside-dotnet
+#   kubectl -n <namespace> apply -k deploy/beside-dotnet
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

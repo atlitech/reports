@@ -2,14 +2,14 @@ using Microsoft.Extensions.Configuration;
 
 var builder = DistributedApplication.CreateBuilder(args);
 
-// Atli.Reports.Server, through its hosting integration (src/Atli.Reports.Aspire.Hosting). On its own,
+// The reports server (rust/), through its hosting integration (src/Atli.Reports.Aspire.Hosting). On its own,
 // AddReportsServer pulls the image released with the package; WithDockerfile builds this checkout's
 // server instead, with the repository root as the build context. It renders with its own
 // chrome-headless-shell.
 var reportsServer = builder
   .AddReportsServer("reports-server")
   .WithDevelopmentApiKey()
-  .WithDockerfile("../..", "src/Atli.Reports.Server/Dockerfile");
+  .WithDockerfile("../..", "rust/Dockerfile");
 
 // The remote example renders its Blazor reports in-process and converts them on the reports server,
 // through Atli.Reports.Client: it needs no browser on this machine. WithReference passes the server's

@@ -18,15 +18,14 @@ namespace Atli.Reports.Client.Tests.Integration;
 /// <remarks>
 /// The app's engine is set up to give itself away: its browser executable is a script that leaves a
 /// marker file and exits, and it warms that browser up when the host starts. The app could not
-/// produce a PDF itself, and any attempt to start its browser leaves the marker.
+/// produce a PDF itself, and any attempt to start its browser leaves the marker. A stub answers for
+/// the server; tests/Atli.Reports.AppHost.Tests does the same with a real one.
 /// </remarks>
-[ClassDataSource<RunningReportsServer>(Shared = SharedType.PerTestSession)]
-public class BlazorThroughClientTests(RunningReportsServer server)
+public class BlazorThroughClientTests
 {
   private static CancellationToken TestToken => TestContext.Current!.Execution.CancellationToken;
 
   [Test]
-  [NotInParallel("chrome")]
   [Arguments(true)]
   [Arguments(false)]
   public async Task Blazor_reports_convert_on_the_server_and_the_app_starts_no_browser(
@@ -39,6 +38,8 @@ public class BlazorThroughClientTests(RunningReportsServer server)
       return;
     }
 
+    byte[] pdf = [.. "%PDF-1.4 converted by the server\n%%EOF"u8];
+    StubHandler handler = new((_, _) => Task.FromResult(StubServer.Pdf(pdf)));
     using var browser = BrowserLaunchDetector.Create();
     using var app = await StartAppAsync(
       browser,
@@ -49,21 +50,22 @@ public class BlazorThroughClientTests(RunningReportsServer server)
           builder.Services.AddBlazorReports();
         }
 
-        builder.AddReportsClient("reports");
+        builder.AddReportsClient("reports").ConfigurePrimaryHttpMessageHandler(() => handler);
 
         if (!blazorFirst)
         {
           builder.Services.AddBlazorReports();
         }
       },
-      server.Endpoint
+      StubServer.Endpoint
     );
     using MemoryStream destination = new();
 
     var result = await GenerateAsync(app, destination, new InvoiceData("INV-42"));
 
     await Assert.That(result.IsT0).IsTrue().Because(Describe(result.Value));
-    await Assert.That(Pdf.IsComplete(destination.ToArray())).IsTrue();
+    await Assert.That(destination.ToArray()).IsEquivalentTo(pdf);
+    await Assert.That(handler.Requests.Single().Body).Contains("INV-42");
     await Assert.That(browser.Launched).IsFalse();
   }
 

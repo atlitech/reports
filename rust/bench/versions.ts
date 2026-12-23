@@ -80,14 +80,17 @@ export async function buildTools(counts: boolean): Promise<void> {
   if (counts) await build(COUNTER, join(BENCH, "counts"), join(BENCH, "counts/Dockerfile"), "counts");
 }
 
+/** The last release that was the .NET server. */
+const DOTNET = "ghcr.io/atlitech/reports-server:0.26.2";
+
 /** What is measured: an image, and the revision it was built from when that is known and clean. */
 export type Version = { image: string; revision: string | null; title: string };
 
 /** Builds the version with a name: `worktree`, `dotnet`, a Git revision, or an image, which is only looked up. */
 export async function version(name: string): Promise<Version> {
   if (name === "dotnet") {
-    const image = await build(`${PREFIX}:dotnet`, REPOSITORY, join(REPOSITORY, "src/Atli.Reports.Server/Dockerfile"));
-    return { image, revision: null, title: "the .NET server" };
+    await execute(["docker", "pull", "--quiet", DOTNET], { seconds: 600 });
+    return { image: await inspect("image", DOTNET, ".Id"), revision: null, title: "the .NET server, 0.26.2" };
   }
   if (name === "worktree") {
     const image = await build(`${PREFIX}:worktree`, REPOSITORY);

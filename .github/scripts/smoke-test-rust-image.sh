@@ -23,7 +23,7 @@ seccomp_profile="${SECCOMP_PROFILE:-$repo/deploy/seccomp/chromium.json}"
 container="reports-server-rust-smoke-$$-$RANDOM"
 work="$(mktemp -d)"
 
-SERVER_PROCESS=reports-server "$repo/.github/scripts/smoke-test-server-image.sh" "$image"
+"$repo/.github/scripts/smoke-test-server-image.sh" "$image"
 
 fail() {
   echo "::error::$*" >&2

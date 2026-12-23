@@ -335,9 +335,8 @@ class Gateway:
         })
         self.log_path = ctx.work / "logs/gateway.log"
         self.log_file = self.log_path.open("w")
-        directory = BIN / "Atli.Reports.Server/release"
-        self.process = subprocess.Popen(["dotnet", str(directory / "Atli.Reports.Server.dll")], cwd=directory,
-                                        env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
+        self.process = subprocess.Popen([str(REPO / "rust/target/release/reports-server")],
+                                        cwd=REPO / "rust/crates/reports-server", env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
         started = time.monotonic()
         while self.health() != 200:
             if self.process.poll() is not None or time.monotonic() - started > 60:
@@ -488,8 +487,9 @@ def run(ctx):
     results = {}
     ctx.record("run", results)
     log("Building the provisioner and the server")
-    for project in ["Atli.Reports.Provisioner", "Atli.Reports.Server"]:
-        spike.run(["dotnet", "build", str(REPO / "src" / project), "-c", "Release", "-nologo", "-v", "q"])
+    spike.run(["dotnet", "build", str(REPO / "src/Atli.Reports.Provisioner"), "-c", "Release", "-nologo", "-v", "q"])
+    spike.run(["cargo", "build", "--release", "--locked", "--manifest-path", str(REPO / "rust/Cargo.toml"),
+               "-p", "reports-server"])
 
     # The caller's key, as scripts/create-reports-api-key.sh writes it; convert permission only.
     credentials = ctx.work / "caller"

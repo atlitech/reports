@@ -231,14 +231,14 @@ path is relative to the context:
 ```csharp
 builder
   .AddReportsServer("reports")
-  .WithDockerfile("../reports", "src/Atli.Reports.Server/Dockerfile")
+  .WithDockerfile("../reports", "rust/Dockerfile")
   .WithBuildArg("CHROME_VERSION", "154.0.8037.92"); // optional; defaults to the version the Dockerfile pins
 ```
 
 The built image replaces the released one, both when the AppHost runs and when it deploys (the
 deployment builds the image and pushes it to the target's registry). Everything else stays: the
 endpoint, health check, telemetry, settings, and connection string. The first build compiles the
-NativeAOT server and downloads `chrome-headless-shell`, so it takes a few minutes. This
+server and downloads `chrome-headless-shell`, so it takes a few minutes. This
 repository's own AppHost, [`examples/Atli.Reports.AppHost`](../examples/Atli.Reports.AppHost),
 runs the server this way.
 

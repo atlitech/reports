@@ -15,8 +15,8 @@ where it is supported.
 docker run --security-opt seccomp=deploy/seccomp/chromium.json ... atli-reports-server
 ```
 
-- **Docker Compose:** `security_opt: ["seccomp=../../deploy/seccomp/chromium.json"]`, relative to
-  the Compose file, as in [`src/Atli.Reports.Server/docker-compose.yml`](../../src/Atli.Reports.Server/docker-compose.yml).
+- **Docker Compose:** `security_opt: ["seccomp=seccomp/chromium.json"]`, relative to
+  the Compose file, as in [`deploy/docker-compose.yml`](../docker-compose.yml).
 - **Kubernetes:** a `Localhost` profile installed on each node; see
   [`deploy/kubernetes/reports.yaml`](../kubernetes/reports.yaml).
 - **Aspire:** `AddReportsServer` passes the profile to Docker or Podman in local runs; deployment
