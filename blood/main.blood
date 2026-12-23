@@ -3,6 +3,11 @@ namespace reports
 
 pub struct Server {
     settings: Settings
+    metrics: Metrics
+    /// The descriptor that takes those who want metrics, or -1.
+    metrics_listener: i32 = -1
+    /// Why Chrome failed the last time.
+    failure: str = ""
     /// The descriptor that takes new clients, or -1 once the server stops.
     listener: i32
     clients: Vec<Client> = []
@@ -17,6 +22,17 @@ pub struct Server {
     /// What V8 calls the server's own scripts. Nobody can guess it: it is another one in each process.
     script_name: str
     stopping: bool = false
+    /// When the last Chrome that worked was lost.
+    lost: u64 = 0
+    /// How many turns there have been, and which was each waiting caller's last.
+    turn: u64 = 0
+    turns: Map<str, u64>
+}
+
+/// Whether new conversions should come here. After a Chrome that a document took along the next one is there in a moment,
+/// which is no reason to send everybody away.
+pub fn Server.is_ready(s: Server, now: u64) -> bool {
+    !s.stopping && (s.browser.works || (s.failures == 0 && s.lost > 0 && now - s.lost < 2_000_000_000))
 }
 
 /// An ID that nothing else has. Those below 100 are for what there is one of.
@@ -29,6 +45,9 @@ const LISTENER: u64 = 1
 const SIGNALS: u64 = 2
 const FROM_CHROME: u64 = 3
 const TO_CHROME: u64 = 4
+const METRICS: u64 = 5
+
+pub const VERSION: str = "0.1.0"
 
 pub bundle Machine = { std.sys.Host, std.os.Libc, std.sys.ProcSys }
 
@@ -40,7 +59,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.
         },
     }
     try {
-        run(move settings)?
+        provide { Limiter } { run(move settings)? }
         0
     } catch {
         std.sys.IoError { path, kind } => {
@@ -51,15 +70,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.
 }
 
 priv fn run(move settings: Settings)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Signals, std.os.Libc, std.sys.ProcSys }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Signals, std.os.Libc, std.sys.ProcSys, Limiter }
     fails { std.sys.IoError }
 {
     std.sys.Process.ignore_sigpipe()
-    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), settings.port)
-    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
-    // From here on by its number, because the server closes it as soon as it stops.
-    let door = std.os.into_raw(move listener)
-    make_nonblocking(door)?
+    // By its number, because the server closes it as soon as it stops.
+    let door = listen(settings.port)?
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer signals.close() ?? ()
     let poll = std.sys.Poll.open()?
@@ -67,8 +83,13 @@ priv fn run(move settings: Settings)
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
     }
-    std.sys.Stdio.eprintln("listening on port ${settings.port}")
-    let s = Server { settings: move settings, listener: door, browser: Browser.none(), script_name: "reports-${new_trace("")[3..35]}" }
+    let metrics_door: i32 = -1
+    if settings.metrics_port > 0 {
+        metrics_door = listen(settings.metrics_port)?
+        std.sys.Poll.register(mut poll, metrics_door, std.sys.Token { raw: METRICS }, std.sys.Interest.of(.Readable))?
+    }
+    std.sys.Stdio.eprintln("Reports server $VERSION (Blood) on port ${settings.port}: ${settings.max_conversions} conversion(s) at once, ${settings.max_queue} may wait; a page may take ${settings.memory.page / 1_048_576} MiB, Chrome's main process ${settings.memory.main / 1_048_576} MiB (0 is no limit)")
+    let s = Server { settings: move settings, metrics: Metrics.new(), metrics_listener: metrics_door, listener: door, browser: Browser.none(), turns: Map.new(), script_name: "reports-${new_trace("")[3..35]}" }
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         keep_browser(mut s, mut poll)
@@ -77,12 +98,17 @@ priv fn run(move settings: Settings)
         // In this order: a client that has taken its part of a PDF makes the server ask Chrome for the next.
         flush_clients(mut s, mut poll)
         flush_browser(mut s.browser, mut poll)
+        if s.browser.answered {
+            s.browser.answered = false
+            let _ = limit_memory(s.browser.pid, s.settings.memory)
+        }
         if s.stopping && s.jobs.is_empty() && s.clients.is_empty() { break }
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
         for i in 0..ready.len() {
             let event = ready[i]
             match event.token.raw {
-                LISTENER => accept_clients(mut s, mut poll),
+                LISTENER => accept_clients(mut s, mut poll, false),
+                METRICS => accept_clients(mut s, mut poll, true),
                 SIGNALS => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { stop(mut s, mut poll) },
                 FROM_CHROME => read_browser(mut s, mut poll),
                 TO_CHROME => {},
@@ -108,13 +134,12 @@ priv fn stop(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
 
 /// Starts Chrome when there is none, and replaces one that does not work.
 priv fn keep_browser(mut s: Server, mut poll: std.sys.Poller)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.ProcSys }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, Limiter }
 {
     let now = std.sys.Clock.now()
     if s.browser.pid != 0 {
         let is_late = !s.browser.works && now - s.browser.started > s.settings.command_timeout
-        let gave_up = !s.browser.works && !s.browser.commands.is_empty() == false
-        if is_late || gave_up { lose_browser(mut s, mut poll, "Chrome does not answer.") }
+        if s.browser.broken || is_late { lose_browser(mut s, mut poll, "Chrome does not answer.") }
         return
     }
     if s.stopping || now < s.retry_at { return }
@@ -122,19 +147,22 @@ priv fn keep_browser(mut s: Server, mut poll: std.sys.Poller)
     try {
         s.browser = start_browser(s.settings, s.browsers)?
         std.sys.Poll.register(mut poll, s.browser.output, std.sys.Token { raw: FROM_CHROME }, std.sys.Interest.of(.Readable))?
+        s.metrics.count("atli_reports_browser_launches_total")
         std.sys.Stdio.eprintln("Chrome ${s.browsers} started, process ${s.browser.pid}")
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("Chrome did not start: $kind $path")
-            wait_longer(mut s)
+            wait_longer(mut s, "$kind $path")
         },
-        std.sys.Nonzero { .. } => wait_longer(mut s),
+        std.sys.Nonzero { .. } => wait_longer(mut s, "Its pipes could not be made."),
     }
 }
 
 /// A second after the first failure, then up to ten.
-priv fn wait_longer(mut s: Server) needs { std.sys.Clock } {
+priv fn wait_longer(mut s: Server, why: str) needs { std.sys.Clock } {
     s.failures += 1
+    s.failure = why.clone()
+    s.metrics.count("atli_reports_browser_failures_total{reason=\"launch\"}")
     let seconds = std.num.min(1u64 << std.num.min(s.failures - 1, 4), 10)
     s.retry_at = std.sys.Clock.now() + seconds * 1_000_000_000
 }
@@ -145,7 +173,8 @@ priv fn lose_browser(mut s: Server, mut poll: std.sys.Poller, why: str)
 {
     std.sys.Stdio.eprintln(why)
     // After one that worked, the next one starts at once.
-    if !s.browser.works { wait_longer(mut s) }
+    s.metrics.count("atli_reports_browser_crashes_total")
+    if s.browser.works { s.lost = std.sys.Clock.now() } else { wait_longer(mut s, why) }
     end_browser(mut s, mut poll)
     let i: u64 = 0
     while i < s.jobs.len() {
@@ -235,19 +264,28 @@ priv fn read_browser(mut s: Server, mut poll: std.sys.Poller)
     if ended { lose_browser(mut s, mut poll, "Chrome has exited.") }
 }
 
-priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    while s.listener >= 0 {
-        let listener = std.os.from_raw(s.listener)
+priv fn listen(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), port)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let raw = std.os.into_raw(move listener)
+    make_nonblocking(raw)?
+    raw
+}
+
+priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller, scrapes: bool) needs { std.sys.Net, std.sys.Poll } {
+    let door = if scrapes { s.metrics_listener } else { s.listener }
+    while door >= 0 {
+        let listener = std.os.from_raw(door)
         let next = try std.sys.Net.accept_nonblocking(listener)
         let _ = std.os.into_raw(move listener)
         let fd = match move next { .Ok(client) => std.os.into_raw(move client), .Err(_) => return }
         let id = s.take_id()
         let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
-        if watched { s.clients.push(Client { id, fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) } else { close_raw(fd) }
+        if watched { s.clients.push(Client { id, fd, scrapes, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) } else { close_raw(fd) }
     }
 }
 
-priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let .Some(at) = client_at(s, id) else { return }
     let fd = std.os.from_raw(s.clients[at].fd)
     loop {
@@ -267,7 +305,7 @@ priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, 
 }
 
 /// Sends every client what its socket takes, and lets go of those that are done or gone.
-priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let at: u64 = 0
     while at < s.clients.len() {
         let id = s.clients[at].id
@@ -293,7 +331,7 @@ priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.N
             close_raw(raw)
             let _ = s.clients.swap_remove(at) ?? { return }
             // Nobody waits for its conversion any more.
-            if s.jobs.find_index({ job => job.client == id }) is .Some(i) { end_job(mut s, i, 499) }
+            if s.jobs.find_index({ job => job.client == id }) is .Some(i) { end_job(mut s, i, 499, "Canceled") }
             continue
         }
         if !is_sent != s.clients[at].watches_writing {

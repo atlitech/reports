@@ -1,0 +1,131 @@
+/// Who may convert, and how much at once.
+namespace reports
+
+pub struct ApiKey {
+    id: str
+    /// The SHA-256 of the whole credential. The server never holds the credential itself.
+    hash: Vec<u8>
+    caller: str
+    permissions: Vec<str>
+    enabled: bool
+    /// Nanoseconds since 1970, or 0 for never.
+    expires: i64
+}
+
+pub struct CallerLimit { caller: str, requests: u64 }
+
+pub struct Callers {
+    /// Everybody may do everything.
+    open: bool
+    keys: Vec<ApiKey> = []
+    /// How many requests a caller may have under way, and all of them together.
+    each: u64 = 4
+    own: Vec<CallerLimit> = []
+    together: u64 = 128
+}
+
+/// What came of a request's credential.
+pub enum Access {
+    Known { caller: str }
+    /// 401. Only the log says why.
+    Unknown { why: str }
+    /// 403.
+    Forbidden { caller: str }
+}
+
+pub fn read_callers() -> Callers needs { std.sys.Env } fails { BadSetting } {
+    let name = "ReportsServer__Authentication__Mode"
+    let mode = text_setting(name, "")
+    let callers = Callers {
+        open: mode == "None"
+        each: number_setting("ReportsServer__Limits__MaxConcurrentRequestsPerCaller", 4)?
+        together: number_setting("ReportsServer__MaxConcurrentRequests", 128)?
+    }
+    // There is no default. Without authentication everybody who reaches the port may convert, so somebody has to say so.
+    if !callers.open && mode != "ApiKey" { fail BadSetting { name: "$name (ApiKey or None)", value: mode } }
+    for i in 0..1000u64 {
+        let own = text_setting("ReportsServer__Callers__${i}__CallerId", "")
+        if own.is_empty() { break }
+        callers.own.push(CallerLimit { caller: move own, requests: number_setting("ReportsServer__Callers__${i}__Limits__MaxConcurrentRequestsPerCaller", callers.each)? })
+    }
+    if callers.open { return callers }
+    for i in 0..1000u64 {
+        let key = "ReportsServer__Authentication__ApiKeys__$i"
+        let id = text_setting("${key}__Id", "")
+        if id.is_empty() { break }
+        let hash = std.enc.base64_decode_vec(text_setting("${key}__Hash", ""), .Standard) ?? []
+        let caller = text_setting("${key}__CallerId", "")
+        // The value stays out of the message: it is not known to be harmless.
+        if hash.len() != 32 { fail BadSetting { name: "${key}__Hash (a base64-encoded SHA-256)", value: "" } }
+        if caller.is_empty() { fail BadSetting { name: "${key}__CallerId", value: "" } }
+        let is_known = callers.keys.any { known => known.id == id }
+        if is_known || !is_url_safe(id) { fail BadSetting { name: "${key}__Id (unique and URL-safe)", value: id } }
+        let permissions: Vec<str> = []
+        for n in 0..100u64 {
+            let permission = text_setting("${key}__Permissions__$n", "")
+            if permission.is_empty() { break }
+            permissions.push(permission)
+        }
+        let until = text_setting("${key}__ExpiresAt", "")
+        let expires: i64 = 0
+        if !until.is_empty() { expires = (std.time.parse_rfc3339(until) ?? fail BadSetting { name: "${key}__ExpiresAt", value: until }).ns }
+        let enabled = !std.text.eq_ignore_ascii_case(text_setting("${key}__Enabled", "true"), "false")
+        callers.keys.push(ApiKey { id: move id, hash: move hash, caller: move caller, permissions: move permissions, enabled, expires })
+    }
+    if callers.keys.is_empty() { fail BadSetting { name: "ReportsServer__Authentication__ApiKeys (at least one)", value: "" } }
+    callers
+}
+
+priv fn is_url_safe(id: str) -> bool {
+    let bytes: [u8] = id
+    for c in bytes { if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false } }
+    id.len() <= 64
+}
+
+/// Judges a credential of the form `<id>.<secret>`, at the time `now`.
+pub fn Callers.admit(callers: Callers, credential: str, permission: str, now: i64) -> Access {
+    if callers.open { return .Known(ANONYMOUS.clone()) }
+    if credential.is_empty() { return .Unknown("There is none.") }
+    let bytes: [u8] = credential
+    let dot = std.bytes.find_byte(bytes, 0, bytes.len(), '.')
+    if bytes.len() > 1024 || dot == 0 || dot > 64 || bytes.len() < dot + 44 { return .Unknown("It does not have the form of one.") }
+    let .Some(at) = callers.keys.find_index { key => std.bytes.eq(key.id, bytes[0..dot]) } else { return .Unknown("Its key is not configured.") }
+    if !callers.keys[at].enabled { return .Unknown("The key '${callers.keys[at].id}' is disabled.") }
+    if callers.keys[at].expires != 0 && callers.keys[at].expires <= now { return .Unknown("The key '${callers.keys[at].id}' has expired.") }
+    let actual = std.crypto.sha256(bytes)
+    // In constant time, so that nobody can find a hash byte by byte.
+    if !std.crypto.ct_eq(actual, callers.keys[at].hash) { return .Unknown("The secret is not that of the key '${callers.keys[at].id}'.") }
+    let caller = callers.keys[at].caller.clone()
+    if callers.keys[at].permissions.contains(permission) { .Known(move caller) } else { .Forbidden(move caller) }
+}
+
+pub const ANONYMOUS: str = "anonymous"
+
+/// How many requests this caller may have under way.
+pub fn Callers.limit_of(callers: Callers, caller: str) -> u64 {
+    match callers.own.find_index({ own => own.caller == caller }) { .Some(at) => callers.own[at].requests, .None => callers.each }
+}
+
+priv fn test_callers() -> Callers {
+    let credential = "app.0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+    let hash: Vec<u8> = []
+    for byte in std.crypto.sha256(credential) { hash.push(byte) }
+    let old = ApiKey { id: "old", hash: hash.clone(), caller: "app", permissions: ["reports.convert"], enabled: true, expires: 5 }
+    let off = ApiKey { id: "off", hash: hash.clone(), caller: "app", permissions: ["reports.convert"], enabled: false, expires: 0 }
+    Callers {
+        open: false
+        keys: [ApiKey { id: "app", hash: move hash, caller: "billing", permissions: ["reports.convert"], enabled: true, expires: 0 }, move old, move off]
+        own: [CallerLimit { caller: "billing", requests: 9 }]
+    }
+}
+
+test "only the right credential is let in" {
+    let callers = test_callers()
+    let secret = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+    assert callers.admit("app.$secret", "reports.convert", 10) is .Known("billing")
+    assert callers.admit("app.$secret", "reports.diagnostics", 10) is .Forbidden("billing")
+    for bad in ["", "app", "app.", ".$secret", "app.short", "app.${secret}x", "new.$secret", "old.$secret", "off.$secret", "APP.$secret"] {
+        assert callers.admit(bad, "reports.convert", 10) is .Unknown(_)
+    }
+    assert callers.limit_of("billing") == 9 && callers.limit_of("other") == 4
+}

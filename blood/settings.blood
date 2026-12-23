@@ -11,16 +11,24 @@ pub struct Settings {
     conversion_timeout: u64
     command_timeout: u64
     max_body: u64
+    /// The longest a document may wait for its signal, or 0.
+    max_signal_wait: u64
     offline: bool
+    callers: Callers
+    memory: MemoryLimits
+    /// Where Prometheus asks for metrics, or 0.
+    metrics_port: u16
 }
 
 /// A setting that cannot work.
 pub struct BadSetting { name: str, value: str }
 
 pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
-    // Without authentication everybody who reaches the port may convert, so somebody has to have said so.
-    let mode = text_setting("ReportsServer__Authentication__Mode", "")
-    if mode != "None" { fail BadSetting { name: "ReportsServer__Authentication__Mode (only None works here)", value: mode } }
+    let callers = read_callers()?
+    let exporter = text_setting("OTEL_METRICS_EXPORTER", "")
+    if !exporter.is_empty() && exporter != "prometheus" { fail BadSetting { name: "OTEL_METRICS_EXPORTER (only prometheus works here)", value: exporter } }
+    let metrics_port = if exporter.is_empty() { 0 } else { number_setting("OTEL_EXPORTER_PROMETHEUS_PORT", 9464)? }
+    if metrics_port > 65535 { fail BadSetting { name: "OTEL_EXPORTER_PROMETHEUS_PORT", value: "$metrics_port" } }
     let network = text_setting("ReportsEngine__Network__Mode", "Disabled")
     if network != "Disabled" && network != "Unrestricted" { fail BadSetting { name: "ReportsEngine__Network__Mode", value: network } }
     let port = number_setting("ASPNETCORE_HTTP_PORTS", 8080)?
@@ -37,7 +45,11 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Bad
         conversion_timeout: time_setting("ReportsEngine__ConversionTimeout", 60_000)?
         command_timeout: time_setting("ReportsEngine__Browser__CommandTimeout", 30_000)?
         max_body: number_setting("ReportsServer__Limits__MaxRequestBodyBytes", 10_485_760)?
+        max_signal_wait: time_setting("ReportsEngine__MaxSignalWait", 0)?
         offline: network == "Disabled"
+        callers: move callers
+        memory: memory_limits(container_memory(), conversions)
+        metrics_port: metrics_port.to_u16()
     }
 }
 
@@ -54,12 +66,12 @@ priv fn processors() -> u64 needs { std.sys.Fs } {
     std.num.clamp(listed, 1, 8)
 }
 
-priv fn text_setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+pub fn text_setting(name: str, fallback: str) -> str needs { std.sys.Env } {
     let value = std.sys.Env.var(name) ?? ""
     if value.trim().is_empty() { fallback.clone() } else { value.trim() }
 }
 
-priv fn number_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+pub fn number_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
     let value = text_setting(name, "$fallback")
     try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow {} => fail BadSetting { name: name.clone(), value: value.clone() } }
 }

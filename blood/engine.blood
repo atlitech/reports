@@ -18,6 +18,7 @@ pub enum Step {
 pub struct Job {
     id: u64
     client: u64
+    caller: str
     document: Document
     trace: str
     started: u64
@@ -29,6 +30,8 @@ pub struct Job {
     /// When it has to have loaded.
     load_until: u64 = 0
     navigations: u64 = 0
+    /// It never finishes loading, and nothing can arrive that would change that.
+    is_given_up: bool = false
     rounds: u64 = 0
     stream: str = ""
     sent_any: bool = false
@@ -44,14 +47,19 @@ pub struct Page {
     /// Its window, or -1.
     window: i64 = -1
     ready: bool = false
+    /// Chrome is throwing it away.
+    closing: bool = false
     /// When opening it began.
     since: u64
+    /// When Chrome last said something about it.
+    heard: u64 = 0
 }
 
 /// How an animation may start another before that counts as one that repeats.
 const MAX_ROUNDS: u64 = 10
 /// How often a document may be replaced by another while the server looks at it.
 const MAX_NAVIGATIONS: u64 = 3
+const SILENCE: u64 = 2_000_000_000
 const CRASHED: str = "The page crashed or was closed while it was rendering."
 
 /// What a conversion was doing, as the other servers say it.
@@ -75,18 +83,23 @@ priv fn page_at(s: Server, id: u64) -> Option<u64> { s.pages.find_index { page =
 pub fn schedule(mut s: Server) needs { std.sys.Clock } {
     let running: u64 = 0
     for job in s.jobs { if job.step != .Queued { running += 1 } }
-    for i in 0..s.jobs.len() {
-        if running >= s.settings.max_conversions { break }
-        if s.jobs[i].step == .Queued {
-            s.jobs[i].step = .Waiting
-            running += 1
-        }
+    // A page counts until Chrome has closed it: two at once would need the memory of two.
+    for page in s.pages { if page.closing { running += 1 } }
+    while running < s.settings.max_conversions {
+        let .Some(i) = next_in_queue(s.jobs, s.turns) else { break }
+        s.jobs[i].step = .Waiting
+        s.turn += 1
+        s.turns.insert(s.jobs[i].caller.clone(), s.turn)
+        s.metrics.waits.record((std.sys.Clock.now() - s.jobs[i].started).to_f64() / 1_000_000_000.0)
+        running += 1
     }
+    // Whose turn was when matters only while somebody waits.
+    if !s.jobs.any({ job => job.step == .Queued }) { s.turns.clear() }
     if !s.browser.works { return }
     let without: u64 = 0
     for i in 0..s.jobs.len() {
         if s.jobs[i].step != .Waiting { continue }
-        let free = s.pages.find_index { page => page.ready && !is_taken(s.jobs, page.id) }
+        let free = s.pages.find_index { page => page.ready && !page.closing && !is_taken(s.jobs, page.id) }
         match free {
             .Some(at) => begin(mut s, i, at),
             .None => without += 1,
@@ -94,7 +107,7 @@ pub fn schedule(mut s: Server) needs { std.sys.Clock } {
     }
     // One page more than anybody waits for: the next document finds it ready.
     let opening: u64 = 0
-    for page in s.pages { if !is_taken(s.jobs, page.id) { opening += 1 } }
+    for page in s.pages { if !page.closing && !is_taken(s.jobs, page.id) { opening += 1 } }
     // But not while a document renders that keeps the processor busy: it would only get in the way.
     let is_rendering = s.jobs.any { job => job.page != 0 && job.document.life != .Scripts }
     let wanted = if s.stopping || is_rendering { without } else { without + 1 }
@@ -102,6 +115,47 @@ pub fn schedule(mut s: Server) needs { std.sys.Clock } {
         open_page(mut s)
         opening += 1
     }
+}
+
+/// Whose turn it is: of the callers who wait the one with the least under way, then the one whose last turn is the longest
+/// ago, and of its conversions the oldest. So one caller with many cannot keep the others out.
+priv fn next_in_queue(jobs: Vec<Job>, turns: Map<str, u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    for i in 0..jobs.len() {
+        if jobs[i].step != .Queued { continue }
+        let busy: u64 = 0
+        for other in jobs { if other.step != .Queued && other.caller == jobs[i].caller { busy += 1 } }
+        let turn = turns.get_cloned(jobs[i].caller) ?? 0
+        if busy < least.0 || (busy == least.0 && turn < least.1) { least = (busy, turn); best = .Some(i) }
+    }
+    best
+}
+
+/// Makes room in a full queue for a conversion of `caller`: whoever has the most waiting gives up the newest, if that is
+/// somebody else and still has the most without it.
+pub fn make_room(mut s: Server, caller: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let own = waiting_of(s.jobs, caller)
+    let most: u64 = own + 1
+    let newest: Option<u64> = .None
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].step != .Queued { continue }
+        let waiting = waiting_of(s.jobs, s.jobs[i].caller)
+        if waiting > own + 1 && waiting >= most { most = waiting; newest = .Some(i) }
+    }
+    let .Some(i) = newest else { return false }
+    fail_job(mut s, i, .Busy, queue_is_full(s.settings))
+    true
+}
+
+priv fn waiting_of(jobs: Vec<Job>, caller: str) -> u64 {
+    let waiting: u64 = 0
+    for job in jobs { if job.step == .Queued && job.caller == caller { waiting += 1 } }
+    waiting
+}
+
+pub fn queue_is_full(settings: Settings) -> str {
+    "The engine is busy: ${settings.max_conversions} conversions are running and ${settings.max_queue} are waiting, the most allowed."
 }
 
 priv fn is_taken(jobs: Vec<Job>, page: u64) -> bool { jobs.any { job => job.page == page } }
@@ -121,12 +175,21 @@ pub fn open_page(mut s: Server) needs { std.sys.Clock } {
 /// Throws a page away, with everything it stored.
 priv fn discard_page(mut s: Server, id: u64) {
     let .Some(at) = page_at(s, id) else { return }
-    let page = s.pages.swap_remove(at) ?? { return }
-    if !page.context.is_empty() {
-        begin_command(mut s.browser, "Target.disposeBrowserContext", "", 0, .Ignored)
-        text_parameter(mut s.browser.outbox, "browserContextId", page.context)
-        finish_command(mut s.browser)
+    if s.pages[at].context.is_empty() {
+        let _ = s.pages.swap_remove(at) ?? { return }
+        return
     }
+    s.pages[at].closing = true
+    s.pages[at].session = ""
+    begin_command(mut s.browser, "Target.disposeBrowserContext", "", id, .Disposed)
+    text_parameter(mut s.browser.outbox, "browserContextId", s.pages[at].context)
+    finish_command(mut s.browser)
+}
+
+/// Chrome has thrown it away.
+priv fn forget_page(mut s: Server, id: u64) needs { std.sys.Clock } {
+    if page_at(s, id) is .Some(at) { let _ = s.pages.swap_remove(at) ?? { return } }
+    schedule(mut s)
 }
 
 /// Puts the document of job `i` into page `at`.
@@ -135,6 +198,7 @@ priv fn begin(mut s: Server, i: u64, at: u64) needs { std.sys.Clock } {
     let session = s.pages[at].session.clone()
     let target = s.pages[at].target.clone()
     s.jobs[i].page = page
+    s.pages[at].heard = std.sys.Clock.now()
     s.jobs[i].step = .Loading
     if !s.jobs[i].document.signal.is_empty() {
         command(mut s.browser, "Runtime.enable", session, page, .Signal)
@@ -145,9 +209,10 @@ priv fn begin(mut s: Server, i: u64, at: u64) needs { std.sys.Clock } {
         text_parameter(mut s.browser.outbox, "source", signal_script(s.jobs[i].document.signal))
         raw_parameter(mut s.browser.outbox, "runImmediately", "true")
         finish_command(mut s.browser)
-        if s.jobs[i].document.signal_wait > 0 {
-            s.jobs[i].signal_until = std.sys.Clock.now() + s.jobs[i].document.signal_wait
-        }
+        let wait = s.jobs[i].document.signal_wait
+        // A document that waits holds a slot without using it, so the server may set a limit of its own.
+        if s.settings.max_signal_wait > 0 && (wait == 0 || wait > s.settings.max_signal_wait) { wait = s.settings.max_signal_wait }
+        if wait > 0 { s.jobs[i].signal_until = std.sys.Clock.now() + wait }
     }
     if s.jobs[i].document.signal.is_empty() { s.jobs[i].load_until = std.sys.Clock.now() + s.settings.command_timeout }
     if s.settings.offline && s.jobs[i].document.life == .Still && s.pages[at].window >= 0 {
@@ -171,7 +236,7 @@ priv fn begin(mut s: Server, i: u64, at: u64) needs { std.sys.Clock } {
 /// Runs the script that waits for the page to be finished.
 priv fn settle(mut s: Server, i: u64) {
     let .Some(at) = page_at(s, s.jobs[i].page) else { return }
-    let loads = s.jobs[i].document.signal.is_empty()
+    let loads = s.jobs[i].document.signal.is_empty() && !s.jobs[i].is_given_up
     // Only for scripts something has to be drawn.
     let frames = if s.jobs[i].document.life == .Scripts && (loads || s.jobs[i].rounds > 0) { "2" } else { "0" }
     let script = if s.jobs[i].document.life == .Still { FONTS.clone() } else { "$SETTLE($frames, $loads)" }
@@ -220,14 +285,15 @@ pub fn fail_job(mut s: Server, i: u64, kind: Kind, detail: str) needs { std.sys.
     } else {
         send_problem(mut s, client, problem(kind, detail), trace)
     }
-    end_job(mut s, i, status_of(kind))
+    end_job(mut s, i, status_of(kind), kind.name())
 }
 
 /// Forgets a conversion, however it ended.
-pub fn end_job(mut s: Server, i: u64, status: u16) needs { std.sys.Clock, std.sys.Stdio } {
+pub fn end_job(mut s: Server, i: u64, status: u16, outcome: str) needs { std.sys.Clock, std.sys.Stdio } {
     let job = s.jobs.remove(i) ?? { return }
-    let took = (std.sys.Clock.now() - job.started) / 1_000_000
-    std.sys.Stdio.eprintln("conversion status=$status ms=$took trace=${job.trace}")
+    let now = std.sys.Clock.now()
+    s.metrics.converted(outcome, now - job.started, now)
+    std.sys.Stdio.eprintln("conversion caller=${job.caller} status=$status ms=${(now - job.started) / 1_000_000} trace=${job.trace}")
     discard_page(mut s, job.page)
     schedule(mut s)
 }
@@ -258,6 +324,7 @@ pub fn on_message(mut s: Server, message: [u8]) needs { std.sys.Clock, std.sys.S
     let session = root.opt_str("sessionId")? ?? return
     let .Some(at) = s.pages.find_index { page => page.session == session } else { return }
     let page = s.pages[at].id
+    s.pages[at].heard = std.sys.Clock.now()
     let parameters = root.field("params")?
     on_event(mut s, page, session, method, parameters)?
 }
@@ -280,7 +347,11 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
         finish_command(mut s.browser)
         return
     }
-    let .Some(i) = s.job_at(page) else { return }
+    let .Some(i) = s.job_at(page) else {
+        // It crashed before it got a document. Another one takes its place.
+        if method == "Inspector.targetCrashed" { discard_page(mut s, page); schedule(mut s) }
+        return
+    }
     match method {
         "Page.loadEventFired" => {
             s.jobs[i].loaded = true
@@ -306,6 +377,11 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
 /// Chrome has refused a command.
 priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Clock, std.sys.Stdio } {
     if sent.purpose == .Ignored { return }
+    if sent.purpose == .Disposed { forget_page(mut s, sent.page); return }
+    // What was still asked of a page that is being thrown away says nothing about Chrome.
+    if page_at(s, sent.page) is .Some(at) { if s.pages[at].closing { return } }
+    // The page may have gone on to another document. That is an answer, too.
+    if sent.purpose == .Cleared { if s.job_at(sent.page) is .Some(i) { read_more(mut s, i) }; return }
     if sent.purpose == .Window {
         // Without its window a document only takes a little longer.
         if page_at(s, sent.page) is .Some(at) { s.pages[at].ready = true }
@@ -324,13 +400,14 @@ priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Cl
             fail_job(mut s, i, .RenderFailed, "PDF generation failed: $what$reason")
         },
         // A page that does not open: another Chrome may do better.
-        .None => if page_at(s, sent.page).is_some() { s.browser.works = false },
+        .None => if page_at(s, sent.page).is_some() { s.browser.broken = true },
     }
 }
 
 priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad } {
     if sent.purpose == .Version {
         s.browser.works = true
+        s.browser.answered = true
         s.failures = 0
         schedule(mut s)
         return
@@ -344,6 +421,8 @@ priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs {
         }
         return
     }
+    if sent.purpose == .Disposed { forget_page(mut s, sent.page); return }
+    if s.pages[at].closing { return }
     let id = s.pages[at].id
     match sent.purpose {
         .Context => {
@@ -391,8 +470,14 @@ priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs {
         .Printed => {
             let .Some(i) = s.job_at(id) else { return }
             s.jobs[i].stream = result.field("stream")?.as_str()?
-            read_more(mut s, i)
+            // A document can ask for something while it is printed. Once the page has answered this, the server knows of
+            // everything it did before, and nothing of the PDF has been sent yet.
+            begin_command(mut s.browser, "Runtime.evaluate", s.pages[at].session, id, .Cleared)
+            text_parameter(mut s.browser.outbox, "expression", "0\n//# sourceURL=${s.script_name}")
+            raw_parameter(mut s.browser.outbox, "contextId", "${s.pages[at].world}")
+            finish_command(mut s.browser)
         },
+        .Cleared => { if s.job_at(id) is .Some(i) { read_more(mut s, i) } },
         .Read => on_chunk(mut s, id, result)?,
         _ => {},
     }
@@ -428,7 +513,7 @@ priv fn on_chunk(mut s: Server, page: u64, result: std.json.Cursor) needs { std.
     send_chunk(mut s, client, decoded)
     if last {
         finish_pdf(mut s, client)
-        end_job(mut s, i, 200)
+        end_job(mut s, i, 200, "success")
     } else if backlog(s, client) > BACKLOG {
         s.jobs[i].step = .Paused
     } else {
@@ -442,6 +527,17 @@ pub fn on_time(mut s: Server) -> Option<u64> needs { std.sys.Clock, std.sys.Stdi
     let next: u64 = std.u64.MAX
     let i: u64 = 0
     while i < s.jobs.len() {
+        // Only a script can keep a page from loading that has all it needs. Once nothing has happened for a while, it
+        // never will: the page is printed as it is.
+        let silent = if s.settings.offline && s.jobs[i].step == .Loading && s.jobs[i].document.signal.is_empty() && s.jobs[i].document.life == .Scripts {
+            match page_at(s, s.jobs[i].page) { .Some(at) => s.pages[at].heard + SILENCE, .None => std.u64.MAX }
+        } else { std.u64.MAX }
+        if now >= silent {
+            s.jobs[i].is_given_up = true
+            settle(mut s, i)
+            continue
+        }
+        next = std.num.min(next, silent)
         let whole = s.jobs[i].started + s.settings.conversion_timeout
         let queue = if s.jobs[i].step == .Queued { s.jobs[i].started + s.settings.queue_timeout } else { std.u64.MAX }
         let signal = if s.jobs[i].step == .Loading && s.jobs[i].signal_until > 0 { s.jobs[i].signal_until } else { std.u64.MAX }
@@ -449,11 +545,15 @@ pub fn on_time(mut s: Server) -> Option<u64> needs { std.sys.Clock, std.sys.Stdi
         if now >= whole {
             fail_job(mut s, i, .Timeout, "The conversion did not finish within the conversion timeout of ${plain(s.settings.conversion_timeout.to_f64() / 1_000_000_000.0)}s.")
         } else if now >= queue {
+            s.metrics.count("atli_reports_queue_rejections_total{reason=\"queue_timeout\"}")
             fail_job(mut s, i, .Busy, "The engine is busy: the conversion waited ${plain(s.settings.queue_timeout.to_f64() / 1_000_000_000.0)}s for a turn.")
         } else if now >= load {
             fail_job(mut s, i, .Timeout, "Failed waiting for the page: The document did not finish loading within ${plain(s.settings.command_timeout.to_f64() / 1_000_000_000.0)}s.")
         } else if now >= signal {
-            let detail = "Timed out waiting for signal '${s.jobs[i].document.signal}' after ${s.jobs[i].document.signal_seconds}s"
+            let most = s.settings.max_signal_wait
+            let is_cut = most > 0 && (s.jobs[i].document.signal_wait == 0 || s.jobs[i].document.signal_wait > most + 1)
+            let time = if is_cut { "${plain(most.to_f64() / 1_000_000_000.0)}s, the longest this server waits" } else { "${s.jobs[i].document.signal_seconds}s" }
+            let detail = "Timed out waiting for signal '${s.jobs[i].document.signal}' after $time"
             fail_job(mut s, i, .SignalTimeout, detail)
         } else {
             next = std.num.min(next, std.num.min(whole, std.num.min(load, std.num.min(queue, signal))))
@@ -461,9 +561,10 @@ pub fn on_time(mut s: Server) -> Option<u64> needs { std.sys.Clock, std.sys.Stdi
         }
     }
     for page in s.pages {
-        if page.ready { continue }
+        // One that Chrome does not close holds a slot for no longer than one that it does not open.
+        if page.ready && !page.closing { continue }
         let end = page.since + s.settings.command_timeout
-        if now >= end { s.browser.works = false } else { next = std.num.min(next, end) }
+        if now >= end { s.browser.broken = true } else { next = std.num.min(next, end) }
     }
     if next == std.u64.MAX { .None } else { .Some(next - now) }
 }

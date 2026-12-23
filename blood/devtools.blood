@@ -17,7 +17,9 @@ pub enum Purpose {
     Signal
     Content
     Settled
+    Disposed
     Printed
+    Cleared
     Read
 }
 
@@ -39,6 +41,10 @@ pub struct Browser {
     commands: Map<u64, Command>
     /// It has answered.
     works: bool = false
+    /// It has only just answered, and its processes have no limits yet.
+    answered: bool = false
+    /// It has to be replaced.
+    broken: bool = false
     started: u64 = 0
 }
 
@@ -113,10 +119,10 @@ priv fn chrome_arguments(settings: Settings, directory: str) -> Vec<str> {
     arguments
 }
 
-/// Starts Chrome. The shell only puts the two pipes where Chrome looks for them, as descriptors 3 and 4, and then
+/// Starts Chrome. The shell bounds the stacks of its threads, which count in full against its memory, puts the two pipes where Chrome looks for them, as descriptors 3 and 4, and then
 /// becomes Chrome. No word of a request gets near it.
 pub fn start_browser(settings: Settings, number: u64) -> Browser
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, Limiter }
     fails { std.sys.IoError, std.sys.Nonzero }
 {
     let directory = "/tmp/reports-${std.sys.Process.pid()}-$number"
@@ -132,7 +138,7 @@ pub fn start_browser(settings: Settings, number: u64) -> Browser
     let output = std.sys.Fs.open("$directory/out", .ReadNonBlock)?
     errdefer std.sys.Fs.close_quiet(move output)
     let chrome = std.sys.command("/bin/sh")
-    for argument in ["-c", "exec \"$$0\" \"$$@\" 3<$directory/in 4>$directory/out", settings.chrome.clone()] { std.sys.arg(mut chrome, argument) }
+    for argument in ["-c", "ulimit -S -s 8192 2>/dev/null; exec \"$$0\" \"$$@\" 3<$directory/in 4>$directory/out", settings.chrome.clone()] { std.sys.arg(mut chrome, argument) }
     for argument in chrome_arguments(settings, directory) { std.sys.arg(mut chrome, argument) }
     // Documents run in there, and the server's environment may hold secrets.
     let environment: Vec<str> = []
@@ -151,6 +157,7 @@ pub fn start_browser(settings: Settings, number: u64) -> Browser
             fail error
         },
     }
+    let _ = forbid_dumps(pid)
     let browser = Browser.none()
     browser.pid = pid
     browser.directory = move directory

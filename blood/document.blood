@@ -18,13 +18,15 @@ pub struct Invalid { detail: str }
 const MAX_WAIT_SECONDS: f64 = 4_294_967.0
 
 pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
-    let request = std.json.Cursor.new(body)
+    // Some programs put a mark before UTF-8.
+    let text = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
+    let request = std.json.Cursor.new(text)
     // One value, and nothing after it.
     let whole = request.clone()
     whole.skip_value()?
     if !whole.at_end() { fail not_a_request(whole.offset()) }
     let html_key = spelling(request, "html")?
-    if request.opt_field(html_key)?.is_none() { fail not_a_request(0) }
+    if html_key.is_empty() { fail not_a_request(0) }
     let html = request.opt_str(html_key)? ?? ""
     if html.trim().is_empty() { fail Invalid { detail: "HTML content is required." } }
     let print = std.bytes.Bytes.new()
@@ -77,6 +79,13 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
     print.push_str(",\"generateTaggedPDF\":${flag_option(options, "generateTaggedPdf", true)?}")
     document.print = print.to_str() ?? ""
 
+    let seconds = number_option(options, "waitTimeoutSeconds")? ?? 30.0
+    if !(seconds >= 0.0 - MAX_WAIT_SECONDS && seconds <= MAX_WAIT_SECONDS) {
+        fail Invalid { detail: "waitTimeoutSeconds must be between 0 and 4294967 seconds (about 49 days), or -0.001 to wait until the request is canceled." }
+    }
+    if text_option(options, "pageRanges")? is .Some(ranges) {
+        if !are_page_ranges(ranges) { fail Invalid { detail: "pageRanges must be page numbers and ranges, counted from 1 and separated by commas, such as '1-5, 8, 11-'." } }
+    }
     document.life = life_of(document.html)
     for name in ["headerTemplate", "footerTemplate"] {
         if text_option(options, name)? is .Some(text) { document.life = std.num.max(document.life, life_of(text)) }
@@ -84,13 +93,12 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
     if text_option(options, "waitForSignal")? is .Some(name) {
         document.life = .Scripts
         if name.trim().is_empty() { fail Invalid { detail: "The signal name must not be blank." } }
-        if name.len() > 256 { fail Invalid { detail: "waitForSignal must be at most 256 characters long." } }
-        let seconds = number_option(options, "waitTimeoutSeconds")? ?? 30.0
+        let letters: u64 = 0
+        for _ in name.chars() { letters += 1 }
+        if letters > 256 { fail Invalid { detail: "waitForSignal must be at most 256 characters long." } }
         // -0.001 is .NET's way to say for ever.
         let for_ever = seconds == -0.001
-        if !for_ever && !(seconds >= 0.0 && seconds <= MAX_WAIT_SECONDS) {
-            fail Invalid { detail: "waitTimeoutSeconds must be between 0 and 4294967 seconds (about 49 days), or -0.001 to wait until the request is canceled." }
-        }
+        if seconds < 0.0 && !for_ever { fail Invalid { detail: "The signal wait timeout must not be negative." } }
         document.signal = move name
         document.signal_seconds = plain(seconds)
         // At least one, because 0 is no limit.
@@ -99,9 +107,37 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
     document
 }
 
-/// How the object spells the name. Nearly always as it should be.
+/// Whether Chrome can read `ranges`: pages (`3`) and ranges (`2-4`, `-4`, `2-`, or `-` for all), with commas between.
+/// Whether the document has the pages only printing can tell.
+pub fn are_page_ranges(ranges: str) -> bool {
+    for part in ranges.split(",") {
+        let range = part.trim()
+        if range.is_empty() || range == "-" { continue }
+        let bounds = range.split("-")
+        if bounds.len() > 2 { return false }
+        let first: u64 = 1
+        let last: u64 = 4_294_967_295
+        if !bounds[0].trim().is_empty() { first = page_number(bounds[0].trim()) ?? return false }
+        if bounds.len() == 1 { last = first }
+        else if !bounds[1].trim().is_empty() { last = page_number(bounds[1].trim()) ?? return false }
+        if first == 0 || first > last { return false }
+    }
+    true
+}
+
+priv fn page_number(text: str) -> Option<u64> {
+    let number = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    if number > 4_294_967_295 { .None } else { .Some(number) }
+}
+
+test "page ranges are those that Chrome reads" {
+    for good in ["", "1", "1-5, 8, 11-", "-4", "-", " 2 - 4 ", "1,,2"] { assert are_page_ranges(good) }
+    for bad in ["x", "0", "0-2", "5-2", "1-2-3", "1;2", "1.5", "-0", "99999999999"] { assert !are_page_ranges(bad) }
+}
+
+/// How the object spells the name: nearly always as it should be, and empty if it does not have it.
 priv fn spelling(object: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
-    let spelled = name.clone()
+    let spelled = ""
     let fields = object.clone()
     while fields.next_field()? is .Some(field) {
         let key = field.key_str()?

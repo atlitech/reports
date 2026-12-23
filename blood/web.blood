@@ -8,12 +8,16 @@ pub struct Client {
     scanned: u64 = 0
     tx: std.bytes.Bytes
     sent: u64 = 0
+    /// It came to the port for metrics.
+    scrapes: bool = false
     /// A request of this client is under way.
     busy: bool = false
     /// It asked for the head of the response only.
     head_only: bool = false
     /// It has been told to go on with its body.
     continued: bool = false
+    /// Who sends the request whose body is still arriving.
+    caller: str = ""
     /// Close once everything is sent.
     closing: bool = false
     /// Close now.
@@ -44,7 +48,7 @@ pub fn status_of(kind: Kind) -> u16 {
     }
 }
 
-pub struct Problem { status: u16, title: str, detail: str, kind: str, retry_after: u64 = 0, allow: str = "" }
+pub struct Problem { status: u16, title: str, detail: str, kind: str, retry_after: u64 = 0, allow: str = "", challenge: str = "" }
 
 pub fn problem(kind: Kind, detail: str) -> Problem {
     Problem {
@@ -66,20 +70,23 @@ pub fn problem(kind: Kind, detail: str) -> Problem {
 
 /// A request that never got as far as a conversion.
 pub fn plain_problem(status: u16) -> Problem {
+    let kind = match status { 401 => "Unauthorized", 403 => "Forbidden", _ => "InvalidRequest" }
     let (title, detail) = match status {
+        401 => ("Unauthorized", "Valid conversion service credentials are required."),
+        403 => ("Forbidden", "The caller is not authorized for this operation."),
         400 => ("Bad Request", "The request body is not a conversion request. Send a JSON object with an html string and, optionally, options."),
         404 => ("Not Found", ""),
         405 => ("Method Not Allowed", ""),
-        413 => ("Payload Too Large", "The request body is larger than the server accepts."),
+        413 => ("Content Too Large", "The request body is larger than the server accepts."),
         415 => ("Unsupported Media Type", "The request body must be JSON, sent with Content-Type: application/json."),
         _ => ("The request cannot be served.", ""),
     }
-    Problem { status, title, detail, kind: "InvalidRequest" }
+    Problem { status, title, detail, kind, challenge: if status == 401 { "ReportsApiKey" } else { "" } }
 }
 
 priv fn reason_of(status: u16) -> str {
     match status {
-        200 => "OK", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large",
+        200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 429 => "Too Many Requests", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large",
         415 => "Unsupported Media Type", 422 => "Unprocessable Content", 500 => "Internal Server Error",
         501 => "Not Implemented", 503 => "Service Unavailable", 504 => "Gateway Timeout", _ => "Error",
     }
@@ -87,7 +94,7 @@ priv fn reason_of(status: u16) -> str {
 
 priv fn type_of(status: u16) -> str {
     match status {
-        400 => "rfc9110#section-15.5.1", 404 => "rfc9110#section-15.5.5", 405 => "rfc9110#section-15.5.6",
+        400 => "rfc9110#section-15.5.1", 401 => "rfc9110#section-15.5.2", 403 => "rfc9110#section-15.5.4", 404 => "rfc9110#section-15.5.5", 405 => "rfc9110#section-15.5.6",
         413 => "rfc9110#section-15.5.14", 415 => "rfc9110#section-15.5.16", 422 => "rfc4918#section-11.2",
         500 => "rfc9110#section-15.6.1", 503 => "rfc9110#section-15.6.4", 504 => "rfc9110#section-15.6.5", _ => "",
     }
@@ -103,7 +110,8 @@ pub fn backlog(s: Server, id: u64) -> u64 {
 /// A whole response.
 pub fn respond(mut s: Server, id: u64, status: u16, content_type: str, headers: str, body: str) {
     let .Some(at) = client_at(s, id) else { return }
-    if s.stopping || status == 503 { s.clients[at].closing = true }
+    // So that the client's next attempt may reach another server.
+    if s.stopping || status == 503 || status == 429 { s.clients[at].closing = true }
     let connection = if s.clients[at].closing { "connection: close\r\n" } else { "" }
     s.clients[at].tx.push_str("HTTP/1.1 $status ${reason_of(status)}\r\ncontent-type: $content_type\r\ncontent-length: ${body.len()}\r\n$headers$connection\r\n")
     if !s.clients[at].head_only { s.clients[at].tx.push_str(body) }
@@ -124,6 +132,7 @@ pub fn send_problem(mut s: Server, id: u64, p: Problem, trace: str) {
     let headers = ""
     if p.retry_after > 0 { headers.push("retry-after: ${p.retry_after}\r\n") }
     if !p.allow.is_empty() { headers.push("allow: ${p.allow}\r\n") }
+    if !p.challenge.is_empty() { headers.push("www-authenticate: ${p.challenge}\r\n") }
     respond(mut s, id, p.status, "application/problem+json", headers, body.to_str() ?? "")
 }
 
@@ -169,7 +178,7 @@ pub fn cut_off(mut s: Server, id: u64) {
 }
 
 /// Takes the requests that have arrived in full from client `id`.
-pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     loop {
         let .Some(at) = client_at(s, id) else { return }
         if s.clients[at].busy || s.clients[at].closing || s.clients[at].broken { return }
@@ -179,6 +188,8 @@ pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Rand
             .Refused { status, at: _ } => { refuse(mut s, id, status); return },
             .Whole { head, end } => (head, end),
         }
+        // Before the body: nobody gets to send ten megabytes without a key.
+        if s.clients[at].caller.is_empty() && !s.clients[at].scrapes && !judge(mut s, id, head) { return }
         let available = s.clients[at].rx.len()
         let body: Upload = if head.chunked { join_chunks(s.clients[at].rx, start, s.settings.max_body) }
             else if head.content_length > s.settings.max_body { .TooLarge }
@@ -203,10 +214,57 @@ pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Rand
                 s.clients[at].busy = true
                 s.clients[at].head_only = head.method is .Head
                 if !head.keep_alive { s.clients[at].closing = true }
-                on_request(mut s, id, head, bytes, body)
+                let caller = std.mem.replace(mut s.clients[at].caller, "")
+                on_request(mut s, id, head, bytes, body, caller)
             },
         }
     }
+}
+
+/// Looks at the head of a request. If it has to be refused, the answer is on its way, and the rest is not read.
+priv fn judge(mut s: Server, id: u64, head: http.RequestHead) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(at) = client_at(s, id) else { return false }
+    let path = path_of(s.clients[at].rx, head)
+    let is_convert = path == "/convert" && head.method is .Post
+    if !is_convert && path != "/health/details" { s.clients[at].caller = "-"; return true }
+    let trace = new_trace(header_text(s.clients[at].rx, head, "traceparent"))
+    let has_body = head.chunked || head.content_length > 0
+    // Whether something can be converted at all is said before who asks.
+    if is_convert && has_body && !is_json(header_text(s.clients[at].rx, head, "content-type")) {
+        s.clients[at].closing = true
+        send_problem(mut s, id, plain_problem(415), trace)
+        return false
+    }
+    let credential = only_header(s.clients[at].rx, head, "x-reports-api-key") ?? "more than one"
+    let permission = if is_convert { "reports.convert" } else { "reports.diagnostics" }
+    let .Some(caller) = admit(mut s, id, credential, permission, trace) else {
+        if has_body { s.clients[at].closing = true }
+        else { s.clients[at].rx.clear(); s.clients[at].scanned = 0 }
+        return false
+    }
+    s.clients[at].caller = move caller
+    true
+}
+
+/// The path without its query. Letter case and a slash at the end make no difference.
+priv fn path_of(bytes: [u8], head: http.RequestHead) -> str {
+    let path = std.text.ascii_lower_str(http.path(bytes, head))
+    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+}
+
+/// The value of a header that may be there once: empty without it, and `.None` if it is there again. Whatever stands
+/// in front of the server might have looked at the other one.
+priv fn only_header(bytes: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let first = try { http.header(bytes, head, name)? } catch { std.NotFound {} => return .Some("") }
+    let from = first.off.to_u64() + first.len.to_u64()
+    let end = head.headers.off.to_u64() + head.headers.len.to_u64()
+    let line = std.bytes.find_byte(bytes, from, end, '\n')
+    if line < end {
+        let rest = std.bytes.Span { off: (line + 1).to_u32(), len: (end - line - 1).to_u32() }
+        let again = try { let _ = http.header_in(bytes, rest, name)?; true } catch { std.NotFound {} => false }
+        if again { return .None }
+    }
+    .Some(http.text(bytes, first.off.to_u64(), from) ?? "?")
 }
 
 priv fn refuse(mut s: Server, id: u64, status: u16) needs { std.sys.Random } {
@@ -267,15 +325,25 @@ priv fn header_text(bytes: [u8], head: http.RequestHead, name: str) -> str {
     http.text(bytes, span.off.to_u64(), span.off.to_u64() + span.len.to_u64()) ?? ""
 }
 
-priv fn on_request(mut s: Server, id: u64, head: http.RequestHead, bytes: [u8], body: [u8]) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    // Letter case and a slash at the end make no difference.
-    let path = std.text.ascii_lower_str(http.path(bytes, head))
-    if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+priv fn on_request(mut s: Server, id: u64, head: http.RequestHead, bytes: [u8], body: [u8], caller: str) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+    let path = path_of(bytes, head)
+    let .Some(at) = client_at(s, id) else { return }
+    if s.clients[at].scrapes {
+        if path != "/metrics" { respond(mut s, id, 404, "text/plain", "", ""); return }
+        let queued: u64 = 0
+        for job in s.jobs { if job.step == .Queued { queued += 1 } }
+        let text = s.metrics.render(s.jobs.len() - queued, queued)
+        respond(mut s, id, 200, "text/plain; version=0.0.4; charset=utf-8", "", text)
+        return
+    }
     match path {
         "/health/live" => respond(mut s, id, 200, "application/json", NOT_STORED, "{\"status\":\"Healthy\"}"),
         "/health/ready" => {
-            if s.browser.works && !s.stopping { respond(mut s, id, 200, "application/json", NOT_STORED, "{\"status\":\"Healthy\"}") }
+            if s.is_ready(std.sys.Clock.now()) { respond(mut s, id, 200, "application/json", NOT_STORED, "{\"status\":\"Healthy\"}") }
             else { respond(mut s, id, 503, "application/json", NOT_STORED, "{\"status\":\"Unhealthy\"}") }
+        },
+        "/health/details" => {
+            details(mut s, id)
         },
         "/convert" => {
             let trace = new_trace(header_text(bytes, head, "traceparent"))
@@ -285,10 +353,44 @@ priv fn on_request(mut s: Server, id: u64, head: http.RequestHead, bytes: [u8], 
                 send_problem(mut s, id, refused, trace)
                 return
             }
-            convert(mut s, id, header_text(bytes, head, "content-type"), body, trace)
+            convert(mut s, id, caller, header_text(bytes, head, "content-type"), body, trace)
         },
         _ => send_problem(mut s, id, plain_problem(404), new_trace(header_text(bytes, head, "traceparent"))),
     }
+}
+
+/// Who sent the credential, if that may do this. Otherwise the answer is on its way.
+priv fn admit(mut s: Server, id: u64, credential: str, permission: str, trace: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio } {
+    match s.settings.callers.admit(credential, permission, std.sys.Clock.wall().ns) {
+        .Known(caller) => .Some(caller),
+        .Unknown(why) => {
+            std.sys.Stdio.eprintln("refused 401: $why trace=$trace")
+            send_problem(mut s, id, plain_problem(401), trace)
+            .None
+        },
+        .Forbidden(caller) => {
+            std.sys.Stdio.eprintln("refused 403: $caller lacks $permission trace=$trace")
+            send_problem(mut s, id, plain_problem(403), trace)
+            .None
+        },
+    }
+}
+
+/// What the server knows about itself.
+priv fn details(mut s: Server, id: u64) needs { std.sys.Clock } {
+    let is_ready = s.is_ready(std.sys.Clock.now())
+    let browser = if s.stopping { "The reports engine is shutting down." }
+        else if s.browser.works { "Browser ${s.browsers} is running (process ${s.browser.pid})." }
+        else if s.failures > 0 { "The browser failed to start (${s.failures} failed launch(es) in a row); retrying in the background. ${s.failure}" }
+        else { "The browser is starting." }
+    let status = if is_ready { "Healthy" } else { "Unhealthy" }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"status\":\"$status\",\"checks\":{\"browser\":{\"status\":\"$status\",\"description\":")
+    std.json.push_str(mut body, browser)
+    body.push_str("},\"conversion_health\":{\"status\":\"Healthy\",\"description\":")
+    std.json.push_str(mut body, s.metrics.describe(std.sys.Clock.now()))
+    body.push_str("}}}")
+    respond(mut s, id, if is_ready { 200 } else { 503 }, "application/json", NOT_STORED, body.to_str() ?? "")
 }
 
 const NOT_STORED: str = "cache-control: no-store, no-cache\r\n"
@@ -308,7 +410,22 @@ pub fn is_json(content_type: str) -> bool {
     true
 }
 
-priv fn convert(mut s: Server, id: u64, content_type: str, body: [u8], trace: str) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn convert(mut s: Server, id: u64, caller: str, content_type: str, body: [u8], trace: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let under_way: u64 = 0
+    for job in s.jobs { if job.caller == caller { under_way += 1 } }
+    let is_caller = under_way >= s.settings.callers.limit_of(caller)
+    if is_caller || s.jobs.len() >= s.settings.callers.together {
+        s.metrics.count("atli_reports_server_rejections_total{reason=\"${if is_caller { "caller_limit" } else { "server_limit" }}\"}")
+        let refused = problem(.Busy, "The in-flight request limit was reached. Retry later.")
+        refused.title = "Conversion capacity is exhausted."
+        if is_caller { refused.status = 429 }
+        send_problem(mut s, id, refused, trace)
+        return
+    }
+    if body.len() == 0 {
+        send_problem(mut s, id, plain_problem(400), trace)
+        return
+    }
     if !is_json(content_type) {
         send_problem(mut s, id, plain_problem(415), trace)
         return
@@ -328,12 +445,15 @@ priv fn convert(mut s: Server, id: u64, content_type: str, body: [u8], trace: st
     }
     let queued: u64 = 0
     for job in s.jobs { if job.step == .Queued { queued += 1 } }
-    if s.jobs.len() >= s.settings.max_conversions && queued >= s.settings.max_queue {
-        send_problem(mut s, id, problem(.Busy, "The engine is busy: ${s.settings.max_conversions} conversions are running and ${s.settings.max_queue} are waiting, the most allowed."), trace)
-        return
+    if s.jobs.len() - queued >= s.settings.max_conversions && queued >= s.settings.max_queue {
+        s.metrics.count("atli_reports_queue_rejections_total{reason=\"queue_full\"}")
+        if !make_room(mut s, caller) {
+            send_problem(mut s, id, problem(.Busy, queue_is_full(s.settings)), trace)
+            return
+        }
     }
     let job = s.take_id()
-    s.jobs.push(Job { id: job, client: id, document: move document, trace: trace.clone(), started: std.sys.Clock.now() })
+    s.jobs.push(Job { id: job, client: id, caller: caller.clone(), document: move document, trace: trace.clone(), started: std.sys.Clock.now() })
     schedule(mut s)
 }
 

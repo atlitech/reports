@@ -1,0 +1,84 @@
+/// How much memory Chrome may take, so that a document ends its page, or at worst Chrome, before the kernel ends the pod.
+/// The rules are those of the Rust server: see "Memory" in rust/DIFFERENCES.md.
+namespace reports
+
+const MEBIBYTE: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub struct MemoryLimits {
+    /// Each page's process, in bytes; 0 is no limit.
+    page: u64
+    /// Chrome's main process, which all pages share.
+    main: u64
+}
+
+pub fn memory_limits(container: Option<u64>, conversions: u64) -> MemoryLimits {
+    let .Some(bytes) = container else { return MemoryLimits { page: 0, main: 0 } }
+    let spare = if bytes > 200 * MEBIBYTE { bytes - 200 * MEBIBYTE } else { 0 }
+    MemoryLimits {
+        page: whole(std.num.max(spare / std.num.max(conversions, 1), 256 * MEBIBYTE))
+        main: whole(std.num.max(bytes / 2 + 128 * MEBIBYTE, 384 * MEBIBYTE))
+    }
+}
+
+/// Whole mebibytes: the kernel counts in pages, and Chrome crashes at once with a limit that is none.
+priv fn whole(bytes: u64) -> u64 { bytes / MEBIBYTE * MEBIBYTE }
+
+/// The container's own limit, if it has one.
+pub fn container_memory() -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? return .None
+    .Some(std.num.parse_u64(text.trim()) ?? return .None)
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ResourceLimit { soft: u64, hard: u64 }
+
+/// The one call to C: nothing in the standard library limits another process.
+pub shareable extern service Limiter {
+    @target(os: "linux")
+    fn prlimit(pid: i32, resource: i32, limit: ResourceLimit, mut old: ResourceLimit) -> i32 = "prlimit";
+}
+
+const DATA: i32 = 2
+const CORE: i32 = 4
+
+priv fn set_limit(pid: i32, resource: i32, bytes: u64) -> bool needs { Limiter } {
+    if !(std.os.target() is .Linux) { return true }
+    let old = ResourceLimit { soft: 0, hard: 0 }
+    Limiter.prlimit(pid, resource, ResourceLimit { soft: bytes, hard: bytes }, mut old) == 0
+}
+
+/// Keeps the kernel from dumping Chrome's memory, a caller's document included, when a page crashes. 1 and not 0,
+/// because only with 1 the kernel spares programs that collect dumps, too.
+pub fn forbid_dumps(pid: i32) -> bool needs { Limiter } { set_limit(pid, CORE, 1) }
+
+/// Limits a Chrome that has answered, and says of how many processes. The zygote is what pages come from, and what it
+/// starts inherits its limit. The GPU and network processes have none: Chrome gives up when those keep dying.
+pub fn limit_memory(pid: i32, limits: MemoryLimits) -> u64 needs { Limiter, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let limited: u64 = 0
+    if limits.main > 0 && set_limit(pid, DATA, limits.main) { limited += 1 }
+    if limits.page == 0 { return limited }
+    // The zygotes first: a page that starts in between is found by the second search.
+    for kind in ["--type=zygote", "--type=renderer"] {
+        for entry in std.sys.Fs.list("/proc") ?? [] {
+            let process = std.num.parse_u64(entry.name) ?? { continue }
+            let words = std.sys.Fs.read("/proc/$process/cmdline") ?? { continue }
+            let line = std.text.from_utf8_lossy(words)
+            if !line.contains(kind) || line.contains("--no-zygote-sandbox") { continue }
+            if set_limit(process.to_i32(), DATA, limits.page) { limited += 1 }
+        }
+    }
+    limited
+}
+
+test "limits follow the container's" {
+    assert memory_limits(.None, 1) == MemoryLimits { page: 0, main: 0 }
+    // As the table in rust/DIFFERENCES.md has them.
+    for (container, page, main) in [(512u64, 312u64, 384u64), (1024u64, 824u64, 640u64), (2048u64, 1848u64, 1152u64)] {
+        assert memory_limits(.Some(container * MEBIBYTE), 1) == MemoryLimits { page: page * MEBIBYTE, main: main * MEBIBYTE }
+    }
+    assert memory_limits(.Some(1024 * MEBIBYTE), 2).page == 412 * MEBIBYTE
+    assert memory_limits(.Some(256 * MEBIBYTE), 1) == MemoryLimits { page: 256 * MEBIBYTE, main: 384 * MEBIBYTE }
+}

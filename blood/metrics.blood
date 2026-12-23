@@ -1,0 +1,151 @@
+/// What the server counts, for Prometheus. The names are the Rust server's, so its alerts and dashboards work here.
+namespace reports
+
+const DURATIONS: [f64; 17] = [0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 30.0, 60.0, 120.0]
+const WAITS: [f64; 15] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0]
+
+pub struct Histogram { bounds: Vec<f64>, counts: Vec<u64>, sum: f64 = 0.0, count: u64 = 0 }
+
+pub fn Histogram.new(bounds: [f64]) -> Histogram {
+    let counts: Vec<u64> = []
+    for _ in 0..bounds.len() { counts.push(0) }
+    Histogram { bounds: bounds.to_vec(), counts: move counts }
+}
+
+pub fn Histogram.record(mut h: Histogram, value: f64) {
+    h.sum += value
+    h.count += 1
+    for i in 0..h.bounds.len() { if value <= h.bounds[i] { h.counts[i] += 1; return } }
+}
+
+pub struct Metrics {
+    /// By outcome: `success`, or the kind of error.
+    conversions: std.OrderedMap<str, Histogram>
+    waits: Histogram
+    /// By name and labels.
+    counters: std.OrderedMap<str, u64>
+    /// The last twenty conversions: when, and whether they succeeded.
+    recent: Vec<(u64, bool)> = []
+}
+
+pub fn Metrics.new() -> Metrics { Metrics { conversions: std.OrderedMap.new(), waits: Histogram.new(WAITS), counters: std.OrderedMap.new() } }
+
+/// Adds one to a counter, such as `atli_reports_queue_rejections_total{reason="queue_full"}`.
+pub fn Metrics.count(mut m: Metrics, name: str) {
+    let before = m.counters.get_cloned(name) ?? 0
+    m.counters.insert(name.clone(), before + 1)
+}
+
+pub fn Metrics.converted(mut m: Metrics, outcome: str, nanoseconds: u64, now: u64) {
+    let h = m.conversions.remove(outcome) ?? Histogram.new(DURATIONS)
+    h.record(nanoseconds.to_f64() / 1_000_000_000.0)
+    m.conversions.insert(outcome.clone(), move h)
+    // Whoever left says nothing about how it went.
+    if outcome == "Canceled" || outcome == "Busy" || outcome == "InvalidRequest" { return }
+    if m.recent.len() == 20 { let _ = m.recent.remove(0) ?? (0, false) }
+    m.recent.push((now, outcome == "success"))
+}
+
+/// How recent conversions went, in the words of the other servers.
+pub fn Metrics.describe(m: Metrics, now: u64) -> str {
+    let total: u64 = 0
+    let good: u64 = 0
+    let streak: u64 = 0
+    for entry in m.recent {
+        if now - entry.0 > 120_000_000_000 { continue }
+        total += 1
+        if entry.1 { good += 1; streak = 0 } else { streak += 1 }
+    }
+    if total == 0 { return "No conversions yet." }
+    let percent = (200 * good + total) / (2 * total)
+    let failures = if streak > 0 { " — $streak consecutive failure(s)" } else { "" }
+    "$good/$total succeeded ($percent %)$failures"
+}
+
+priv fn write_histogram(mut out: std.bytes.Bytes, name: str, labels: str, h: Histogram) {
+    let below: u64 = 0
+    let separator = if labels.is_empty() { "" } else { "," }
+    for i in 0..h.bounds.len() {
+        below += h.counts[i]
+        out.push_str("${name}_bucket{$labels${separator}le=\"${plain(h.bounds[i])}\"} $below\n")
+    }
+    out.push_str("${name}_bucket{$labels${separator}le=\"+Inf\"} ${h.count}\n")
+    let braces = if labels.is_empty() { "" } else { "{$labels}" }
+    out.push_str("${name}_sum$braces ${plain(h.sum)}\n${name}_count$braces ${h.count}\n")
+}
+
+/// Everything, in Prometheus' text format.
+pub fn Metrics.render(m: Metrics, active: u64, queued: u64) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# TYPE target_info gauge\ntarget_info{service_name=\"atli-reports-server\",service_version=\"$VERSION\",telemetry_sdk_language=\"blood\"} 1\n")
+    out.push_str("# HELP atli_reports_conversion_duration_seconds Duration of conversions, by outcome.\n# TYPE atli_reports_conversion_duration_seconds histogram\n")
+    for i in 0..m.conversions.len() {
+        let outcome = m.conversions.key_at(i) ?? { continue }
+        let h = m.conversions.value_at(i) ?? { continue }
+        write_histogram(mut out, "atli_reports_conversion_duration_seconds", "outcome=\"$outcome\"", h)
+    }
+    out.push_str("# HELP atli_reports_queue_wait_seconds Time conversions waited for a slot.\n# TYPE atli_reports_queue_wait_seconds histogram\n")
+    write_histogram(mut out, "atli_reports_queue_wait_seconds", "", m.waits)
+    out.push_str("# TYPE atli_reports_conversion_active gauge\natli_reports_conversion_active $active\n")
+    out.push_str("# TYPE atli_reports_queue_length gauge\natli_reports_queue_length $queued\n")
+    let last = ""
+    for i in 0..m.counters.len() {
+        let name = m.counters.key_at(i) ?? { continue }
+        let value = m.counters.value_at(i) ?? 0
+        let family = name.split("{")[0].clone()
+        if family != last { out.push_str("# TYPE $family counter\n") }
+        out.push_str("$name $value\n")
+        last = move family
+    }
+    // What the kernel holds against the container's limit: all but the files it could drop.
+    let used = number_in("/sys/fs/cgroup/memory.current", "")
+    if used > 0 {
+        let files = number_in("/sys/fs/cgroup/memory.stat", "inactive_file")
+        out.push_str("# TYPE atli_reports_container_memory_working_set_bytes gauge\natli_reports_container_memory_working_set_bytes ${if used > files { used - files } else { 0 }}\n")
+        out.push_str("# TYPE atli_reports_container_oom_kills_total counter\natli_reports_container_oom_kills_total ${number_in("/sys/fs/cgroup/memory.events", "oom_kill")}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// The number in a file, or on the line that starts with `name`; 0 without.
+priv fn number_in(path: str, name: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return 0
+    for line in text.lines() {
+        if name.is_empty() { return std.num.parse_u64(line.trim()) ?? 0 }
+        if line.starts_with("$name ") { return std.num.parse_u64(line[name.len() + 1..].trim()) ?? 0 }
+    }
+    0
+}
+
+test "recent conversions are described as by the other servers" {
+    for (results, text) in [
+        ("", "No conversions yet."), ("+", "1/1 succeeded (100 %)"), ("+--", "1/3 succeeded (33 %) — 2 consecutive failure(s)"),
+        ("--++", "2/4 succeeded (50 %)"), ("-------+", "1/8 succeeded (13 %)"), ("--------------------++++++++++++++++++++", "20/20 succeeded (100 %)"),
+    ] {
+        let m = Metrics.new()
+        for c in results.chars() { m.converted(if c == '+' { "success" } else { "RenderFailed" }, 1_000_000, 1000) }
+        assert m.describe(2000) == text
+    }
+    let old = Metrics.new()
+    old.converted("success", 1, 0)
+    assert old.describe(121_000_000_000) == "No conversions yet."
+}
+
+test "metrics are written as Prometheus reads them" {
+    provide { std.sys.MemFs } {
+        let m = Metrics.new()
+        m.converted("success", 60_000_000, 0)
+        m.converted("success", 3_000_000_000, 0)
+        m.count("atli_reports_queue_rejections_total{reason=\"queue_full\"}")
+        m.count("atli_reports_queue_rejections_total{reason=\"queue_full\"}")
+        let text = m.render(1, 2)
+        for line in [
+            "atli_reports_conversion_duration_seconds_bucket{outcome=\"success\",le=\"0.05\"} 0\n",
+            "atli_reports_conversion_duration_seconds_bucket{outcome=\"success\",le=\"0.075\"} 1\n",
+            "atli_reports_conversion_duration_seconds_bucket{outcome=\"success\",le=\"+Inf\"} 2\n",
+            "atli_reports_conversion_duration_seconds_count{outcome=\"success\"} 2\n",
+            "# TYPE atli_reports_queue_rejections_total counter\natli_reports_queue_rejections_total{reason=\"queue_full\"} 2\n",
+            "atli_reports_conversion_active 1\n", "atli_reports_queue_length 2\n",
+        ] { assert text.contains(line) }
+    }
+}
