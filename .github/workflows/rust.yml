@@ -113,7 +113,7 @@ jobs:
       - name: Install the image's Chrome
         run: |
           # shellcheck disable=SC2024 # The log is ours.
-          sudo .devcontainer/tools/chrome-headless-shell-install.sh > "$RUNNER_TEMP/chrome.log" 2>&1 ||
+          sudo bash .devcontainer/tools/chrome-headless-shell-install.sh > "$RUNNER_TEMP/chrome.log" 2>&1 ||
             { tail -n 30 "$RUNNER_TEMP/chrome.log"; exit 1; }
           sudo ln -s /opt/chrome-headless-shell/chrome-headless-shell /usr/local/sbin/google-chrome
           /usr/local/sbin/google-chrome --version
