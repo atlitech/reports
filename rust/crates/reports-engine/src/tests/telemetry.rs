@@ -258,7 +258,18 @@ fn measure(exporter: &InMemoryMetricExporter, provider: &SdkMeterProvider) -> Me
             }
             #[expect(clippy::cast_precision_loss, reason = "a handful of conversions")]
             AggregatedMetrics::U64(MetricData::Sum(sum)) => {
-                values.extend(sum.data_points().map(|p| (String::new(), p.value() as f64)));
+                values.extend(sum.data_points().map(|point| {
+                    let attributes = point.attributes().map(|a| a.value.to_string()).collect();
+                    (attributes, point.value() as f64)
+                }));
+            }
+            #[expect(clippy::cast_precision_loss, reason = "a handful of conversions")]
+            AggregatedMetrics::U64(MetricData::Histogram(histogram)) => {
+                for point in histogram.data_points() {
+                    let attributes = point.attributes().map(|a| a.value.to_string()).collect();
+                    values.push((attributes, point.count() as f64));
+                    bounds = point.bounds().collect();
+                }
             }
             other => panic!("unexpected data: {other:?}"),
         }
@@ -349,7 +360,6 @@ async fn conversions_and_browsers_are_measured() {
         ("atli.reports.conversion.active", "{conversion}", 0.0),
         ("atli.reports.queue.length", "{conversion}", 0.0),
         ("atli.reports.browser.launches", "{process}", 2.0),
-        ("atli.reports.browser.recycles", "{process}", 1.0),
     ] {
         let (measured_unit, values, _) = &measured[name];
         assert_eq!(
@@ -357,5 +367,26 @@ async fn conversions_and_browsers_are_measured() {
             (unit, &one(value)),
             "{name}"
         );
+    }
+    let (_, recycles, _) = &measured["atli.reports.browser.recycles"];
+    assert_eq!(*recycles, [("max_conversions".to_owned(), 1.0)]);
+    let (unit, launches, _) = &measured["atli.reports.browser.launch.duration"];
+    assert_eq!(
+        (unit.as_str(), launches),
+        ("s", &vec![("success".to_owned(), 2.0)])
+    );
+    // The one that was dropped had reached a page or not; the two that finished went through every stage.
+    let (unit, stages, _) = &measured["atli.reports.stage.duration"];
+    assert_eq!(unit, "s");
+    for stage in ["open", "content", "wait", "print", "stream", "close"] {
+        assert!(
+            stages
+                .iter()
+                .any(|(name, count)| name == stage && *count >= 2.0),
+            "{stage}: {stages:?}"
+        );
+    }
+    for size in ["atli.reports.html.size", "atli.reports.pdf.size"] {
+        assert_eq!(measured[size].0, "By", "{size}");
     }
 }
