@@ -351,6 +351,11 @@ impl Connection<'_> {
                 }
                 self.reply(command, "{}")
             }
+            // What the server asks a browser with a pipe, to learn that it is up.
+            "Browser.getVersion" => self.reply(
+                command,
+                "{\"protocolVersion\":\"1.3\",\"product\":\"HeadlessChrome/158.0.8127.91\",\"revision\":\"\",\"userAgent\":\"\",\"jsVersion\":\"\"}",
+            ),
             "Browser.close" => {
                 self.reply(command, "{}")?;
                 std::process::exit(0)
