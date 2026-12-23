@@ -166,6 +166,8 @@ priv fn chores(mut s: Server, now: u64) -> Option<u64> needs { std.sys.Clock, st
     } else if s.settings.idle_time > 0 && s.jobs.is_empty() && !s.stopping {
         next = std.num.min(next, s.browser.used + s.settings.idle_time)
     }
+    // It has only just turned out, and nothing else may happen for a long time.
+    if s.browser.broken { next = now }
     if next == std.u64.MAX { .None } else { .Some(next) }
 }
 
