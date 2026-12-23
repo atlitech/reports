@@ -276,9 +276,10 @@ class Server:
 
     def browser(self):
         """The browser's main process, or None."""
+        # It has a debugging port or a debugging pipe.
         candidates = [
             p for p in self.processes()
-            if "--remote-debugging-port" in p.command and "--type=" not in p.command and p.state != "Z"
+            if "--remote-debugging-p" in p.command and "--type=" not in p.command and p.state != "Z"
         ]
         # Some builds fork before they exec; the outermost process is the browser.
         ids = {p.pid for p in candidates}
