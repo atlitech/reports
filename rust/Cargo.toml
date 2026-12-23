@@ -42,3 +42,10 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "symbols"
+
+# For bench/quick.py: nearly as fast as release, and built again in seconds after a change.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

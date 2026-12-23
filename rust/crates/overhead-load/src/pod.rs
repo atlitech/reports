@@ -33,7 +33,7 @@ pub(crate) fn live(plan: Plan, warmup: Duration, duration: Duration) -> Result<V
     let first_done = unix_seconds();
     let warmup = (!warmup.is_zero()).then(|| load::run_with(&plan, concurrency, warmup));
 
-    let pod = Pod::find()?;
+    let pod = Pod::find(&[])?;
     let memory = MemorySampler::start(pod.cgroup.clone());
     let own = Stat::read("self")?;
     let (busy, nice) = (processes::machine_busy()?, processes::machine_nice()?);
@@ -63,21 +63,24 @@ pub(crate) fn live(plan: Plan, warmup: Duration, duration: Duration) -> Result<V
     }))
 }
 
-struct Pod {
+pub(crate) struct Pod {
+    /// The container's first process.
+    pub(crate) first: u32,
     server: PathBuf,
-    cgroup: PathBuf,
+    pub(crate) cgroup: PathBuf,
 }
 
-struct Reading {
-    cpu: u64,
+pub(crate) struct Reading {
+    pub(crate) cpu: u64,
     throttled: u64,
-    oom_kills: u64,
-    server: u64,
+    pub(crate) oom_kills: u64,
+    pub(crate) server: u64,
     server_peak: u64,
 }
 
 impl Pod {
-    fn find() -> io::Result<Self> {
+    /// The container in this network whose first process is not one of `known`.
+    pub(crate) fn find(known: &[u32]) -> io::Result<Self> {
         let network = fs::read_link("/proc/self/ns/net")?;
         let own = std::process::id();
         let mut others = Vec::new();
@@ -88,19 +91,24 @@ impl Pod {
                 && let Ok(status) = fs::read_to_string(path.join("status"))
                 && let Some(process) = Process::parse(&status)
                 && process.pid != own
+                && !known.contains(&process.pid)
             {
                 others.push(process);
             }
         }
-        let server =
+        let (first, server) =
             server_of(&others).ok_or_else(|| io::Error::other("no server in this network"))?;
         let server = PathBuf::from(format!("/proc/{server}"));
         // The container's own view of its cgroup, which has the same path in every container.
         let cgroup = server.join("root/sys/fs/cgroup");
-        Ok(Self { server, cgroup })
+        Ok(Self {
+            first,
+            server,
+            cgroup,
+        })
     }
 
-    fn read(&self) -> io::Result<Reading> {
+    pub(crate) fn read(&self) -> io::Result<Reading> {
         let cpu = fs::read_to_string(self.cgroup.join("cpu.stat"))?;
         let events = fs::read_to_string(self.cgroup.join("memory.events"))?;
         let status = fs::read_to_string(self.server.join("status"))?;
@@ -139,17 +147,18 @@ impl Process {
     }
 }
 
-/// The first process of the container, or the one that tini started there.
-fn server_of(processes: &[Process]) -> Option<u32> {
+/// The first process of the container, and the server: the same, or the one that tini started there.
+fn server_of(processes: &[Process]) -> Option<(u32, u32)> {
     let first = processes.iter().find(|process| process.inside == 1)?;
     if first.name != "tini" {
-        return Some(first.pid);
+        return Some((first.pid, first.pid));
     }
     processes
         .iter()
         .filter(|process| process.parent == first.pid)
         .map(|process| process.pid)
         .min()
+        .map(|server| (first.pid, server))
 }
 
 /// Nanoseconds the process's living threads have run. `stat` also has those that ended, but counts in
@@ -186,13 +195,13 @@ fn working_set(cgroup: &Path) -> io::Result<u64> {
     Ok(current.saturating_sub(field(&stat, "inactive_file")?))
 }
 
-struct MemorySampler {
+pub(crate) struct MemorySampler {
     stop: Arc<AtomicBool>,
     thread: thread::JoinHandle<u64>,
 }
 
 impl MemorySampler {
-    fn start(cgroup: PathBuf) -> Self {
+    pub(crate) fn start(cgroup: PathBuf) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = thread::spawn(move || {
@@ -208,7 +217,7 @@ impl MemorySampler {
         Self { stop, thread }
     }
 
-    fn stop(self) -> u64 {
+    pub(crate) fn stop(self) -> u64 {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.join().unwrap_or(0)
     }
@@ -241,8 +250,8 @@ mod tests {
             process(87, 80, 7, "reports-server"),
             process(80, 5, 1, "tini"),
         ];
-        assert_eq!(server_of(&pod), Some(87));
-        assert_eq!(server_of(&[process(80, 5, 1, "server")]), Some(80));
+        assert_eq!(server_of(&pod), Some((80, 87)));
+        assert_eq!(server_of(&[process(80, 5, 1, "server")]), Some((80, 80)));
         assert_eq!(server_of(&pod[..2]), None);
     }
 }

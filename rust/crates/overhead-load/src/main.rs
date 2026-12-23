@@ -2,6 +2,7 @@
 //! it loads, and the small helpers `run.py` needs inside the Linux VM. Every command prints JSON.
 
 mod delay;
+mod duel;
 mod http;
 mod load;
 mod pod;
@@ -29,6 +30,9 @@ const USAGE: &str = "usage: overhead-load COMMAND [--name value]...
   pod     One pod's life: ready, its first PDF, then load (needs --pid host, and the server started with
           --network container:<this one> after the first line of output).
           --body FILE --concurrency N --warmup S --duration S
+  duel    Two servers that take turns under load (needs --pid host; server 0 on port 8080 and then server 1 on
+          port 8081, both started with --network container:<this one>, each after its line of output).
+          --body FILE --concurrency N --warmup S --turn S --duration S
   sample  Print CPU time and memory of the server and its browser (needs --pid container:<server>).
   probe   Print when each path first answers 200 (needs --network container:<namespace>).
           --port N --paths /a,/b --timeout S
@@ -47,6 +51,7 @@ fn main() -> Result<(), Failure> {
     match command.as_str() {
         "run" => println!("{}", run(&options)?),
         "pod" => pod(&options)?,
+        "duel" => duel(&options)?,
         "sample" => println!("{}", describe(&Tree::read()?)),
         "probe" => probe(&options)?,
         "burn" => burn(Duration::from_secs_f64(options.get("seconds")?)),
@@ -151,6 +156,31 @@ fn run(options: &Options) -> Result<Value, Failure> {
         "loaded": loaded,
         "settled": describe(&settled),
     }))
+}
+
+fn duel(options: &Options) -> Result<(), Failure> {
+    let body = std::fs::read(options.get::<String>("body")?)?;
+    let concurrency = options.get("concurrency")?;
+    let plan = |port: u16| {
+        let target = http::Target::parse(&format!("http://127.0.0.1:{port}/convert"))?;
+        Some(load::Plan {
+            request: http::request(&target, &body),
+            target,
+            expected_bytes: None,
+            concurrency,
+        })
+    };
+    let plans = [plan(8080).ok_or(USAGE)?, plan(8081).ok_or(USAGE)?];
+    let turns = duel::Turns {
+        warmup: options.seconds("warmup")?,
+        turn: options.seconds("turn")?,
+        total: options.seconds("duration")?,
+    };
+    let result = duel::fight(plans, &turns, |side| {
+        println!("{}", json!({ "event": "start", "side": side }));
+    })?;
+    println!("{result}");
+    Ok(())
 }
 
 fn pod(options: &Options) -> Result<(), Failure> {
