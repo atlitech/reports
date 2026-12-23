@@ -55,7 +55,21 @@ browser down), a self-test document for readiness (hang detection covers it with
 documents, and an intake trait or registry. The pipe becomes the default only once oversized messages are bounded and
 its cost for large PDFs is measured again.
 
-Results are added when both servers have been measured on GitHub's runners.
+Measured against the state before it, on GitHub's ARM64 runners (`rust-performance.yml`, run 51313140618, ten alternating
+pairs in each scenario):
+
+| | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| PDFs per second, invoice at 1 CPU | 8.69 | 10.71 | +22% |
+| PDFs per second, 11 images at 1 CPU | 4.44 | 5.92 | +33% |
+| PDFs per second, scripted chart at 1 CPU | 9.28 | 9.41 | +1% |
+| PDFs per second, 49 pages at 2 CPUs | 0.593 | 0.616 | +4% |
+| CPU per PDF, all scenarios | | | -14% |
+| 95th percentile latency | 334 ms | 239 ms | -29% |
+| Container memory, peak | 185 MB | 140 MB | -24% |
+| Image, compressed | 271 MB | 176 MB | -35% |
+| Start to ready | 173 ms | 229 ms | **+32%, worse** |
+| Server CPU per PDF | 2.2 ms | 3.1 ms | **+37%, worse** |
 
 ### Round 2 (2026-12-23)
 
@@ -72,4 +86,23 @@ with .NET.
 | The pipe becomes the default | An oversized message fails one document there and everybody's over a WebSocket; no port is open |
 | A PDF too large for `/tmp` is the document's fault | It was a 503, which clients retry on another pod |
 | Round 1 is reviewed by people who did not write it | It changed 5,500 lines in one night |
+
+The two reviewers of round 1 found no way out of the sandbox or the network policy, and eleven problems with availability
+and accounting. They are round 3.
+
+### Round 3 (2026-12-23)
+
+| Problem in round 1 | Decision |
+| --- | --- |
+| A pod that cannot open any page stays ready | What fails before the page is open is the browser's failure |
+| A document that kills the browser makes the pod unready | What fails later is not, once a new browser runs |
+| Chrome's main process has no memory limit; 200 blobs or `pushState` exhaust the pod | A limit of its own |
+| Start to ready got 55 ms slower | Find it and undo it |
+| `MaxProcessMemory=512` is accepted as 512 bytes | Refuse what cannot work, name the unit |
+| A slow reader is taken for a hung browser | No probe from the writer |
+| A hung browser delays the 504 by half a minute | Answer at the deadline, clean up after it |
+| Renderer CPU time is counted twice at every recycling | Count it once |
+| Leftover profiles are recognized by `/proc`, which another container does not share | A lock file |
+| One caller's endless waits hold the only slot | A limit for waiting on signals that is shorter than the queue's patience |
+| `javascript:` URLs are invisible to the tripwire; WebRTC sends multicast | Close both |
 
