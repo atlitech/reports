@@ -67,6 +67,11 @@ instead.
 **If documents may be hostile**, set `ReportsEngine__Browser__MaxProcessMemory` to `629145600` (600 MiB) in the 1Gi pod.
 Then nothing we tried got it killed. The price is long documents: the 49-page table needs more than 700 MiB and fails.
 
+Take WebGL away as well, unless their charts need it: `ReportsEngine__Browser__ExtraArguments__0` set to
+`--disable-3d-apis`. Without a graphics card, Chrome draws WebGL with code that it generates in its GPU process, and
+[advises against that](https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md) for content that nobody
+trusts.
+
 A pod for invoices alone works with 256Mi. With 128 MB nothing was killed, but in 3 of 7 runs it did a small part of
 the work, because the kernel kept dropping Chrome's program from memory and reading it again.
 

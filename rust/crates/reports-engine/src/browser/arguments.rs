@@ -20,6 +20,10 @@ pub(super) fn build(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-gpu",
+        // WebGL by the processor, which Chrome did unasked until version 158. It is "unsafe" because generated code then
+        // runs in the GPU process. That has a sandbox of its own, and is how it always was here. Extra arguments can take
+        // WebGL away.
+        "--enable-unsafe-swiftshader",
         "--hide-scrollbars",
         "--mute-audio",
         // Nobody scrolls. Like this, a page has loaded once its lazy images and frames have.
@@ -112,6 +116,7 @@ mod tests {
         let arguments = arguments(&BrowserOptions::default(), false);
         assert!(has(&arguments, "--headless"));
         assert!(has(&arguments, "--remote-debugging-pipe"));
+        assert!(has(&arguments, "--enable-unsafe-swiftshader"));
         assert!(!arguments.iter().any(|known| known.contains("-port")));
         assert!(has(&arguments, "--user-data-dir=/tmp/my profile"));
         assert!(!has(&arguments, "--no-sandbox"));
