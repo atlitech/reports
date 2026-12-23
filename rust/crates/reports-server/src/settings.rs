@@ -311,7 +311,7 @@ fn up_to_a_day(time: TimeSpan) -> bool {
 }
 
 /// How long the requests in flight may take to finish, once the server has stopped accepting. The drain
-/// delay comes before it, and the exporters' last words after it.
+/// delay comes before it, and up to [`EXIT_TIMEOUT`](crate::EXIT_TIMEOUT) after it.
 pub(crate) fn shutdown_timeout(config: &Config) -> Result<Duration, StartupError> {
     let timeout = config.time(
         "HostOptions:ShutdownTimeout",

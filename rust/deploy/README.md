@@ -39,12 +39,12 @@ the work, because the kernel kept dropping Chrome's program from memory and read
 | `/tmp` | In memory, 128Mi | PDFs wait there. It counts towards the memory limit, so it is small: a larger PDF is an error for its caller |
 | Queue | 8, for at most 10 s | Covers a burst while new pods start. Whoever waits longer is better off with another pod |
 | `ReportsEngine__MaxSignalWait` | 8 s | A document that waits for a signal holds the only slot. Shorter than the queue's 10 s, so that whoever waits behind it still gets a turn |
-| `ReportsEngine__ConversionTimeout` | 30 s | The longest anyone holds the slot, waiting for it included. Below the 90 s of a whole request and the 100 s after which many HTTP clients give up, so that they hear why. The slowest fixture takes 2 s on one CPU; raise it for documents that need more |
+| `ReportsEngine__ConversionTimeout` | 30 s | The longest a conversion takes before its client gets a `504`, waiting for the slot included. When Chrome hangs, the slot is free only once the page is given up. Below the 90 s of a whole request and the 100 s after which many HTTP clients give up, so that they hear why. The slowest fixture takes 2 s on one CPU; raise it for documents that need more |
 | `ReportsEngine__Browser__Transport` | `Pipe` | The default, said explicitly: Chrome opens no port, and exits with the server |
 | Per caller | Running + queued | One application may use a whole pod. With several, give each less, so that none can fill the queue |
 | `startupProbe` | Every second | Ready 1.2 s after the container starts, instead of 4.7 with a probe every 5 s |
 | `HostOptions__DrainDelay` | 5 s | A pod still gets new connections after it was told to stop, until every node knows |
-| Grace period | 90 s | The 5 s, 80 s for `HostOptions__ShutdownTimeout`, and 5 to exit. Change them together |
+| Grace period | 100 s | The 5 s, 80 s for `HostOptions__ShutdownTimeout`, and at most 12 after it: 5 for Chrome to close, 5 for the last telemetry to a collector that does not answer, and 2 for the log and the exit. Change them together |
 | `replicas` | Not set | It would undo the autoscaler's number on every apply |
 | Autoscaling | 60% of the CPU request | A conversion is almost all CPU. A busy pod is at 100 to 130%, so there is time to start others |
 | Disruption budget | `maxUnavailable: 1` | `minAvailable: 1` would let a node upgrade remove all pods but one |

@@ -33,7 +33,8 @@ The arrows point one way: the engine and the gateway know nothing of each other 
 
 The deadline starts before step 1. Dropping the work at any step undoes it: places are leases, given back on drop.
 A conversion is not dropped but cancelled, and awaited, because it has a page to give back. The client does not wait for
-that: at the deadline it gets its answer and its places first. A browser that hangs keeps only the engine's slot.
+that: at the deadline it gets its answer, and its places in the limits are free. The engine's slot is not, until the
+conversion has unwound, which a browser that hangs draws out.
 
 Everything up to step 4 fails with a `Problem`. Only `problems::respond`, at the edge, makes it a response and
 adds the trace ID.
@@ -98,14 +99,15 @@ A source that is not an HTTP request, such as a queue, calls `start` with a defa
   Chrome's sandbox could otherwise read this process's memory and environment, with other callers' documents and
   every credential in the settings. An operator loses core dumps of the server. `gdb`, `strace`, `perf` by process
   ID, and reading `/proc/<pid>/environ`, `maps`, or `smaps_rollup` need `CAP_SYS_PTRACE`, also for the same user and for
-  root in a container. `bench/run.py` adds that capability for its memory readings. `/proc/<pid>/stat`, `status`, and
+  root in a container. `bench/` adds that capability for its memory readings. `/proc/<pid>/stat`, `status`, and
   `cmdline` stay readable, and the pod's metrics use nothing else but the container's cgroup. Chrome's own processes are not affected.
   Whatever starts the server, such as `tini`, has the same environment and needs the same protection: a program that
   its user may run but not read (mode 0711) is not dumpable either, once the container drops its capabilities.
 - On the first SIGTERM or SIGINT the server **drains** for `HostOptions:DrainDelay`: it accepts and converts, but
   closes each connection after its response, and `/health/ready` is 503. Liveness stays 200. Then it stops
-  accepting, finishes its requests within `HostOptions:ShutdownTimeout`, and closes Chrome. A second signal
-  ends the drain. The pod's grace period must cover both times.
+  accepting and finishes its requests within `HostOptions:ShutdownTimeout`; half a request head gets two seconds.
+  Then it closes Chrome, sends its last telemetry, and exits, which has limits of its own: `EXIT_TIMEOUT` in `lib.rs`
+  is their sum, 12 seconds. The pod's grace period must cover all three. A second signal ends the drain.
 
 ## Conventions
 

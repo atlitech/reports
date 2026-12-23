@@ -31,8 +31,9 @@ spec:
       # Otherwise every Service of the namespace adds variables to the server's environment.
       enableServiceLinks: false
       hostUsers: false
-      # DrainDelay (5 s) + HostOptions__ShutdownTimeout (80 s, its default) + 5 s to exit.
-      terminationGracePeriodSeconds: 90
+      # DrainDelay (5 s) + HostOptions__ShutdownTimeout (80 s, its default) + up to 12 s to close Chrome, send the
+      # last telemetry, and exit. An idle pod is gone right after the DrainDelay.
+      terminationGracePeriodSeconds: 100
       securityContext:
         runAsNonRoot: true
         runAsUser: 1654
@@ -88,8 +89,9 @@ spec:
             # patience, so that whoever waits behind it still gets a turn here.
             - name: ReportsEngine__MaxSignalWait
               value: "00:00:08"
-            # The longest anyone may hold the slot, the wait for it included. Well below the 90 s that a request may
-            # take and the 100 s after which many HTTP clients give up, so that they hear a 504 with its reason.
+            # The longest a conversion may take before its client hears a 504, the wait for the slot included. Well
+            # below the 90 s that a request may take and the 100 s after which many HTTP clients give up. The slot is
+            # free once the conversion has given its page back, which takes longer only when Chrome hangs.
             - name: ReportsEngine__ConversionTimeout
               value: "00:00:30"
             # Running plus queued: one application may use all of a pod. With several, give each less, so

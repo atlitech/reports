@@ -22,6 +22,10 @@ use crate::{
     telemetry::RequestTelemetry,
 };
 
+/// How long the browser may take to close when the shutdown timeout is used up. It must not outlive the
+/// server.
+pub(crate) const BROWSER_TIMEOUT: Duration = Duration::from_secs(5);
+
 const LIFETIME: &str = "Microsoft.Hosting.Lifetime";
 
 /// What every request needs.
@@ -218,15 +222,14 @@ impl Running {
         }
     }
 
-    /// Stops listening, lets the requests in flight finish, and closes the browser, all within the
-    /// shutdown timeout. Requests left at its end are cut off.
+    /// Stops listening, and lets the requests in flight finish within the shutdown timeout. Requests left
+    /// at its end are cut off. Then the browser closes, in what is left of that time, but it always gets
+    /// [`BROWSER_TIMEOUT`].
     pub async fn shutdown(self) {
         let deadline = Instant::now() + self.shutdown_timeout;
         self.connections.close(deadline).await;
         if let Some(engine) = &self.engine {
-            // The browser closes even when draining used the budget up: it must not outlive the
-            // server. The engine bounds this itself.
-            let least = Instant::now() + Duration::from_secs(5);
+            let least = Instant::now() + BROWSER_TIMEOUT;
             let _ = tokio::time::timeout_at(deadline.max(least), engine.shutdown()).await;
         }
     }

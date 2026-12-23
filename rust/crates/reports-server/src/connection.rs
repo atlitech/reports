@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
+    future::pending,
     io,
     pin::{Pin, pin},
     sync::{
@@ -34,6 +35,10 @@ use crate::{
 /// How long a closing connection keeps reading a request body nobody wants, so that the client
 /// gets to read the response instead of a reset. Kestrel waits as long.
 const LINGER: Duration = Duration::from_secs(5);
+
+/// How long the rest of a request's head may take once the server is stopping. Its client has not been
+/// promised anything yet, and without this it would hold the exit up for the whole head timeout.
+const HEAD_WHILE_STOPPING: Duration = Duration::from_secs(2);
 
 /// How much of a response may still be unsent when its request counts as over. Kestrel lets a
 /// handler finish with as much in its output buffer.
@@ -141,8 +146,16 @@ impl Connections {
                 }
             }
             connection.as_mut().graceful_shutdown();
+            let head_is_late = async {
+                tokio::time::sleep(HEAD_WHILE_STOPPING).await;
+                // hyper starts no other request now, so a connection past its head stays past it.
+                if state.phase.load(Ordering::Relaxed) != HEAD {
+                    pending::<()>().await;
+                }
+            };
             tokio::select! {
                 _ = connection => {}
+                () = head_is_late => {}
                 () = state.abort_requested.notified() => {}
                 () = connections.aborting.cancelled() => state.cut_off(),
             }
@@ -798,5 +811,27 @@ mod tests {
             assert_eq!(rest.0.ends_with("0\r\n\r\n"), complete, "{}", rest.0);
             assert_eq!(started.elapsed().as_secs(), if complete { 60 } else { 10 });
         }
+    }
+
+    /// Half a head is no request yet, so it cannot hold a stopping server up as one does.
+    #[tokio::test(start_paused = true)]
+    async fn closing_gives_half_a_head_two_seconds() {
+        let connections = connections(&[]);
+        let mut half = Client::connect(&connections).await;
+        half.send("GET / HTT").await;
+        let mut slow = Client::connect(&connections).await;
+        let (start, end) = PROBE.split_at(9);
+        slow.send(start).await;
+        let started = Instant::now();
+        let finish = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            slow.send(end).await;
+            slow.closed().await.0
+        };
+        let deadline = started + Duration::from_secs(80);
+        let (half, response, ()) = tokio::join!(half.closed(), finish, connections.close(deadline));
+        assert_eq!(half, (String::new(), Duration::from_secs(2)));
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
     }
 }

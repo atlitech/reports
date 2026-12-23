@@ -25,6 +25,8 @@ pub use app::{Overrides, Running, Server};
 pub use security::MetadataSource;
 pub use settings::{StartupError, load};
 
+use std::time::Duration;
+
 use reports_core::config::Config;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_appender::non_blocking::NonBlockingBuilder;
@@ -32,8 +34,36 @@ use tracing_subscriber::{
     Layer as _, filter::FilterFn, layer::SubscriberExt as _, util::SubscriberInitExt as _,
 };
 
+/// How long blocking work may hold the exit up, such as the look-up of a name whose servers are silent.
+const BLOCKING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long `tracing-appender` waits at most for the console to take the last lines.
+const CONSOLE_TIMEOUT: Duration = Duration::from_millis(1100);
+
+/// The longest an exit takes after `HostOptions:DrainDelay` and `HostOptions:ShutdownTimeout` are used up.
+/// Nearly always it is a few milliseconds. A pod's grace period has to cover all three.
+pub const EXIT_TIMEOUT: Duration = app::BROWSER_TIMEOUT
+    .saturating_add(telemetry::EXPORT_TIMEOUT)
+    .saturating_add(CONSOLE_TIMEOUT)
+    .saturating_add(BLOCKING_TIMEOUT);
+
 /// Runs the server until SIGTERM or SIGINT.
-pub async fn run(arguments: Vec<String>) -> Result<(), StartupError> {
+pub fn run(arguments: Vec<String>) -> Result<(), StartupError> {
+    block_on(run_until_stopped(arguments))
+}
+
+/// Runs `work` on a runtime of its own. Blocking tasks cannot be cancelled, and dropping the runtime would
+/// wait for them without a limit, so those that are left end with the process.
+fn block_on<T>(work: impl Future<Output = Result<T, StartupError>>) -> Result<T, StartupError> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| {
+        StartupError::Io(format!("Failed to start the runtime: {error}"), error)
+    })?;
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(BLOCKING_TIMEOUT);
+    result
+}
+
+async fn run_until_stopped(arguments: Vec<String>) -> Result<(), StartupError> {
     std::sync::LazyLock::force(&telemetry::STARTED);
     let config = load(std::env::vars(), arguments)?;
 
@@ -50,8 +80,7 @@ pub async fn run(arguments: Vec<String>) -> Result<(), StartupError> {
     }
     let result = serve(&config, exporters.is_some()).await;
     if let Some(exporters) = exporters {
-        // It waits for threads that need this runtime.
-        let _ = tokio::task::spawn_blocking(move || exporters.shutdown()).await;
+        exporters.shutdown().await;
     }
     result
 }
@@ -140,4 +169,27 @@ fn install_subscriber(
         Some(exported) => subscriber.with(exported).try_init(),
     }
     .map_err(|error| StartupError::invalid(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{thread::sleep, time::Instant};
+
+    use super::*;
+
+    #[test]
+    fn blocking_work_does_not_hold_the_exit_up() {
+        let started = Instant::now();
+        let result = block_on(async {
+            let (sender, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = sender.send(());
+                sleep(Duration::from_secs(20));
+            });
+            running.await.unwrap();
+            Ok(7)
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

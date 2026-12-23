@@ -20,12 +20,7 @@ fn main() -> ExitCode {
         eprintln!("The server could not start: its memory cannot be protected: {error}");
         return ExitCode::FAILURE;
     }
-    serve()
-}
-
-#[tokio::main]
-async fn serve() -> ExitCode {
-    match reports_server::run(std::env::args().skip(1).collect()).await {
+    match reports_server::run(std::env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("The server could not start: {error}");

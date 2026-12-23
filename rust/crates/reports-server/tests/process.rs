@@ -410,3 +410,28 @@ async fn requests_and_conversions_are_exported_but_probes_are_not() {
     assert!(!received.contains("/health/live"));
     assert!(!received.contains("secret"));
 }
+
+/// Traces, logs, and metrics wait for it at the same time, not one after the other.
+#[tokio::test]
+async fn a_silent_collector_holds_the_exit_up_only_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // The kernel accepts, and nobody ever answers.
+    let endpoint = format!(
+        "--OTEL_EXPORTER_OTLP_ENDPOINT=http://{}",
+        listener.local_addr().unwrap()
+    );
+    let stop = async |protocol: &str| {
+        let protocol = format!("--OTEL_EXPORTER_OTLP_PROTOCOL={protocol}");
+        let warm_up = "--ReportsEngine:Browser:WarmUpOnStartup=false";
+        let server = Process::start(&[&endpoint, &protocol, warm_up]).await;
+        let blank = server.convert(r#"{"html":" "}"#).await;
+        support::problem(blank, 400, "InvalidRequest").await;
+        let started = std::time::Instant::now();
+        server.terminate().await;
+        started.elapsed()
+    };
+    let (http, grpc) = tokio::join!(stop("http/protobuf"), stop("grpc"));
+    for taken in [http, grpc] {
+        assert!(taken < Duration::from_secs(9), "{http:?} {grpc:?}");
+    }
+}

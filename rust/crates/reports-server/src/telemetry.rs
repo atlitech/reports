@@ -32,6 +32,7 @@ use opentelemetry_sdk::{
     trace::{SdkTracer, SdkTracerProvider},
 };
 use reports_core::{config::Config, problem::TraceId};
+use tokio::{task::spawn_blocking, time::timeout};
 use tracing::{Instrument as _, Span, field::Empty};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
@@ -42,6 +43,8 @@ use crate::{
 };
 
 const SERVICE_NAME: &str = "atli-reports-server";
+/// How long the exporters may take together to send what is left when the server exits.
+pub(crate) const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The target of request spans.
 pub(crate) const REQUESTS: &str = "Microsoft.AspNetCore";
 
@@ -186,12 +189,24 @@ impl Exporters {
         self.tracer.tracer(reports_engine::TELEMETRY_NAME)
     }
 
-    /// Sends what is left. Blocks for at most a few seconds.
-    pub(crate) fn shutdown(&self) {
+    /// Sends what is left, all three signals side by side, for at most [`EXPORT_TIMEOUT`].
+    pub(crate) async fn shutdown(self) {
+        let Self {
+            tracer,
+            meter,
+            logger,
+            ..
+        } = self;
+        // Each blocks, and waits for threads that need this runtime.
+        let traces = spawn_blocking(move || tracer.shutdown_with_timeout(EXPORT_TIMEOUT));
+        let logs = spawn_blocking(move || logger.shutdown_with_timeout(EXPORT_TIMEOUT));
+        // The SDK ignores this one's timeout and has its own, so the limit below is what counts.
+        let metrics = spawn_blocking(move || meter.shutdown_with_timeout(EXPORT_TIMEOUT));
         // A collector that is gone must not hold up the exit, and there is no one to tell.
-        let _ = self.tracer.shutdown_with_timeout(Duration::from_secs(5));
-        let _ = self.logger.shutdown_with_timeout(Duration::from_secs(5));
-        let _ = self.meter.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = timeout(EXPORT_TIMEOUT, async {
+            tokio::join!(traces, logs, metrics)
+        })
+        .await;
     }
 }
 

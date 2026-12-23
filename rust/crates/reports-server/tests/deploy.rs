@@ -58,7 +58,8 @@ fn the_times_in_the_manifest_fit_each_other() {
     // A conversion that has begun may finish.
     assert!(conversion < shutdown);
     let grace = value("terminationGracePeriodSeconds").parse().unwrap();
-    assert!(drain + shutdown < Duration::from_secs(grace));
+    // Otherwise Kubernetes kills the server while it closes the browser or sends its last telemetry.
+    assert!(drain + shutdown + reports_server::EXIT_TIMEOUT < Duration::from_secs(grace));
 }
 
 #[test]
