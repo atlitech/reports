@@ -139,3 +139,24 @@ after launching Chrome, and that the Rust server's bare start was faster.
 
 The allocator run (amendment 6) kept glibc's: against it, mimalloc used 2 to 7% less CPU per request and
 1.8 to 1.9 times the peak memory, and jemalloc the same CPU and 1.3 to 1.6 times the memory.
+
+## Follow-up: small containers
+
+Written on 2026-12-22, after the results above and before any run of this one. The server will run in small
+Kubernetes pods that scale out, and everything so far had two CPUs and 2 GB.
+
+- **Speed.** The one-page invoice, the document with 11 images, and the 49-page table, with 0.5, 1, and 2 CPUs, 2 GB,
+  and four clients. Seven runs, with `atli-b` as the control.
+- **Start-up.** Container start to ready with the same CPUs and 1 GB. Twenty starts.
+- **Fit.** One CPU and less and less memory, three runs each. A size fits when every request succeeds and the kernel
+  kills no process.
+
+On GitHub's runners, x86-64 and ARM64, by the rules above. `docker run --cpus` sets the same CPU quota as a pod's
+limit; a pod without a CPU limit can use more.
+
+Expected:
+
+1. The gain in speed stays at a few percent at every size, because the server's share of a PDF's CPU time does not
+   depend on how much CPU there is.
+2. The gain in start-up grows as CPUs shrink, because .NET has more work to do before it listens.
+3. Rust fits one-page and image-heavy documents into less memory. The 49-page table needs the same for both.

@@ -9,6 +9,7 @@
   run.py overhead           Suite B: the server alone, behind the DevTools stub
   run.py footprint          Suite C: start-up, memory, and size
   run.py build              Suite D: compile times
+  run.py pods               The follow-up on small containers: speed, start-up, and the memory they need
   run.py report             Markdown tables and a CSV of everything measured under --name
   run.py clean              Remove the containers and the network; images and volumes stay
 
@@ -510,25 +511,25 @@ def e2e(options):
     store.finish()
 
 
-def e2e_run(store, images, cell, variant, repeat, fixture, level, warmup, duration):
+def e2e_run(store, images, cell, variant, repeat, fixture, level, warmup, duration, cpus="2", memory="2g", keep_failures=False):
     raw = store.directory / "raw"
     load = os.getloadavg()
     name = f"{cell}-{variant}-r{repeat}"
     execute(
         ["dotnet", DRIVER, "run", "--mode", "rust-experiment", "--targets", variant,
          "--fixtures", fixture, "--concurrency", level, "--warmup", str(warmup),
-         "--duration", str(duration), "--timeout", "60", "--cpus", "2", "--memory", "2g",
+         "--duration", str(duration), "--timeout", "60", "--cpus", cpus, "--memory", memory,
          "--atli-image", images.get("atli", IMAGES["atli"]), "--atli-jit-image", images.get("atli-jit", IMAGES["atli-jit"]),
          "--rust-image", images.get("rust", IMAGES["rust"]), "--atli-port", "18444",
          "--project-name", f"{PREFIX}-e2e", "--out", raw, "--name", name],
         cwd=REPOSITORY, timeout=900,
     )
     for data in json.loads((raw / f"{name}.json").read_text())["cells"]:
-        if data.get("failure"):
+        if data.get("failure") and not keep_failures:
             store.failures += 1
             print(f"FAILED {name} {data['target']}: {data['failure']}", file=sys.stderr)
             continue
-        text = f"{data['docsPerSecond']:.1f} docs/s, {data['cpuSeconds'] / max(data['succeeded'], 1):.3f} CPU s/doc"
+        text = data.get("failure") or f"{data['docsPerSecond']:.1f} docs/s, {(data.get('cpuSeconds') or 0) / max(data['succeeded'], 1):.3f} CPU s/doc"
         store.save(cell, data["target"], repeat, data, load, text)
 
 
@@ -689,7 +690,7 @@ def footprint(options):
     store.finish()
 
 
-def startup_run(image, extra, command=()):
+def startup_run(image, extra, command=(), limits=LIMITS):
     """Times one start twice: on the host's clock from `docker run`, and on Docker's from the create call.
 
     The probe lends the server its network namespace, so it polls loopback: a refused connection
@@ -707,7 +708,7 @@ def startup_run(image, extra, command=()):
         with probe.stdout:
             json.loads(probe.stdout.readline())
             started = time.time()
-            start_server(image, "--network", f"container:{PREFIX}-probe", *LIMITS, *settings(extra), command=command)
+            start_server(image, "--network", f"container:{PREFIX}-probe", *limits, *settings(extra), command=command)
             returned = time.time()
             for line in probe.stdout:
                 event = json.loads(line)
@@ -835,6 +836,108 @@ def footprint_row(record):
         if "container" in data[moment]:
             values[f"{moment}_container_mb"] = data[moment]["container"] / 1e6
     return values, None
+
+
+# --- Small containers -----------------------------------------------------------------------------
+
+
+POD_CPUS = ("0.5", "1", "2")
+# Seconds of load. A 49-page table takes three to seven of them on half a CPU.
+POD_SECONDS = {"invoice": 10, "assets": 15, "long-table": 40}
+# One CPU, and twice as many clients as conversions at once: the memory two of the document need together.
+POD_MEMORY = {
+    "invoice": (96, 128, 160, 192, 256),
+    "assets": (128, 192, 256, 320, 384),
+    "long-table": (512, 768, 1024, 1280, 1536),
+}
+POD_CLIENTS = "4"
+
+
+def pods(options):
+    images = chosen_images(options)
+    if not options.variants:
+        images = {name: images[name] for name in ("atli", "atli-b", "rust")}
+    cells = [f"speed-{fixture}-cpu{cpus}" for fixture in POD_SECONDS for cpus in POD_CPUS]
+    cells += [f"startup-cpu{cpus}" for cpus in POD_CPUS]
+    cells += [f"fit-{fixture}-{memory}MB" for fixture, sizes in POD_MEMORY.items() for memory in sizes]
+    quick = "speed-invoice-cpu0.5,startup-cpu0.5,fit-invoice-96MB"
+    cells = choose(cells, options.cells or (quick if options.quick else None))
+    # Whether a document fits needs no control and fewer repeats: it either fails or does not.
+    plans = {
+        "speed": (list(images), options.repeats),
+        "startup": (list(images), 20),
+        "fit": ([name for name in images if name not in results.CONTROL[1:]], 3),
+    }
+    if options.quick:
+        plans = {kind: (variants, 1) for kind, (variants, _) in plans.items()}
+    kinds = {kind: [cell for cell in cells if cell.startswith(kind)] for kind in plans}
+    planned = sum(len(kinds[kind]) * len(variants) * repeats for kind, (variants, repeats) in plans.items())
+    ensure_network()
+    store = Store(options, "pods", images, planned)
+    for kind, (variants, repeats) in plans.items():
+        for cell, repeat, order in blocks(kinds[kind], variants, repeats):
+            for variant in order:
+                pod_run(options, store, images, kind, cell, variant, repeat)
+    store.finish()
+
+
+def pod_run(options, store, images, kind, cell, variant, repeat):
+    if kind == "startup":
+        limits = ["--cpus", cell.removeprefix("startup-cpu"), "--memory", "1g", "--memory-swap", "1g"]
+        store.measure(cell, variant, repeat, lambda: startup_run(images[variant], {}, limits=limits),
+                      lambda data: f"ready {data['process_to_ready_s']:.3f} s")
+        return
+    if not store.missing(cell, variant, repeat):
+        return
+    fixture, size = cell.removeprefix(f"{kind}-").rsplit("-", 1)
+    if kind == "speed":
+        cpus, memory = size.removeprefix("cpu"), "2g"
+    else:
+        cpus, memory = "1", size.removesuffix("MB") + "m"
+    e2e_run(store, images, cell, variant, repeat, fixture, POD_CLIENTS, 1 if options.quick else OTHERS_WARMUP,
+            3 if options.quick else POD_SECONDS[fixture], cpus, memory, keep_failures=True)
+
+
+def pods_row(record):
+    if record["cell"].startswith("startup"):
+        return {name: record["data"][name] * 1000 for name in ("process_to_ready_s", "run_to_ready_s")}, None
+    if record["data"].get("failure"):
+        return {}, record["data"]["failure"]
+    return e2e_row(record)
+
+
+def fit_problem(data):
+    """What went wrong in a container with little memory, or None."""
+    if data.get("failure"):
+        return data["failure"]
+    if data.get("oomKills"):
+        return f"{data['oomKills']} processes killed for memory"
+    failed = data["requests"] - data["succeeded"] + data["warmupFailures"]
+    return f"{failed} failed" if failed or not data["succeeded"] else None
+
+
+def fit_table(records):
+    lines = ["### The memory a document needs (one CPU, two conversions at once)", "",
+             "Runs in which every request succeeded and the kernel killed nothing, and the median PDFs per second of those.", ""]
+    runs = {}
+    for record in records:
+        runs.setdefault(record["cell"], {}).setdefault(record["variant"], []).append(record["data"])
+    variants = list(dict.fromkeys(name for by_variant in runs.values() for name in by_variant))
+    lines += ["| Limit | " + " | ".join(variants) + " |", "| --- |" + " --- |" * len(variants)]
+    for fixture, sizes in POD_MEMORY.items():
+        for size in sizes:
+            by_variant = runs.get(f"fit-{fixture}-{size}MB")
+            if not by_variant:
+                continue
+            columns = []
+            for name in variants:
+                data = by_variant.get(name, [])
+                problems = [problem for problem in map(fit_problem, data) if problem]
+                good = [one["docsPerSecond"] for one in data if not fit_problem(one)]
+                text = f"{len(good)} of {len(data)}" + (f", {results.number(statistics.median(good))}/s" if good else "")
+                columns.append(text + (f" ({'; '.join(dict.fromkeys(problems))})" if problems else ""))
+            lines.append(f"| {fixture}, {size} MB | " + " | ".join(columns) + " |")
+    return lines + [""]
 
 
 # --- Suite D --------------------------------------------------------------------------------------
@@ -1123,6 +1226,16 @@ REPORTS = {
         ("idle_container_mb", "Idle container memory", "MB"),
         ("settled_container_mb", "Container memory after the load settled", "MB"),
     ]),
+    "pods": ("Small containers", pods_row, [
+        ("docs_s", "Throughput", "docs/s"),
+        ("p50_ms", "Median latency", "ms"),
+        ("cpu_ms_doc", "Container CPU per document", "ms"),
+        ("server_cpu_ms_doc", "Server process CPU per document", "ms"),
+        ("container_mb", "Peak container memory, sampled", "MB"),
+        ("server_rss_mb", "Peak server RSS", "MB"),
+        ("process_to_ready_s", "Container start to ready", "ms"),
+        ("run_to_ready_s", "docker run to ready", "ms"),
+    ]),
     "build": ("Suite D: build", build_row, [
         ("download_s", "Download of the dependencies", "s"),
         ("clean_s", "Clean build, dependencies downloaded (NuGet's are compiled, cargo's are source)", "s"),
@@ -1150,6 +1263,8 @@ def report(options):
         if not records:
             continue
         lines += [f"## {title}", ""] + describe_sessions(directory) + [describe_load(records), ""]
+        fits = [record for record in records if record["cell"].startswith("fit-")]
+        records = [record for record in records if record not in fits]
         table = []
         for record in records:
             values, invalid = extract(record)
@@ -1161,7 +1276,7 @@ def report(options):
             more, more_rows = build_table(table, metrics, variants)
         else:
             more, more_rows = results.tabulate(suite, metrics, table, variants)
-        lines += more
+        lines += more + (fit_table(fits) if fits else [])
         rows += more_rows
         sizes = [record for record in records if record["cell"] == "size"]
         if sizes:
@@ -1236,7 +1351,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = {
         "images": images, "prepare": prepare, "validate": validate, "trace": trace, "e2e": e2e, "overhead": overhead,
-        "footprint": footprint, "build": build, "report": report, "clean": clean,
+        "footprint": footprint, "build": build, "pods": pods, "report": report, "clean": clean,
     }
     parser.add_argument("command", choices=commands)
     parser.add_argument("--quick", action="store_true", help="check the pipeline in under a minute; the numbers mean nothing")
@@ -1251,7 +1366,7 @@ def main():
                         help="with images: build .NET although a package has a known vulnerability")
     options = parser.parse_args()
     options.name = options.name or ("quick" if options.quick else "main")
-    timed = options.command in ("validate", "e2e", "overhead", "footprint", "build")
+    timed = options.command in ("validate", "e2e", "overhead", "footprint", "build", "pods")
     with exclusive() if timed else contextlib.nullcontext():
         commands[options.command](options)
 

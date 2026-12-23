@@ -176,6 +176,14 @@ class Pieces(unittest.TestCase):
             self.assertEqual(run.unpack_layer(io.BytesIO(stored), target), hashlib.sha256(content).hexdigest())
             self.assertEqual(target.getvalue(), content)
 
+    def test_a_container_that_is_too_small_says_why(self):
+        good = {"requests": 5, "succeeded": 5, "warmupFailures": 0, "oomKills": 0}
+        self.assertIsNone(run.fit_problem(good))
+        self.assertIn("killed", run.fit_problem({**good, "oomKills": 2}))
+        self.assertEqual(run.fit_problem({**good, "succeeded": 3, "warmupFailures": 1}), "3 failed")
+        self.assertEqual(run.fit_problem({**good, "failure": "not healthy"}), "not healthy")
+        self.assertIsNotNone(run.fit_problem({**good, "requests": 0, "succeeded": 0}))
+
     def test_pinning_goes_between_init_and_the_server(self):
         self.assertEqual(
             run.pinned(["/usr/bin/tini", "--", "./server", "--x"], "0-1"),
