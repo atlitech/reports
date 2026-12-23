@@ -17,14 +17,24 @@ It needs Docker and Python 3.11, and builds the rest. Raw results and summaries 
 
 ## Reading the summary
 
-The first line is the verdict: `FAIL` (over [budget.toml](budget.toml), or the candidate failed requests), `OK`, or
-`UNCLEAR` (too noisy, or too few blocks). What got worse comes next.
+The first line is the verdict, and then come two groups of numbers:
+
+- **What users notice** decides: CPU for each PDF, PDFs per second, latency, container memory, and start. One of these over
+  its allowance in [budget.toml](budget.toml), in one scenario or in all together, is `FAIL`.
+- **What explains it** only warns: the server's own CPU, memory, instructions, and allocations, and sizes. They repeat
+  better than times and say where to look, but nobody notices them by themselves. They fail beyond a wide **stop**, which
+  is absolute, so that many small steps cannot add up to anything.
+
+`UNCLEAR` is too noisy, has too few blocks, or measured nothing that users notice (`--only counts,size`).
 
 - **Before and now** are medians. **Change** and its interval come from pairs, measured one right after the other in
   alternating order, so the machine's drift cancels. All scenarios count alike.
 - **Not distinguished** is not "the same". The number beside it is how much worse the candidate could still be.
-- **Over budget** means that the whole interval is beyond the allowance. If a change is worth its price, raise the
-  allowance in the same commit and say why.
+- **Over budget** means that the whole interval is beyond the allowance.
+- **Accepted** is a loss that was worth its price. It is an entry of its own in `budget.toml`, for one number of one
+  scenario, with the commit that caused it and the reason. It is forgiven against versions from before that commit and
+  shown with its reason; a version that has the commit gets the usual allowance again. So nobody raises an allowance for
+  good, and nobody moves the base to make a loss disappear.
 - **Luck.** Comparing a version with itself shows some small difference in 1 of 30 summaries and an excess in about 1 of
   3,000 (simulated from runs on GitHub's machines). With ten blocks, a loss of 3% in CPU per PDF or PDFs per second is
   always seen, 2% nine times in ten, 1% one time in three. Memory and start-up need about 5 to 8%. More `--blocks` see more.

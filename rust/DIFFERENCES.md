@@ -39,6 +39,21 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   room there is. When something else fills the directory, it is `503 BrowserUnavailable`, so that clients try another
   server. .NET answers 500 to both.
 - **C** A `waitForSignal` longer than 256 characters is a 400.
+- **C** `ReportsEngine:MaxSignalWait` caps `waitTimeoutSeconds` for the whole server; not set, there is no cap, as with .NET.
+  Documents that never signal hold a conversion's slot for as long as they ask, and a small pod has one slot. A request
+  for more is not refused, only cut short, and its error says so: `Timed out waiting for signal 'x' after 10s, the longest
+  this server waits`.
+- **C** Readiness asks whether the browser opens pages, not how conversions went. What fails before a document has its page
+  is the browser's failure and makes the server unready at once; what fails later is the document's, also if it takes the
+  browser along. The engine then starts another browser by itself, has it open a page, and is unready only if that fails
+  or takes more than 2 s. It tries again after 1 s, then up to every 10 s, so an unready pod recovers without a request. .NET
+  counts failed conversions: three bad documents make it unready, and a browser that runs but opens no page is
+  replaced by neither. `conversion_health` still shows the recent conversions, but is always healthy.
+- **C** On Linux, Chrome's processes have a memory limit, so that a document ends its page, or at worst the browser, before the
+  kernel ends the pod. See [Memory](#memory).
+- **C** Documents send no multicast. With .NET, `new RTCPeerConnection()` joins a multicast group and announces a name for
+  the pod's address (mDNS), also with networking disabled. The feature is turned off together with those that a
+  `--disable-features` in `Browser:ExtraArguments` names, because Chrome takes only one such argument.
 - The request deadline includes authentication, so an identity provider that hangs costs a 504 at the deadline. All
   requests that wait share one metadata fetch, which may take 10 s. A failed one is logged as a warning and
   answers for the next 5 s; without metadata a token is a 401.
@@ -56,6 +71,31 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 - On Linux the process is not dumpable: no core dumps, and debuggers and profilers need `CAP_SYS_PTRACE`. See
   [ARCHITECTURE.md](ARCHITECTURE.md#the-process).
 
+## Memory
+
+`ReportsEngine:Browser:MaxProcessMemory` is the most memory that the process of one page may map, **in bytes**: at least
+268435456 (256 MiB), or 0 for no limits at all. The limits are Linux's data limit, which counts private memory whether it is
+used or not, so a page can use about 100 MiB less. On other systems nothing is limited.
+
+| Limit | Default, from the container's limit (cgroup v2) | 512 MiB | 1 GiB | 2 GiB |
+| --- | --- | ---: | ---: | ---: |
+| A page | What is left after 200 MiB, divided by `Concurrency:MaxConcurrentConversions`; at least 256 MiB | 312 | 824 | 1848 |
+| Chrome's main process, which all pages share | Half, and 128 MiB; at least 384 MiB. Not configurable | 384 | 640 | 1152 |
+
+Without a limit of the container there is none for Chrome either. The table is for one conversion at a time.
+
+- A page over its limit is a `500 RenderFailed` that names the limit. Blobs and the state of `history.pushState` are in the
+  main process. A document that fills that ends the browser: a `503` for everybody in it, and a new browser. Without the
+  limit, 200 blobs of 10 MB made the kernel kill processes in a pod of 1 GiB, which in Kubernetes can end the pod.
+- The main process also needs the size of a PDF up to three times over while it stores it. In 1 GiB it stores more than
+  a page can print there (150 MB, not 190), in 2 GiB at least 290 MB.
+- **Not covered:** shared memory, which no such limit counts. A `BroadcastChannel` with 200 arrays of 10 MB, or 300 frames with
+  a canvas each, still make the kernel kill processes in 1 GiB. Nor do Chrome's GPU and network processes have a limit,
+  and the limits together are more than the container has, because hardly any document needs both.
+- Chrome's processes leave no core dumps. Where a node hands dumps to a program, as with `systemd-coredump` or `apport`, the
+  kernel would write all memory of a crashed page, a caller's document included, before anybody learns of the crash. With
+  .NET the conversion hangs for that long, more than half a minute on GitHub's machines.
+
 ## HTTP
 
 - No `Server` header; header names are lower case; responses that are not streamed have a
@@ -67,6 +107,8 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 - Some JSON syntax messages are worded differently; their paths are the same.
 - A PDF cut off at the request deadline is audited with status 200, the status that was sent. .NET logs 499.
 - A closed response ends the conversion at once as `Canceled`. .NET rethrows the stream's exception.
+- At the request deadline the client gets its 504, and the caller's place is free, at once. The engine's slot is free
+  when the conversion has unwound. .NET answers after that.
 
 ## Configuration
 
@@ -77,6 +119,10 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 - Start-up failures exit with 1, not 134.
 - The default concurrency rounds a fractional CPU limit down; .NET rounds up.
 - ES512 tokens are not supported.
+- Errors about numbers, times, and addresses name the key, the value, and what is allowed.
+- `Kestrel:Limits` times over one day are refused, except `-00:00:00.001` for no limit where that is allowed: a bare
+  number means days. So are `MaxRequestBodySize=0`, a request line under 256 bytes, and headers under 1024 bytes.
+- An unreadable or zero OTLP timeout or metric export interval stops the start.
 
 ## Engine
 
@@ -92,6 +138,12 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   server does. `WebSocket` works as .NET does, at a price: a DevTools message of more than 64 MiB, which a document with a
   script can cause, ends the connection and every conversion in that browser with a 503. Over a pipe it fails only its
   document. .NET accepts messages up to 512 MB and stores them.
+- Browser profiles are called `reports-engine-profile-*`, and are locked while their browser lives. At its start the server
+  deletes those that nobody has locked any more, also when several containers share the temporary directory. .NET's
+  `atli-reports-*` stay behind when it is killed, and the Rust server does not touch them.
+- A worker's WebSocket is stopped inside Chrome under `Disabled` and `AllowList`, without a packet, but the document is
+  printed and not refused with a 422, as with .NET. Only a page's own are reported; hearing of a worker's would cost every
+  conversion a debugging session per worker.
 - Signal waits longer than 49.7 days work.
 - Operating system error text inside otherwise identical messages can differ.
 - DevTools envelopes are scanned for their routing fields, not fully validated.

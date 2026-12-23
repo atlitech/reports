@@ -16,21 +16,23 @@ class Metric:
     title: str
     unit: str
     better: str = "lower"
+    # Whether users notice it, so that a loss fails. The others say where a change comes from.
+    decides: bool = False
     # Counts and sizes repeat within this fraction (six runs: instructions 0.15%, allocations 0.75%), so a change
     # beyond it is one of the code. None: a measurement.
     exact: float | None = None
 
 
 METRICS = {
-    "cpu_ms": Metric("CPU per PDF", "ms"),
-    "pdfs_s": Metric("PDFs per second", "/s", better="higher"),
-    "p50_ms": Metric("Latency, median", "ms"),
-    "p95_ms": Metric("Latency, 95th percentile", "ms"),
-    "container_mb": Metric("Container memory, peak", "MB"),
+    "cpu_ms": Metric("CPU per PDF", "ms", decides=True),
+    "pdfs_s": Metric("PDFs per second", "/s", better="higher", decides=True),
+    "p50_ms": Metric("Latency, median", "ms", decides=True),
+    "p95_ms": Metric("Latency, 95th percentile", "ms", decides=True),
+    "container_mb": Metric("Container memory, peak", "MB", decides=True),
+    "ready_ms": Metric("Start to ready", "ms", decides=True),
+    "first_ms": Metric("Start to first PDF", "ms", decides=True),
     "server_mb": Metric("Server memory, peak", "MB"),
     "server_cpu_ms": Metric("Server CPU per PDF", "ms"),
-    "ready_ms": Metric("Start to ready", "ms"),
-    "first_ms": Metric("Start to first PDF", "ms"),
     "instructions": Metric("Server instructions per PDF", "M", exact=0.005),
     "allocated_kb": Metric("Server allocated per PDF", "KB", exact=0.01),
     "allocations": Metric("Server allocations per PDF", "", exact=0.01),
@@ -86,15 +88,59 @@ class Row:
     verdict: str
     pairs: int
     allowed: float
-    over: bool
+    over: bool  # worse by more than is allowed
+    stop: float  # what no version may pass, whatever the one before had
+    accepted: str = ""  # why more than usual is allowed
 
     @property
     def about(self):
         return METRICS[self.metric]
 
+    @property
+    def stopped(self):
+        return self.candidate > self.stop
 
-def judge(metric, cell, pairs, budget):
-    """The verdict on (base, candidate) pairs, each measured one right after the other.
+    @property
+    def fails(self):
+        return self.stopped or self.over and self.about.decides
+
+
+@dataclasses.dataclass(frozen=True)
+class Budget:
+    """budget.toml, for one base. `accepted` has the losses that it still has to be forgiven."""
+
+    allowed: dict
+    stop: dict = dataclasses.field(default_factory=dict)
+    accepted: tuple = ()
+
+    @classmethod
+    def read(cls, data, contains):
+        """`contains` says whether the base has a commit: what it has, it does not lose again."""
+        return cls(data["allowed"] | data["explains"], data["stop"], tuple(one for one in data.get("accepted", ()) if not contains(one["since"])))
+
+    def of(self, metric, cells):
+        """The allowance for some cells together, and the reasons it is more than usual.
+
+        All of them count alike, as in `together`, so what one is forgiven counts as its share.
+        """
+        usual, reasons, logs = self.allowed[metric], [], []
+        for cell in cells:
+            found = [one for one in self.accepted if one["metric"] == metric and one["scenario"] == scenario(cell)]
+            reasons += [one["reason"] for one in found]
+            logs.append(math.log1p(max([usual, *(one["allowed"] for one in found)])))
+        return math.expm1(statistics.fmean(logs)), "; ".join(dict.fromkeys(reasons))
+
+    def stops(self, metric, cell):
+        stop = self.stop.get(metric, math.inf)
+        return stop.get(scenario(cell), math.inf) if isinstance(stop, dict) else stop
+
+
+def scenario(cell):
+    return cell.partition("@")[0]
+
+
+def judge(metric, cell, pairs, budget, cells):
+    """The verdict on (base, candidate) pairs, each measured one right after the other. `cells` are those in them.
 
     It works on ratios, so that a drift of the machine that hits both of a pair cancels.
     """
@@ -114,10 +160,10 @@ def judge(metric, cell, pairs, budget):
         verdict = SAME
     else:
         verdict = BETTER if (change < 0) == (about.better == "lower") else WORSE
-    allowed = budget["allowed"][metric]
+    allowed, accepted = budget.of(metric, cells)
     worse_by = low if about.better == "lower" else -high
-    over = verdict == WORSE and worse_by > allowed or candidate > budget.get("limit", {}).get(metric, math.inf)
-    return Row(metric, cell, base, candidate, change, low, high, verdict, len(pairs), allowed, over)
+    stop = budget.stops(metric, cells[0]) if len(cells) == 1 else math.inf
+    return Row(metric, cell, base, candidate, change, low, high, verdict, len(pairs), allowed, verdict == WORSE and worse_by > allowed, stop, accepted)
 
 
 def together(cells):
@@ -148,7 +194,7 @@ def rows(values, budget):
         if not cells:
             continue
         if common := together(cells):
-            found.append(judge(metric, None, common, budget))
+            found.append(judge(metric, None, common, budget, list(cells)))
         if len(cells) > 1:
-            found += [judge(metric, cell, list(pairs.values()), budget) for cell, pairs in cells.items()]
+            found += [judge(metric, cell, list(pairs.values()), budget, [cell]) for cell, pairs in cells.items()]
     return found

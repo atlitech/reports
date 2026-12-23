@@ -64,10 +64,11 @@ impl SecurityOptions {
             Some("None") => AuthenticationMode::None,
             Some("ApiKey") => AuthenticationMode::ApiKey,
             Some("JwtBearer") => AuthenticationMode::JwtBearer,
-            _ => {
-                return Err(StartupError::invalid(
-                    "Configure ReportsServer:Authentication:Mode as ApiKey or JwtBearer. Explicitly select None only when anonymous access is intended.",
-                ));
+            other => {
+                return Err(StartupError::invalid(format!(
+                    "Configure ReportsServer:Authentication:Mode as ApiKey or JwtBearer. Explicitly select None only when anonymous access is intended. It is '{}'.",
+                    other.unwrap_or_default()
+                )));
             }
         };
         let api_keys = if mode == AuthenticationMode::ApiKey {
@@ -80,15 +81,13 @@ impl SecurityOptions {
             jwt.validate()?;
         }
 
-        let max_concurrent_requests: i32 =
-            config.parse_or("ReportsServer:MaxConcurrentRequests", 128)?;
-        if !(1..=100_000).contains(&max_concurrent_requests) {
-            return Err(StartupError::invalid(
-                "ReportsServer:MaxConcurrentRequests must be between 1 and 100000.",
-            ));
-        }
-        let defaults = RawLimits::from_config(config, "ReportsServer:Limits", RawLimits::DEFAULT)?;
-        let limits = defaults.validate()?;
+        let max_concurrent_requests: i32 = config.number(
+            "ReportsServer:MaxConcurrentRequests",
+            128,
+            |requests| (1..=100_000).contains(&requests),
+            "ReportsServer:MaxConcurrentRequests must be between 1 and 100000.",
+        )?;
+        let limits = CallerLimits::read(config, "ReportsServer:Limits", CallerLimits::DEFAULT)?;
         let mut callers = Vec::new();
         let mut seen = HashSet::new();
         for index in config.children("ReportsServer:Callers") {
@@ -99,8 +98,8 @@ impl SecurityOptions {
                     "Caller policies require unique, non-empty CallerId values.",
                 ));
             }
-            let limits = RawLimits::from_config(config, &format!("{key}:Limits"), defaults)?;
-            callers.push((id.to_owned(), limits.validate()?));
+            let own = CallerLimits::read(config, &format!("{key}:Limits"), limits)?;
+            callers.push((id.to_owned(), own));
         }
         Ok(Self {
             mode,
@@ -237,58 +236,47 @@ impl JwtOptions {
     }
 }
 
-/// Limits as configured, before validation.
-#[derive(Clone, Copy)]
-struct RawLimits {
-    max_concurrent_requests: i32,
-    max_request_body_bytes: i64,
-    request_timeout: TimeSpan,
-}
-
-impl RawLimits {
+impl CallerLimits {
     const DEFAULT: Self = Self {
         max_concurrent_requests: 4,
         max_request_body_bytes: 10 * 1024 * 1024,
-        request_timeout: TimeSpan::from_secs(90),
+        request_timeout: Duration::from_secs(90),
     };
 
-    fn from_config(config: &Config, section: &str, defaults: Self) -> Result<Self, ConfigError> {
-        Ok(Self {
-            max_concurrent_requests: config.parse_or(
-                &format!("{section}:MaxConcurrentRequestsPerCaller"),
+    fn read(config: &Config, section: &str, defaults: Self) -> Result<Self, ConfigError> {
+        const RULE: &str = "Caller limits require 1-10000 concurrent requests, 1-2147483647 body bytes, and a timeout between 1ms and 24h.";
+        let key = |name: &str| format!("{section}:{name}");
+        let ticks = i64::try_from(defaults.request_timeout.as_nanos() / 100);
+        let request_timeout = config.time(
+            &key("RequestTimeout"),
+            TimeSpan::from_ticks(ticks.unwrap_or(i64::MAX)),
+            |time| time >= TimeSpan::from_millis(1) && time <= TimeSpan::from_secs(86_400),
+            RULE,
+        )?;
+        let bytes = key("MaxRequestBodyBytes");
+        let limits = Self {
+            max_concurrent_requests: config.number(
+                &key("MaxConcurrentRequestsPerCaller"),
                 defaults.max_concurrent_requests,
+                |requests| (1..=10_000).contains(&requests),
+                RULE,
             )?,
-            max_request_body_bytes: config.parse_or(
-                &format!("{section}:MaxRequestBodyBytes"),
+            max_request_body_bytes: config.number(
+                &bytes,
                 defaults.max_request_body_bytes,
+                |bytes| (1..=2_147_483_647).contains(&bytes),
+                RULE,
             )?,
-            request_timeout: config.parse_or(
-                &format!("{section}:RequestTimeout"),
-                defaults.request_timeout,
-            )?,
-        })
-    }
-
-    fn validate(self) -> Result<CallerLimits, StartupError> {
-        let timeouts = TimeSpan::from_millis(1)..=TimeSpan::from_secs(86_400);
-        match (
-            usize::try_from(self.max_concurrent_requests),
-            u64::try_from(self.max_request_body_bytes),
-            self.request_timeout.limit(),
-        ) {
-            (Ok(requests @ 1..=10_000), Ok(bytes @ 1..=2_147_483_647), Some(timeout))
-                if timeouts.contains(&self.request_timeout) =>
-            {
-                Ok(CallerLimits {
-                    max_concurrent_requests: requests,
-                    max_request_body_bytes: bytes,
-                    request_timeout: timeout,
-                })
-            }
-            _ => Err(StartupError::invalid(
-                "Caller limits require 1-10000 concurrent requests, 1-2147483647 body bytes, and a timeout between 1ms and 24h.",
-            )),
+            request_timeout: request_timeout.limit().unwrap_or_default(),
+        };
+        if config.get(&bytes).is_some() && limits.max_request_body_bytes < 1024 {
+            tracing::warn!(
+                target: "Atli.Reports.Server",
+                "{bytes} is {}, in bytes. Nearly every document is larger, and gets a 413.",
+                limits.max_request_body_bytes
+            );
         }
+        Ok(limits)
     }
 }
 
@@ -331,6 +319,7 @@ mod tests {
                 ("Authentication:ApiKeys:0:Id", "a"),
                 ("Authentication:ApiKeys:0:Hash", &hash),
                 ("Authentication:ApiKeys:0:CallerId", "c"),
+                ("Callers:0:CallerId", "c"),
             ];
             settings.extend_from_slice(changes);
             read(&settings).map(drop).map_err(|error| error.to_string())
@@ -377,6 +366,18 @@ mod tests {
                 ("Limits:RequestTimeout", "-00:00:00.001"),
                 "Caller limits require",
             ),
+            (("Limits:RequestTimeout", "90"), "Caller limits require"),
+            (("Limits:RequestTimeout", "90s"), "Failed to convert"),
+            (("Limits:MaxRequestBodyBytes", "-1"), "Failed to convert"),
+            (("Limits:MaxRequestBodyBytes", "10MB"), "Failed to convert"),
+            (
+                ("Limits:MaxConcurrentRequestsPerCaller", "0"),
+                "Caller limits require",
+            ),
+            (
+                ("Callers:0:Limits:RequestTimeout", "90"),
+                "Caller limits require",
+            ),
             (("Limits:MaxRequestBodyBytes", "0"), "Caller limits require"),
             (
                 ("MaxConcurrentRequests", "0"),
@@ -389,6 +390,14 @@ mod tests {
                 message_found.starts_with(message),
                 "{change:?}: {message_found}"
             );
+            let (key, value) = change;
+            if key.contains("Limits:") || key.contains("Requests") || key.ends_with("Mode") {
+                assert!(
+                    message_found.contains(&format!("ReportsServer:{key}"))
+                        && message_found.contains(&format!("'{value}'")),
+                    "{message_found}"
+                );
+            }
         }
         assert!(read(&[]).is_err());
         assert!(read(&[("Authentication:Mode", "ApiKey")]).is_err());

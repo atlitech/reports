@@ -31,8 +31,10 @@ pub(crate) struct HtmlToPdf {
     pub(crate) tracker: Arc<ConversionTracker>,
     pub(crate) metrics: Arc<Metrics>,
     /// The most memory a page's process may map, in bytes.
-    pub(crate) process_memory: Option<u64>,
+    pub(crate) page_memory: Option<u64>,
     pub(crate) timeout: TimeSpan,
+    /// The longest a conversion may wait for its signal.
+    pub(crate) max_signal_wait: TimeSpan,
 }
 
 /// One conversion's surroundings.
@@ -216,6 +218,10 @@ impl HtmlToPdf {
             worked = self.work(request, &sink, &conversion, &mut progress) => Ok(worked),
             stop = &mut stopped => Err(stop),
         };
+        if worked.is_err() && progress.held.page.is_none() {
+            // It waited too long for its turn, or the browser takes too long to open a page.
+            self.browsers.check_soon();
+        }
         let result = match worked {
             Ok(Ok(size)) => Ok(size),
             Err(stop) => Err(self.stopped(stop, &progress.span)),
@@ -266,11 +272,11 @@ impl HtmlToPdf {
         let signal = options
             .wait_for_signal
             .as_deref()
-            .map(|name| (name, options.wait_timeout));
+            .map(|name| Signal::new(name, options.wait_timeout, self.max_signal_wait));
 
         progress.span = engine_span!(parent: conversion.id(), "atli.reports.page.set_content");
         progress.clock.enter("content");
-        if let Some((name, _)) = signal {
+        if let Some(Signal { name, .. }) = signal {
             progress.stage = SIGNAL_STAGE;
             tracing::debug!(
                 target: CONVERTER,
@@ -335,17 +341,14 @@ impl HtmlToPdf {
         }
     }
 
-    /// Tells the health check how the conversion went. Only the browser's own failures speak against the
-    /// engine: with those of documents, one caller could take the server from all others.
+    /// Counts how the conversion went. That says nothing about the browser, or one caller could take the
+    /// server from all others with bad documents: `BrowserManager` judges it by the pages it opens.
     fn track(&self, error: Option<&ConversionError>) {
         use ConversionErrorKind as Kind;
         match error.map(|error| error.kind) {
             None => self.tracker.record(true),
-            Some(Kind::BrowserUnavailable) => self.tracker.record(false),
-            Some(Kind::RenderFailed | Kind::SignalTimeout | Kind::Timeout) => {
-                self.tracker.record_document_failure();
-            }
-            Some(_) => {}
+            Some(Kind::Busy | Kind::Canceled | Kind::InvalidRequest | Kind::PolicyDenied) => {}
+            Some(_) => self.tracker.record(false),
         }
     }
 
@@ -353,7 +356,7 @@ impl HtmlToPdf {
     fn failed(&self, error: &EngineError, stage: &'static str, span: &Span) -> ConversionError {
         let mut converted = report_failure(error, stage, span);
         // Chromium reports a page that ran out of memory like any other crash.
-        if let (EngineError::TargetCrashed, Some(limit)) = (error, self.process_memory) {
+        if let (EngineError::TargetCrashed, Some(limit)) = (error, self.page_memory) {
             converted.message = format!(
                 "{} It may have needed more than the {} MiB of memory a document can have.",
                 converted.message,
@@ -375,14 +378,39 @@ impl From<EngineError> for Failure {
     }
 }
 
+/// The signal a document gives when its content is there.
+#[derive(Clone, Copy)]
+struct Signal<'a> {
+    name: &'a str,
+    limit: TimeSpan,
+    /// Whether the document asked for more time than it gets.
+    is_cut: bool,
+}
+
+impl<'a> Signal<'a> {
+    fn new(name: &'a str, asked: TimeSpan, most: TimeSpan) -> Self {
+        let is_cut = match (asked.limit(), most.limit()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(asked), Some(most)) => asked > most,
+        };
+        Self {
+            name,
+            limit: if is_cut { most } else { asked },
+            is_cut,
+        }
+    }
+}
+
 /// Waits for the signal if there is one, else until the document has loaded. In either case, what moves in
 /// it is taken to its end: a signal says that the content is there, not which frame of a fade to print.
-async fn wait(
-    page: &IsolatedPage,
-    signal: Option<(&str, TimeSpan)>,
-    life: Life,
-) -> Result<(), Failure> {
-    let Some((name, limit)) = signal else {
+async fn wait(page: &IsolatedPage, signal: Option<Signal<'_>>, life: Life) -> Result<(), Failure> {
+    let Some(Signal {
+        name,
+        limit,
+        is_cut,
+    }) = signal
+    else {
         return Ok(page.settle(true, life).await?);
     };
     if page.wait_for_signal(limit).await? {
@@ -393,7 +421,7 @@ async fn wait(
         event_id = 1001,
         "Signal '{name}' timed out after {limit} during conversion"
     );
-    Err(Failure::SignalTimeout(signal_timeout(name, limit)))
+    Err(Failure::SignalTimeout(signal_timeout(name, limit, is_cut)))
 }
 
 fn validate(request: &ConvertRequest) -> Result<(), ConversionError> {

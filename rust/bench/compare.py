@@ -10,7 +10,8 @@
   compare.py --show NAME                     the summary of an earlier run
 
 Raw results and the summary are in rust/bench/work/compare/<name>/. The same --name resumes, or adds to it.
-Exit code 2: a number is over budget.toml, or the candidate failed. README.md says how to read it.
+Exit code 2: a number that users notice is over budget.toml, any number is beyond its stop, or the candidate failed.
+README.md says how to read it.
 """
 
 import argparse
@@ -361,9 +362,19 @@ def collect(directory):
     return values, failures, reasons
 
 
+def contains(base, commit, repository=REPOSITORY):
+    """Whether the base has a commit. One that is not in this history any more is as old as all that."""
+    if not base:
+        return False
+    done = subprocess.run(["git", "-C", repository, "merge-base", "--is-ancestor", commit, base], capture_output=True, check=False)
+    return done.returncode != 1
+
+
 def judged(directory):
     values, failures, reasons = collect(directory)
-    return verdicts.rows(values, tomllib.loads((BENCH / "budget.toml").read_text())), values, failures, reasons
+    session = json.loads(max(directory.glob("session-*.json")).read_text())
+    budget = verdicts.Budget.read(tomllib.loads((BENCH / "budget.toml").read_text()), lambda commit: contains(session["revisions"]["base"], commit))
+    return verdicts.rows(values, budget), values, failures, reasons
 
 
 def disturbances(directory, sessions):
@@ -399,7 +410,7 @@ def report(directory):
     text = summary.text(title, found, failures, reasons, warnings)
     (directory / "summary.txt").write_text(text + "\n")
     print(text)
-    return 2 if failures.get("candidate") or any(row.over for row in found) else 0
+    return 2 if failures.get("candidate") or any(row.fails for row in found) else 0
 
 
 def tools_hash():

@@ -17,7 +17,7 @@ fn trace_id(extensions: &Extensions, headers: &HeaderMap) -> TraceId {
     }
     let mut random = [0_u8; 24];
     // The IDs only correlate logs. Without entropy they are zeros, which is no reason to fail.
-    let _ = aws_lc_rs::rand::fill(&mut random);
+    let _ = getrandom::fill(&mut random);
     let mut id = String::with_capacity(55);
     id.push_str("00-");
     let parent = headers

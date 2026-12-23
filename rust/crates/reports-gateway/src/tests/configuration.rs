@@ -60,10 +60,14 @@ fn the_mode_is_integrated_unless_it_is_gateway() {
         mode(&["ReportsServer:Mode=Gateway"]).unwrap(),
         ServerMode::Gateway
     );
-    for setting in ["ReportsServer:Mode=gateway", "ReportsServer:Mode=Proxy"] {
+    for other in ["gateway", "Proxy"] {
         assert_eq!(
-            mode(&[setting]).unwrap_err().to_string(),
-            "ReportsServer:Mode must be Integrated (the default) or Gateway."
+            mode(&[&format!("ReportsServer:Mode={other}")])
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "ReportsServer:Mode must be Integrated (the default) or Gateway. It is '{other}'."
+            )
         );
     }
 }
@@ -139,10 +143,22 @@ fn invalid_settings_fail_naming_the_setting() {
         ("Provisioning:Mode=ondemand", "Provisioning:Mode"),
         ("Provisioning:Timeout=00:10:01", "Provisioning:Timeout"),
         ("Provisioning:Mode=OnDemand", "Provisioning:Url"),
+        ("RendererTimeout=90", "a number of days"),
+        ("RendererTimeout=90s", "hours:minutes:seconds"),
+        ("MaxPdfBytes=256MB", "without a unit"),
+        ("MaxPdfBytes=-1", "between 1024 bytes and 64 GiB"),
+        ("Records:CacheDuration=30", "a number of days"),
+        ("Provisioning:Timeout=60", "a number of days"),
     ] {
         let message = invalid(&with(&base, &[setting]));
         assert!(message.contains(named), "{setting}: {message}");
         assert!(!message.contains(KEY) && !message.contains("secret"));
+        let (key, value) = setting.split_once('=').unwrap();
+        if value.starts_with(|c: char| c.is_ascii_digit() || c == '-') && !key.starts_with("Wake") {
+            let key = format!("ReportsServer:Gateway:{key}");
+            let whole = message.contains(&key) && message.contains(&format!("'{value}'"));
+            assert!(whole, "{setting}: {message}");
+        }
     }
     assert!(invalid(&[]).starts_with("Gateway mode needs ReportsServer:Gateway:Tenants"));
 }

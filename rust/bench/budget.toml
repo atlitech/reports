@@ -1,17 +1,20 @@
-# How much worse a change may make a number before compare.py fails, as a fraction of the previous version.
-# A number fails only when its whole confidence interval is beyond its allowance, for all scenarios together or
-# for one of them. When a change is worth its price, raise the allowance here and say why in the commit.
+# How much worse a change may make a number, as a fraction of the version it is compared with. A number is over its
+# allowance only when its whole confidence interval is, for all scenarios together or for one of them.
 
+# What users notice. compare.py fails when one of these is over.
 [allowed]
 cpu_ms = 0.02
 pdfs_s = 0.02
 p50_ms = 0.03
 p95_ms = 0.05
-server_cpu_ms = 0.05
 container_mb = 0.03
-server_mb = 0.05
 ready_ms = 0.05
 first_ms = 0.05
+
+# Where a change of those comes from, or could. compare.py only warns when one of these is over.
+[explains]
+server_cpu_ms = 0.05
+server_mb = 0.05
 instructions = 0.02
 allocated_kb = 0.05
 allocations = 0.05
@@ -19,6 +22,44 @@ binary_mb = 0.02
 image_mb = 0.01
 image_gzip_mb = 0.01
 
-# Limits that no version may pass, whatever the previous one had.
-[limit]
-binary_mb = 12.0
+# What no version may pass, whatever the one before had: many small losses that each stay within their allowance end
+# here. About three times what round 2 had (on arm64), so whoever arrives here has a leak or a loop, not a trade.
+[stop]
+server_mb = 75
+binary_mb = 20
+image_mb = 900
+image_gzip_mb = 350
+instructions = { short = 3, scripted = 3, images = 110, long = 145 }
+allocated_kb = { short = 800, scripted = 800, images = 24_000, long = 29_000 }
+allocations = { short = 700, scripted = 700, images = 700, long = 800 }
+
+# Losses that were worth their price: how much one scenario may lose, and why. Each is forgiven once: it counts only
+# against a base without the commit `since`, so it is over by itself when the next round is measured, and what is
+# lost on top of it then is seen. The loss itself is always reported.
+[[accepted]]
+metric = "p50_ms"
+scenario = "scripted"
+allowed = 0.16
+since = "a773d8181663"
+reason = "scripted pages are printed once they have loaded and come to rest: two frames, 30 ms"
+
+[[accepted]]
+metric = "p95_ms"
+scenario = "scripted"
+allowed = 0.16
+since = "a773d8181663"
+reason = "scripted pages are printed once they have loaded and come to rest: two frames, 30 ms"
+
+[[accepted]]
+metric = "cpu_ms"
+scenario = "scripted"
+allowed = 0.05
+since = "a773d8181663"
+reason = "a scripted page draws those frames"
+
+[[accepted]]
+metric = "pdfs_s"
+scenario = "scripted"
+allowed = 0.05
+since = "a773d8181663"
+reason = "a scripted page draws those frames"

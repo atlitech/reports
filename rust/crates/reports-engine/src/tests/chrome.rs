@@ -19,6 +19,7 @@ use crate::{
     devtools::Connection,
     document::Life,
     error::EngineError,
+    options::MemoryLimits,
 };
 
 async fn chrome() -> Option<MutexGuard<'static, ()>> {
@@ -657,6 +658,9 @@ async fn a_script_in_a_still_page_fails_it_and_reaches_nothing() {
         "<svg onload=1></svg>".to_owned(),
         "<script>(</script>".to_owned(),
         "<svg><animate attributeName=x dur=1ms onbegin=1></svg>".to_owned(),
+        // Chromium compiles these without a name.
+        "<iframe src='javascript:1'></iframe>".to_owned(),
+        "<iframe src='javascript:('></iframe>".to_owned(),
     ] {
         let (page, lease) = engine.browsers().open_page().await.unwrap();
         page.hold_still(page.window().unwrap()).await.unwrap();
@@ -708,7 +712,7 @@ async fn an_endless_script_times_out_and_only_a_stopped_browser_is_replaced() {
     }
     assert!(is_pdf(&engine.pdf("<p>After</p>").await));
     assert_eq!(engine.browsers().launches(), 1);
-    assert_eq!(engine.tracker().health().consecutive_failures, 0);
+    assert_eq!(engine.health("browser").await.status, HealthStatus::Healthy);
 
     let browser = engine.browser();
     let stopped = Command::new("kill")
@@ -845,6 +849,51 @@ async fn a_document_that_needs_too_much_memory_fails_alone() {
     engine.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_main_process_has_a_limit_of_its_own_and_nothing_dumps_its_memory() {
+    need_chrome!();
+    let options = BrowserOptions {
+        no_sandbox: std::env::var_os("REPORTS_TEST_SANDBOX").is_none(),
+        disable_dev_shm_usage: true,
+        startup_timeout: TimeSpan::from_secs(60),
+        ..BrowserOptions::default()
+    };
+    let limits = MemoryLimits {
+        page: None,
+        browser: Some(640 * 1024 * 1024),
+    };
+    let process = BrowserProcess::launch(&options, limits, true, &CancellationToken::new())
+        .await
+        .unwrap();
+    let limit_of = |id: &str, name: &str| {
+        let limits = std::fs::read_to_string(format!("/proc/{id}/limits")).unwrap();
+        let line = limits.lines().find_map(|line| line.strip_prefix(name));
+        let values: Vec<_> = line.unwrap().split_whitespace().take(2).collect();
+        values.join(" ")
+    };
+    let main = process.id().to_string();
+    assert_eq!(limit_of(&main, "Max data size"), "671088640 671088640");
+    assert_eq!(limit_of(&main, "Max core file size"), "1 1");
+    let others = processes_mentioning("--type=");
+    assert!(others.len() >= 3, "{others:?}");
+    for other in others {
+        let id = other.split_whitespace().next().unwrap();
+        assert_eq!(limit_of(id, "Max core file size"), "1 1", "{other}");
+        assert_ne!(limit_of(id, "Max data size"), "671088640 671088640");
+    }
+    process.dispose().await;
+}
+
+/// How many multicast packets this machine has sent, where the system tells.
+fn multicast_packets() -> Option<u64> {
+    let counters = std::fs::read_to_string("/proc/net/netstat").ok()?;
+    let mut lines = counters.lines().filter(|line| line.starts_with("IpExt:"));
+    let (names, values) = (lines.next()?, lines.next()?);
+    let index = names.split(' ').position(|name| name == "OutMcastPkts")?;
+    values.split(' ').nth(index)?.parse().ok()
+}
+
 /// A document of more than 1 MB with a bitmap of noise, which compresses badly.
 fn noisy_document() -> String {
     const SIDE: u32 = 600;
@@ -897,9 +946,12 @@ async fn parallel_conversions_share_the_slots() {
         options.concurrency.queue_timeout = TimeSpan::from_secs(120);
     });
     let documents: Vec<_> = (1..=20).map(|n| format!("<h1>Document {n}</h1>")).collect();
-    let pdfs = futures_util::future::join_all(documents.iter().map(|html| engine.pdf(html))).await;
+    let convert = futures_util::future::join_all(documents.iter().map(|html| engine.pdf(html)));
+    let (pdfs, ()) = tokio::join!(
+        convert,
+        eventually("every slot is taken", || engine.limiter().active() == 4)
+    );
     assert!(pdfs.iter().all(|pdf| is_pdf(pdf)));
-    assert_eq!(engine.limiter().peak_active(), 4);
     assert!(engine.is_idle());
     engine.shutdown().await;
 }
@@ -1100,10 +1152,14 @@ async fn restricted_documents_cannot_reach_the_network() {
         let engine = TestEngine::new(|options, _| {
             options.network.mode = mode;
             options.network.allowed_origins.push(base.clone());
-            options
-                .browser
-                .extra_arguments
-                .push("--disable-popup-blocking".to_owned());
+            options.browser.extra_arguments = [
+                "--disable-popup-blocking",
+                // The engine's own rules hold all the same.
+                "--disable-features=Translate",
+                "--enable-features=WebRtcHideLocalIpsWithMdns",
+            ]
+            .map(str::to_owned)
+            .into();
         });
         let everything = format!(
             r#"<!doctype html><html><head><title>restricted</title>
@@ -1125,7 +1181,9 @@ async fn restricted_documents_cannot_reach_the_network() {
              setTimeout(() => window.pdfReady(), 1000);</script>",
             stun.local_addr().unwrap()
         );
+        let multicast = multicast_packets();
         assert!(engine.convert(&webrtc, signal("pdfReady")).await.is_ok());
+        assert_eq!(multicast_packets(), multicast, "WebRTC announced itself");
         assert!(stun.try_recv_from(&mut [0; 100]).is_err(), "WebRTC got out");
         let late_signal = "setTimeout(() => window.pdfReady(), 1500);";
         for html in [
@@ -1216,7 +1274,8 @@ async fn a_browser_whose_pipe_closes_exits_by_itself() {
         startup_timeout: TimeSpan::from_secs(60),
         ..BrowserOptions::default()
     };
-    let process = BrowserProcess::launch(&options, None, true, &CancellationToken::new())
+    let limits = MemoryLimits::default();
+    let process = BrowserProcess::launch(&options, limits, true, &CancellationToken::new())
         .await
         .unwrap();
     process.pipe().unwrap().close();

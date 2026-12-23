@@ -662,22 +662,28 @@ fn number_from_string(text: &str) -> Option<f64> {
 }
 
 /// How many bytes at the start of `bytes` are neither a quote, a backslash, nor a control character.
+///
+/// HTML is most of every request, and its quotes and line ends are escaped, so plain runs are short: too
+/// short for vectors to pay, and long enough that eight bytes at a time beat one.
 fn plain_length(bytes: &[u8]) -> usize {
-    let special = |byte: u8| matches!(byte, b'"' | b'\\' | 0..0x20);
-    // Whole blocks without a branch per byte, which the compiler turns into vector instructions.
-    // HTML is most of every request, and most of it is plain.
-    let (blocks, _) = bytes.as_chunks::<32>();
-    let plain = blocks
-        .iter()
-        .take_while(|block| !block.iter().fold(false, |any, &byte| any | special(byte)))
-        .count()
-        * 32;
-    let rest = &bytes[plain..];
-    plain
-        + rest
-            .iter()
-            .position(|&byte| special(byte))
-            .unwrap_or(rest.len())
+    const ONES: u64 = u64::MAX / 0xFF;
+    const HIGH: u64 = ONES << 7;
+    /// The high bit of each byte that is below `limit`, which is at most 0x80. What a borrow adds is above
+    /// the first of them, and only the first counts.
+    fn below(word: u64, limit: u8) -> u64 {
+        word.wrapping_sub(ONES * u64::from(limit)) & !word & HIGH
+    }
+    let (words, rest) = bytes.as_chunks::<8>();
+    for (index, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let is = |byte: u8| below(word ^ (ONES * u64::from(byte)), 1);
+        let special = below(word, 0x20) | is(b'"') | is(b'\\');
+        if special != 0 {
+            return index * 8 + special.trailing_zeros() as usize / 8;
+        }
+    }
+    let special = |byte: &u8| matches!(byte, b'"' | b'\\' | 0..0x20);
+    words.len() * 8 + rest.iter().position(special).unwrap_or(rest.len())
 }
 
 /// Four hexadecimal digits, which [`Reader::escape`] has checked.
@@ -705,6 +711,27 @@ mod tests {
 
     fn error(json: &str) -> JsonError {
         parse(json.as_bytes()).unwrap_err()
+    }
+
+    #[test]
+    fn plain_bytes_end_at_the_first_that_is_not() {
+        let special = |byte: u8| matches!(byte, b'"' | b'\\' | 0..0x20);
+        for byte in 0..=u8::MAX {
+            for at in 0..20 {
+                // Neighbours that a borrow or a carry could take for special ones.
+                for (before, after) in [(b' ', b'!'), (0x7F, 0x80), (0xFF, b'"'), (b'#', b'\n')] {
+                    let mut text = vec![before; at];
+                    text.push(byte);
+                    text.extend([after; 11]);
+                    let expected = text.iter().position(|&byte| special(byte));
+                    assert_eq!(
+                        plain_length(&text),
+                        expected.unwrap_or(text.len()),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

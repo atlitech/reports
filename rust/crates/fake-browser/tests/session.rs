@@ -249,12 +249,22 @@ fn tells_a_debugger_of_every_script() {
     let (reply, _) = browser.send("Page.createIsolatedWorld", &session, "{\"frameId\":\"F\"}");
     assert!(reply.contains("{\"executionContextId\":2}"), "{reply}");
     let expression = "{\"expression\":\"1\",\"contextId\":2}";
-    let (_, events) = browser.send("Runtime.evaluate", &session, expression);
+    let (reply, events) = browser.send("Runtime.evaluate", &session, expression);
     assert_eq!(events, [""; 0]);
+    // Otherwise the engine would take the page for one that never comes to rest, and ask ten times.
+    assert!(
+        reply.contains("{\"type\":\"boolean\",\"value\":false}"),
+        "{reply}"
+    );
     let (reply, _) = browser.send("Debugger.enable", &session, "{}");
     assert!(reply.contains("\"debuggerId\""), "{reply}");
     let (_, events) = browser.send("Runtime.evaluate", &session, expression);
     assert_eq!(events.len(), 1);
     assert!(events[0].starts_with("{\"method\":\"Debugger.scriptParsed\""));
     assert_eq!(value(&events[0], "url"), "");
+    // The engine knows its own by the name it gives them.
+    let named = "{\"expression\":\"0\\n//# sourceURL=mine\",\"contextId\":2}";
+    let (reply, events) = browser.send("Runtime.evaluate", &session, named);
+    assert_eq!(value(&events[0], "url"), "mine");
+    assert!(reply.contains("\"value\":0"), "{reply}");
 }

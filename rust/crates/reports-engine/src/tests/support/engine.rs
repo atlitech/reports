@@ -143,6 +143,11 @@ impl TestEngine {
         (conversion, chunks)
     }
 
+    /// What the engine says of its recent conversions.
+    pub(crate) fn conversions(&self) -> String {
+        self.tracker().describe()
+    }
+
     /// The report of the health check called `name`.
     pub(crate) async fn health(&self, name: &str) -> HealthReport {
         let checks = self.health_checks();

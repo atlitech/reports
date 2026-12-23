@@ -46,11 +46,12 @@ trap cleanup EXIT
 
 symbols() {
   # The build stage of the server's own Dockerfile, so that the compiler, the crates, and the flags are the image's.
-  # Frame pointers cost about 1%, and let perf follow calls.
+  # Frame pointers cost about 1%, and let perf follow calls. Cargo goes by the files' times, which say nothing
+  # when one revision is built after another.
   docker run --rm --volume rustexp-profile-target:/symbols --volume "$out:/out" \
     --env CARGO_TARGET_DIR=/symbols --env CARGO_PROFILE_RELEASE_STRIP=none \
     --env CARGO_PROFILE_RELEASE_DEBUG=limited --env RUSTFLAGS="-C force-frame-pointers=yes" \
-    "$BUILDER" sh -c 'cargo build --quiet --release --locked --offline -p reports-server --no-default-features --features system \
+    "$BUILDER" sh -c 'find crates -name "*.rs" -exec touch {} + && cargo build --quiet --release --locked --offline -p reports-server --no-default-features --features system \
       && cp /symbols/release/reports-server crates/reports-server/appsettings.json /out/'
 }
 

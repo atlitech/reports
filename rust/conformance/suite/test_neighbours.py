@@ -5,6 +5,7 @@ import time
 from . import gate, pdf
 from .case import FAILED, LATE, UNAVAILABLE, Case, either, only
 from .server import Target
+from .test_convert import NOISE
 
 WEB_SOCKET, PIPE = ({"ReportsEngine__Browser__Transport": name} for name in ("WebSocket", "Pipe"))
 UNBOUNDED = "Messages of any size reach the .NET server, and the kernel ends what outgrows its container: NOTES.md."
@@ -68,7 +69,7 @@ class LargeMessageTests(Case):
 class MemoryTests(Case):
     """Documents that take all the memory they can get, in a container that has 1 GiB."""
 
-    cost = 15
+    cost = 20
     BOMBS = {
         "typed arrays": "const kept = []; for (;;) kept.push(new Uint8Array(3e7).fill(1))",
         "small typed arrays": "const kept = []; for (;;) kept.push(new Uint8Array(1e6).fill(1))",
@@ -82,7 +83,7 @@ class MemoryTests(Case):
         needs_docker(self)
         held = self.open_gate()
         server = self.serve({
-            **gate.ENV, "ReportsEngine__Concurrency__MaxConcurrentConversions": 2, "ReportsEngine__ConversionTimeout": "00:00:20",
+            **gate.ENV, "ReportsEngine__Concurrency__MaxConcurrentConversions": 2, "ReportsEngine__ConversionTimeout": "00:01:00",
         }, memory="1g")
         browser = server.browser().pid
         for number, (label, code) in enumerate(self.BOMBS.items()):
@@ -90,15 +91,43 @@ class MemoryTests(Case):
                 name, killed = f"neighbour-{number}", oom_kills(server)
                 neighbour = self.start(server, held.document(name))
                 held.wait_started(name)
+                started = time.monotonic()
                 # A script may survive that it gets no more memory, and its page is then printed.
                 response = server.convert(f"<!DOCTYPE html><body><script>{code}</script>")
-                self.assertIn(response.status, (200, 500, 504), response)
+                self.assertIn(response.status, (200, 500), response)
+                # On a machine that dumps the memory of crashed processes, a page took half a minute to end.
+                self.assertLess(time.monotonic() - started, 15)
                 held.release(name)
                 self.assert_converted(neighbour.read_response())
                 self.assertEqual(oom_kills(server) - killed, 0, "processes killed by the kernel")
                 self.assertEqual(server.browser().pid, browser)
                 self.assertEqual(server.get("/health/ready").status, 200)
                 self.assert_converted(server.convert("<p>x"))
+
+
+    def test_a_document_that_fills_the_browser_ends_no_more_than_that(self):
+        # Blobs, and what a page remembers of its history, are in the process that all documents share.
+        needs_docker(self)
+        server = self.serve({"ReportsEngine__Concurrency__MaxConcurrentConversions": 1}, memory="1g")
+        for label, code in {
+            "blobs": "window.kept = []; for (let i = 0; i < 200; i++) kept.push(new Blob([new Uint8Array(1e7).fill(i)]))",
+            "history": "for (let i = 0; i < 60; i++) history.pushState(i + 'x'.repeat(15e6), '')",
+        }.items():
+            with self.subTest(label):
+                response = server.convert(f"<!DOCTYPE html><body><script>{code}</script>")
+                self.assertIn(response.status, (500, 503), response)
+                self.assertEqual(oom_kills(server), 0, "processes killed by the kernel")
+                self.assertEqual(server.get("/health/ready").status, 200)
+                self.assert_converted(server.convert("<p>x"))
+
+    def test_a_large_pdf_fits_into_the_browser(self):
+        needs_docker(self)
+        server = self.serve({"ReportsEngine__Concurrency__MaxConcurrentConversions": 1}, memory="1g")
+        browser = server.browser().pid
+        response = server.convert(NOISE % 20)
+        self.assert_converted(response)
+        self.assertGreater(len(response.body), 150e6)
+        self.assertEqual((server.browser().pid, oom_kills(server)), (browser, 0))
 
 
 def oom_kills(server):

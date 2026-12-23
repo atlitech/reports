@@ -470,17 +470,29 @@ impl Connection<'_> {
             "Page.createIsolatedWorld" => self.reply(command, "{\"executionContextId\":2}"),
             "Page.setDocumentContent" => self.set_content(command, id),
             "Runtime.evaluate" => {
+                let expression = message::field(command.params, "expression").unwrap_or_default();
+                // As it was sent: the end of the line is still escaped.
+                let (script, url) = expression
+                    .split_once("\\n//# sourceURL=")
+                    .unwrap_or((expression, ""));
                 if session.debugger {
-                    // What Chrome says of the script with which the engine waits for the page to load.
+                    // What Chrome says of a script of the engine's, which runs in the isolated world.
                     let event = format!(
-                        "{{\"scriptId\":\"3\",\"url\":\"\",\"startLine\":0,\"startColumn\":0,\"endLine\":5,\"endColumn\":37,\"executionContextId\":1,\"hash\":\"72392ace22a576b3c619050c4c06571fd045c94f1a0cb30a162c8a2fb381c88f\",\"buildId\":\"\",\"executionContextAuxData\":{{\"isDefault\":true,\"type\":\"default\",\"frameId\":\"{}\"}},\"isLiveEdit\":false,\"sourceMapURL\":\"\",\"hasSourceURL\":false,\"isModule\":false,\"length\":291,\"scriptLanguage\":\"JavaScript\",\"embedderName\":\"\"}}",
-                        session.target
+                        "{{\"scriptId\":\"3\",\"url\":\"{url}\",\"startLine\":0,\"startColumn\":0,\"endLine\":0,\"endColumn\":{length},\"executionContextId\":1,\"hash\":\"bcc8369e24c8e8e4e6800fdd10a1990db03eb4975e151dad1e49d298ae60526d\",\"buildId\":\"\",\"executionContextAuxData\":{{\"isDefault\":false,\"type\":\"isolated\",\"frameId\":\"{target}\"}},\"isLiveEdit\":false,\"sourceMapURL\":\"\",\"hasSourceURL\":{named},\"isModule\":false,\"length\":{length},\"scriptLanguage\":\"JavaScript\",\"embedderName\":\"\"}}",
+                        length = script.len(),
+                        named = !url.is_empty(),
+                        target = session.target
                     );
                     self.event(id, "Debugger.scriptParsed", event)?;
                 }
+                // The engine asks whether something still moves, and goes on asking while it does.
                 self.reply(
                     command,
-                    "{\"result\":{\"type\":\"boolean\",\"value\":true}}",
+                    if script == "0" {
+                        "{\"result\":{\"type\":\"number\",\"value\":0,\"description\":\"0\"}}"
+                    } else {
+                        "{\"result\":{\"type\":\"boolean\",\"value\":false}}"
+                    },
                 )
             }
             "Page.printToPDF" => {

@@ -90,8 +90,11 @@ Process = collections.namedtuple("Process", "pid parent state command")
 class Server:
     """One running server. Use it as a context manager, or call `stop()`."""
 
-    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, tmpfs=None, regardless=None):
-        """`regardless` holds settings that a test is about, which run.py --env does not change."""
+    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, tmpfs=None, volume=None, regardless=None):
+        """`regardless` holds settings that a test is about, which run.py --env does not change.
+
+        `volume` names a Docker volume for the temporary directory, which other servers can share.
+        """
         self.name = f"{RUN}-{next(_numbers)}"
         self.env = {
             "ReportsServer__Authentication__Mode": "None",
@@ -106,7 +109,7 @@ class Server:
             _live.add(self)
         try:
             if Target.in_docker():
-                self._start_container(mounts, network, hosts or {}, memory, tmpfs)
+                self._start_container(mounts, network, hosts or {}, memory, tmpfs, volume)
             else:
                 self._start_process(mounts)
             if Target.fault is not None and wait:
@@ -120,7 +123,7 @@ class Server:
 
     # Starting
 
-    def _start_container(self, mounts, network, hosts, memory, tmpfs):
+    def _start_container(self, mounts, network, hosts, memory, tmpfs, volume):
         arguments = [
             "run", "--detach", "--name", self.name, "--label", f"{LABEL}={RUN}",
             "--publish", "127.0.0.1::8080", "--security-opt", f"seccomp={SECCOMP}",
@@ -135,6 +138,8 @@ class Server:
             arguments += ["--memory", memory, "--memory-swap", memory]
         if tmpfs:
             arguments += ["--tmpfs", tmpfs]
+        if volume:
+            arguments += ["--mount", f"type=volume,source={volume},target=/tmp"]
         for source, target in mounts:
             arguments += ["--mount", f"type=bind,source={source},target={target}"]
         for key, value in self.env.items():
@@ -236,7 +241,13 @@ class Server:
 
     def wait_for_exit(self, timeout=60):
         if Target.in_docker():
-            return int(docker("wait", self.name, timeout=timeout))
+            try:
+                return int(docker("wait", self.name, timeout=timeout))
+            except subprocess.TimeoutExpired:
+                processes = docker("top", self.name, "-eo", "pid,ppid,stat,wchan:20,etime,args")
+                raise AssertionError(
+                    f"still running after {timeout} s\n{processes[:4000]}\n{self.logs()[-4000:]}"
+                ) from None
         return self.process.wait(timeout)
 
     def shell(self, script, check=True, data=None, root=False):

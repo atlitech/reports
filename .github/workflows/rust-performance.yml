@@ -1,9 +1,10 @@
 name: Rust performance
 
 # Says whether a change makes the Rust server better or worse than the previous round (the newest rust-round-* tag it
-# contains), with rust/bench/compare.py. A number that is worse by more than rust/bench/budget.toml allows fails the
-# check; the summary of the run leads with it. Both versions are measured in turns on one machine, and each scenario
-# has a machine of its own, so nothing is compared across machines.
+# contains), with rust/bench/compare.py. What users notice decides: CPU per PDF, PDFs per second, latency, container
+# memory, and start. One of these that is worse by more than rust/bench/budget.toml allows fails the check, and the
+# summary of the run leads with them; the server's own numbers only warn. Both versions are measured in turns on one
+# machine, and each scenario has a machine of its own, so nothing is compared across machines.
 #
 # Every change is measured on arm64 in about ten minutes. At night, and by hand, every scenario at every size on both
 # architectures. By hand it also compares any two revisions, or a revision with the .NET server (base: dotnet).
@@ -250,9 +251,9 @@ jobs:
           path: rust/bench/work/compare/ci/*.json
           retention-days: 90
 
-  # A handicapped candidate must come out as worse, and the same image twice as not distinguished.
+  # A handicapped candidate must come out as worse, and the same image twice as not distinguished. The job has no name of
+  # its own: when it is skipped, which is nearly always, GitHub would show the expression in it.
   self-test:
-    name: Self-test (${{ matrix.machine.arch }})
     needs: [ plan, servers, tools ]
     if: needs.plan.outputs.full == 'true'
     runs-on: ${{ matrix.machine.runner }}

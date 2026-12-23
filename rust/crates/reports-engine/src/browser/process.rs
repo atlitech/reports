@@ -1,6 +1,8 @@
 use std::{
     collections::VecDeque,
-    env, io,
+    env,
+    fs::File,
+    io,
     os::unix::{fs::PermissionsExt, net::UnixStream, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -13,6 +15,8 @@ use std::{
 };
 
 use command_fds::{CommandFdExt, FdMapping};
+#[cfg(target_os = "linux")]
+use rustix::process::{Resource, Rlimit, prlimit};
 use rustix::{
     net::sockopt,
     process::{Pid, Signal, kill_process_group},
@@ -28,11 +32,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use super::{arguments, environment, finder};
 use crate::{
     BrowserOptions, BrowserTransport, devtools::Connection, error::EngineError, format::seconds,
-    telemetry::category::BROWSER_PROCESS,
+    options::MemoryLimits, telemetry::category::BROWSER_PROCESS,
 };
 
-/// The prefix of every profile directory the engine creates in the temporary directory.
-const PROFILE_DIRECTORY_PREFIX: &str = "atli-reports-";
+/// The prefix of every profile directory the engine creates in the temporary directory. Nothing else may
+/// use it: what has it and is not locked gets deleted.
+const PROFILE_DIRECTORY_PREFIX: &str = "reports-engine-profile-";
 
 const ENDPOINT_MARKER: &str = "DevTools listening on ";
 /// Where Chromium expects its debugging pipe: it reads commands from the first and writes to the second.
@@ -56,6 +61,8 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct BrowserProcess {
     id: u32,
     profile_directory: PathBuf,
+    /// The directory, locked for as long as this value lives, so that nobody takes it for a leftover.
+    _profile_lock: Option<File>,
     endpoint: String,
     /// The connection to a browser that was given a pipe.
     pipe: Option<Connection>,
@@ -67,10 +74,10 @@ pub(crate) struct BrowserProcess {
 
 impl BrowserProcess {
     /// Finds and launches the browser, and waits until it reports its endpoint. A launch that fails
-    /// or is cancelled cleans up before it returns. A page's process may map at most `memory` bytes.
+    /// or is cancelled cleans up before it returns.
     pub(crate) async fn launch(
         options: &BrowserOptions,
-        memory: Option<u64>,
+        memory: MemoryLimits,
         restrict_network: bool,
         cancel: &CancellationToken,
     ) -> Result<Self, EngineError> {
@@ -81,6 +88,10 @@ impl BrowserProcess {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .map_err(|error| EngineError::Unexpected(error.to_string()))?;
+        // On a file system without locks nobody can lock it later either, and so nobody deletes it.
+        let profile_lock = File::open(profile_directory.path())
+            .ok()
+            .filter(|directory| directory.try_lock().is_ok());
 
         let failed = |error: io::Error| {
             EngineError::unavailable(describe_start_failure(&executable, &error))
@@ -121,6 +132,8 @@ impl BrowserProcess {
 
         let output = Arc::new(Output::default());
         let id = child.id().unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        forbid_core_dumps(id);
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let (exited, exit) = watch::channel(None);
         tokio::spawn(watch_exit(child, id, exited));
@@ -128,6 +141,7 @@ impl BrowserProcess {
         let mut process = Self {
             id,
             profile_directory: profile_directory.keep(),
+            _profile_lock: profile_lock,
             endpoint: String::new(),
             pipe,
             exit,
@@ -156,9 +170,7 @@ impl BrowserProcess {
         match endpoint {
             Ok(endpoint) => {
                 process.endpoint = endpoint;
-                if let Some(bytes) = memory {
-                    limit_memory(id, bytes);
-                }
+                limit_memory(id, memory);
                 Ok(process)
             }
             Err(error) => {
@@ -423,59 +435,47 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 fn kill_group(id: u32) -> io::Result<()> {
-    let group = i32::try_from(id).ok().and_then(Pid::from_raw);
-    match group.map(|group| kill_process_group(group, Signal::KILL)) {
+    match process_id(id).map(|group| kill_process_group(group, Signal::KILL)) {
         // Every member is gone already.
         None | Some(Ok(()) | Err(rustix::io::Errno::SRCH)) => Ok(()),
         Some(Err(error)) => Err(error.into()),
     }
 }
 
-/// Limits what the processes of pages may map, so that one document ends its own page and not, through
-/// the kernel's out-of-memory killer, the whole container.
+/// Limits what the browser's processes may map, so that one document ends its own page or at worst the
+/// browser, and not, through the kernel's out-of-memory killer, the whole container.
 ///
 /// It is their data limit, which counts private writable memory whether it is used or not: about 100 MiB
-/// more than a page really takes, most of it stacks. Chromium lowers this limit itself, to gigabytes, and
-/// never raises it.
+/// more than a page really takes, most of it stacks, and 200 more than the main process does. Chromium
+/// lowers this limit itself, to gigabytes, and never raises it. It does not count shared memory.
 ///
 /// Applied once the browser takes commands, before any document: by then the process that Chromium forks
-/// every page from, the sandboxed zygote, is there, and what it forks inherits the limit. The other
-/// processes have none, because they work for all documents. The browser maps over 200 MiB before the
-/// first, and gives up on purpose when its GPU process keeps dying.
+/// every page from, the sandboxed zygote, is there, and what it forks inherits the limit. The GPU and
+/// network processes have none: the browser gives up on purpose when its GPU process keeps dying.
 #[cfg(target_os = "linux")]
-fn limit_memory(browser: u32, bytes: u64) {
-    use rustix::process::{Resource, Rlimit, prlimit};
-
-    let limit = || Rlimit {
-        current: Some(bytes),
-        maximum: Some(bytes),
+fn limit_memory(browser: u32, limits: MemoryLimits) {
+    let limit = |process, bytes| set_limit(process, Resource::Data, bytes, "memory");
+    let Some(main) = process_id(browser) else {
+        return;
     };
-    let mut limited = 0;
+    if let Some(bytes) = limits.browser {
+        limit(main, bytes);
+    }
+    let Some(bytes) = limits.page else { return };
+    let mut found = false;
     // The zygotes first: a page forked in between is then found by the second search.
     for kind in ["--type=zygote", "--type=renderer"] {
         for (process, command) in processes() {
-            if !command.contains(kind)
-                || command.contains("--no-zygote-sandbox")
-                || rustix::process::getpgid(Some(process))
-                    .ok()
-                    .map(Pid::as_raw_pid)
-                    != i32::try_from(browser).ok()
+            if command.contains(kind)
+                && !command.contains("--no-zygote-sandbox")
+                && rustix::process::getpgid(Some(process)) == Ok(main)
             {
-                continue;
-            }
-            match prlimit(Some(process), Resource::Data, limit()) {
-                Ok(_) => limited += 1,
-                Err(error) => tracing::warn!(
-                    target: BROWSER_PROCESS,
-                    event_id = 205,
-                    exception = %error,
-                    "Could not limit the memory of process {} of browser {browser}",
-                    process.as_raw_pid()
-                ),
+                limit(process, bytes);
+                found = true;
             }
         }
     }
-    if limited == 0 {
+    if !found {
         tracing::warn!(
             target: BROWSER_PROCESS,
             event_id = 206,
@@ -484,8 +484,42 @@ fn limit_memory(browser: u32, bytes: u64) {
     }
 }
 
+/// Keeps the kernel from dumping the browser's processes when they crash. Where dumps go to a program, as
+/// with systemd or Ubuntu's apport, a page's process ends only when all its memory has been written: the
+/// conversion holds its slot for half a minute more, and the node's disk gets a caller's document.
+///
+/// Such a dump is made whatever the limit, 0 included, except for 1: with that the kernel recognizes
+/// a crash of the program itself. Right after the start, so that all other processes inherit it.
+#[cfg(target_os = "linux")]
+fn forbid_core_dumps(browser: u32) {
+    if let Some(main) = process_id(browser) {
+        set_limit(main, Resource::Core, 1, "core dumps");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_limit(process: Pid, resource: Resource, limit: u64, what: &str) {
+    let limit = Rlimit {
+        current: Some(limit),
+        maximum: Some(limit),
+    };
+    if let Err(error) = prlimit(Some(process), resource, limit) {
+        tracing::warn!(
+            target: BROWSER_PROCESS,
+            event_id = 205,
+            exception = %error,
+            "Could not limit the {what} of browser process {}",
+            process.as_raw_pid()
+        );
+    }
+}
+
+fn process_id(id: u32) -> Option<Pid> {
+    i32::try_from(id).ok().and_then(Pid::from_raw)
+}
+
 #[cfg(not(target_os = "linux"))]
-fn limit_memory(_: u32, _: u64) {}
+fn limit_memory(_: u32, _: MemoryLimits) {}
 
 /// The running processes with their command lines, as far as they are visible.
 #[cfg(target_os = "linux")]
@@ -504,53 +538,46 @@ fn processes() -> impl Iterator<Item = (Pid, String)> {
         })
 }
 
-/// Deletes the profiles that browsers of an earlier run of this container left behind, whose processes
-/// went with it.
-pub(crate) fn delete_leftover_profiles() {
-    // Other systems empty their temporary directory themselves.
-    #[cfg(target_os = "linux")]
-    {
-        let commands: Vec<_> = processes().map(|(_, command)| command).collect();
-        // Seeing no process, not even this one, would say nothing about who uses them.
-        if !commands.is_empty() {
-            delete_profiles_except(&env::temp_dir(), |profile| {
-                commands.iter().any(|command| command.contains(profile))
-            });
-        }
-    }
-}
-
-/// How old a profile must be to count as left behind. A browser that is only starting has one already.
-#[cfg(any(target_os = "linux", test))]
+/// How old a profile must be to count as left behind: it is created a moment before it is locked.
 const LEFTOVER_AGE: Duration = Duration::from_secs(10);
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn delete_profiles_except(directory: &Path, is_used: impl Fn(&str) -> bool) {
+/// Deletes the profiles in `directory` that engines left behind which did not end in order, for example
+/// because their container was killed. The locks of the others are seen from every container that
+/// shares the directory.
+pub(crate) fn delete_leftover_profiles(directory: &Path) {
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let is_leftover = name
+        let is_old_profile = entry
+            .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(PROFILE_DIRECTORY_PREFIX) && !is_used(name))
+            .is_some_and(|name| name.starts_with(PROFILE_DIRECTORY_PREFIX))
             && entry.metadata().is_ok_and(|metadata| {
                 let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
                 metadata.is_dir() && age.is_some_and(|age| age >= LEFTOVER_AGE)
             });
-        if !is_leftover {
+        if !is_old_profile {
             continue;
         }
-        match remove_directory(&entry.path()) {
+        let path = entry.path();
+        // Held while it is deleted.
+        let Some(_lock) = File::open(&path)
+            .ok()
+            .filter(|profile| profile.try_lock().is_ok())
+        else {
+            continue;
+        };
+        match remove_directory(&path) {
             Ok(()) => tracing::info!(
                 target: BROWSER_PROCESS,
                 event_id = 207,
                 "Deleted the browser profile {} of an earlier run",
-                entry.path().display()
+                path.display()
             ),
             Err(error) => tracing::warn!(
                 target: BROWSER_PROCESS,
                 event_id = 204,
                 exception = %error,
                 "Could not delete the browser profile directory {}",
-                entry.path().display()
+                path.display()
             ),
         }
     }

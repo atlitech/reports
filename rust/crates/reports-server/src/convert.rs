@@ -25,7 +25,7 @@ use reports_core::{
 use reports_gateway::TenantLease;
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, Sleep},
+    time::{Instant, sleep_until},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
@@ -155,45 +155,68 @@ where
     F: Future<Output = Result<u64, ConversionError>> + Send + 'static,
 {
     let (sink, mut chunks) = mpsc::channel(BUFFERED_CHUNKS);
-    let (sender, outcome) = oneshot::channel();
+    let (sender, mut outcome) = oneshot::channel();
     let cancel = CancellationToken::new();
-    let conversion = conversion(sink, cancel.clone());
+    let conversion = AssertUnwindSafe(conversion(sink, cancel.clone())).catch_unwind();
     let ending = Arc::new(Ending::new(Arc::clone(&connection)));
     let task = {
         let (cancel, ending) = (cancel.clone(), Arc::clone(&ending));
         async move {
-            let mut deadline = pin!(tokio::time::sleep_until(deadline));
-            let result = AssertUnwindSafe(run(conversion, &cancel, deadline.as_mut()))
-                .catch_unwind()
-                .await
-                .unwrap_or(Err(Failure::Panic));
-            if let Err(failure) = result {
-                // Before the client can learn that its request is over and send the next one.
-                drop(places);
-                if ending.fail() {
-                    failure.log_after_start();
+            let (mut conversion, mut deadline) = (pin!(conversion), pin!(sleep_until(deadline)));
+            let ended = tokio::select! {
+                ended = conversion.as_mut() => Some(ended),
+                () = deadline.as_mut() => None,
+            };
+            let failure = match ended {
+                Some(Ok(Ok(_))) => {
+                    let _ = sender.send(Ok(places));
+                    // hyper does not ask the body for more while the client is not reading, so the
+                    // body cannot watch the deadline itself. Its end cancels the token.
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {}
+                        () = deadline => drop(ending.fail()),
+                    }
+                    return;
                 }
-                let _ = sender.send(Err(failure));
-                return;
+                Some(Ok(Err(error))) => Failure::Conversion(error),
+                Some(Err(_)) => Failure::Panic,
+                None => Failure::Deadline,
+            };
+            let late = matches!(failure, Failure::Deadline);
+            // Before the client can learn that its request is over and send the next one.
+            drop(places);
+            if ending.fail() {
+                failure.log_after_start();
             }
-            let _ = sender.send(Ok(places));
-            // hyper does not ask the body for more while the client is not reading, so the body
-            // cannot watch the deadline itself. Its end cancels the token.
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {}
-                () = deadline => drop(ending.fail()),
+            let _ = sender.send(Err(failure));
+            if late {
+                // The client has its answer. The conversion holds a page until it has unwound, which a
+                // browser that hangs draws out.
+                cancel.cancel();
+                if conversion.await.is_err() {
+                    Failure::Panic.log_after_start();
+                }
             }
         }
     };
     tokio::spawn(task.in_current_span());
     let cancel = cancel.drop_guard();
 
-    let first = chunks.recv().await;
+    // A conversion that is late has an outcome while it still holds the other end of `chunks`.
+    let (first, over) = tokio::select! {
+        biased;
+        first = chunks.recv() => (first, None),
+        over = &mut outcome => (None, Some(over)),
+    };
     let rest = if first.is_some() && ending.start() {
         Rest::Converting(outcome)
     } else {
-        let places = outcome.await.unwrap_or(Err(Failure::Panic))?;
+        let over = match over {
+            Some(over) => over,
+            None => outcome.await,
+        };
+        let places = over.unwrap_or(Err(Failure::Panic))?;
         if !ending.start() {
             return Err(Failure::Deadline);
         }
@@ -207,24 +230,6 @@ where
         ending,
         connection,
     })
-}
-
-/// The conversion within the deadline. At the deadline it is cancelled, and still awaited: it
-/// holds a page until it has unwound.
-async fn run(
-    conversion: impl Future<Output = Result<u64, ConversionError>>,
-    cancel: &CancellationToken,
-    deadline: Pin<&mut Sleep>,
-) -> Result<(), Failure> {
-    let mut conversion = pin!(conversion);
-    tokio::select! {
-        result = conversion.as_mut() => result.map(drop).map_err(Failure::Conversion),
-        () = deadline => {
-            cancel.cancel();
-            let _ = conversion.await;
-            Err(Failure::Deadline)
-        }
-    }
 }
 
 #[derive(Debug)]

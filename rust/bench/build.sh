@@ -52,6 +52,7 @@ if [[ -z ${COMPILE:-} ]]; then
   exit 0
 fi
 step compile "$COMPILE"
+# shellcheck disable=SC2153 # run.py sets it.
 artifact=$(eval "$ARTIFACT")
 if [[ -n ${OWN:-} ]]; then
   step own "$OWN"

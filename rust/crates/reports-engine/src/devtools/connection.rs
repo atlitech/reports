@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fmt, io,
-    pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicI32, Ordering},
@@ -44,6 +43,10 @@ pub(crate) const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// How long the browser may take to say its version before it counts as hung, twice in a row. It answers
 /// that whatever its pages do.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much of a message the browser must read per second, once the time for a command has passed. It reads
+/// hundreds of times as much, unless it gets hardly any processor time.
+const MIN_BYTES_PER_SECOND: u32 = 4 * 1024 * 1024;
 
 const CLOSED: EngineError = EngineError::ConnectionClosed("The DevTools connection was closed.");
 const HUNG: EngineError = EngineError::ConnectionClosed("The browser stopped answering.");
@@ -375,7 +378,6 @@ impl Connection {
 
     async fn write(self, mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Outgoing>) {
         let closed = self.0.closed.clone();
-        let limit = self.0.command_timeout.limit().unwrap_or(Duration::MAX);
         let write = async {
             while let Some(Outgoing { id, json, awaited }) = queue.recv().await {
                 if awaited && !self.0.lock().pending.contains_key(&id) {
@@ -383,15 +385,15 @@ impl Connection {
                     continue;
                 }
                 DEVTOOLS_SENT.fetch_add(json.len() as u64, Ordering::Relaxed);
-                let mut sending = pin!(writer.send(json));
                 // The time to write a message counts against no command, so a browser that has stopped
-                // reading has to be noticed here.
-                loop {
-                    if let Ok(sent) = timeout(limit, &mut sending).await {
-                        break sent?;
-                    }
-                    self.close_if_hung().await;
-                }
+                // reading has to be noticed here. Asking it would not help: the question would have to wait
+                // for this message.
+                let limit = self.time_to_write(json.len()).unwrap_or(Duration::MAX);
+                let Ok(sent) = timeout(limit, writer.send(json)).await else {
+                    self.close_as_hung();
+                    return Ok(());
+                };
+                sent?;
                 if let Some(command) = self.0.lock().pending.get_mut(&id) {
                     command.sent = Some(Instant::now());
                 }
@@ -539,6 +541,10 @@ impl Connection {
                 return;
             }
         }
+        self.close_as_hung();
+    }
+
+    fn close_as_hung(&self) {
         tracing::warn!(
             target: CONNECTION,
             event_id = 104,
@@ -546,6 +552,13 @@ impl Connection {
             self.0.endpoint
         );
         self.close_with(&HUNG);
+    }
+
+    /// How long the browser may take to read a message of `length` bytes.
+    fn time_to_write(&self, length: usize) -> Option<Duration> {
+        let length = u32::try_from(length).unwrap_or(u32::MAX);
+        let reading = Duration::from_secs(length.into()) / MIN_BYTES_PER_SECOND;
+        Some(self.0.command_timeout.limit()?.saturating_add(reading))
     }
 
     fn dispatch_event(&self, method: &str, session_id: Option<&str>, parameters: &Bytes) {

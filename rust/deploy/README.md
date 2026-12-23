@@ -23,6 +23,9 @@ are per pod, and a Service spreads connections, not work.
 | **1, 2** | **1Gi** | **128Mi** | **1** | **8** | **9** | **The default: everything in `benchmarks/fixtures`** |
 | 2, 3 | 2Gi | 256Mi | 2 | 8 | 10 | Many long documents, or fewer pods |
 
+**If documents may be hostile**, set `ReportsEngine__Browser__MaxProcessMemory` to `629145600` (600 MiB) in the 1Gi pod.
+Then nothing we tried got it killed. The price is long documents: the 49-page table needs more than 700 MiB and fails.
+
 A pod for invoices alone works with 256Mi. With 128 MB nothing was killed, but in 3 of 7 runs it did a small part of
 the work, because the kernel kept dropping Chrome's program from memory and reading it again.
 
@@ -32,9 +35,12 @@ the work, because the kernel kept dropping Chrome's program from memory and read
 | --- | --- | --- |
 | Conversions at once | 1 per CPU requested | Two on one CPU are no faster and need twice the memory |
 | CPU limit | Above the request | One conversion uses up to 1.3 CPUs for moments: an invoice takes 34 ms with a limit of 2, 57 with 1. The request is what a busy node guarantees |
-| Memory | Request = limit | Memory cannot be taken back from a pod. A document may use the limit less 200 MiB, shared by the conversions at once; one that needs more fails alone, with an error that says so |
+| Memory | Request = limit | Memory cannot be taken back from a pod. A document may use the limit less 200 MiB, shared by the conversions at once, and Chrome's main process half of the limit and 128 MiB. A document that needs more fails alone, or, if it was the main process, with those that run beside it |
 | `/tmp` | In memory, 128Mi | PDFs wait there. It counts towards the memory limit, so it is small: a larger PDF is an error for its caller |
 | Queue | 8, for at most 10 s | Covers a burst while new pods start. Whoever waits longer is better off with another pod |
+| `ReportsEngine__MaxSignalWait` | 8 s | A document that waits for a signal holds the only slot. Shorter than the queue's 10 s, so that whoever waits behind it still gets a turn |
+| `ReportsEngine__ConversionTimeout` | 30 s | The longest anyone holds the slot, waiting for it included. Below the 90 s of a whole request and the 100 s after which many HTTP clients give up, so that they hear why. The slowest fixture takes 2 s on one CPU; raise it for documents that need more |
+| `ReportsEngine__Browser__Transport` | `Pipe` | The default, said explicitly: Chrome opens no port, and exits with the server |
 | Per caller | Running + queued | One application may use a whole pod. With several, give each less, so that none can fill the queue |
 | `startupProbe` | Every second | Ready 1.2 s after the container starts, instead of 4.7 with a probe every 5 s |
 | `HostOptions__DrainDelay` | 5 s | A pod still gets new connections after it was told to stop, until every node knows |
@@ -44,6 +50,22 @@ the work, because the kernel kept dropping Chrome's program from memory and read
 | Disruption budget | `maxUnavailable: 1` | `minAvailable: 1` would let a node upgrade remove all pods but one |
 | Topology spread | A preference | On a full cluster, two pods on one node are better than one pod |
 | `enableServiceLinks` | `false` | Keeps the namespace's Services out of the environment |
+
+### Tenants that distrust each other
+
+**Give each its own Deployment**, with its own API key, in a namespace of its own. One pod is one trust domain: its
+documents share Chrome's main process, `/tmp`, the memory limit, and the only slot. Chromium's sandbox and a browser
+context for each conversion keep a document from another's content, but that is a second line of defence and not a border
+between customers: a flaw in Chrome crosses it, and a document that exhausts the pod's memory takes its neighbours along.
+
+- If callers should not see that there are several deployments, put the server's
+  [gateway mode](../../docs/engine/server.md#gateway-mode) in front. It authenticates, finds the tenant's own renderer,
+  and forwards the document to it.
+- Whoever takes HTML from *its* users has as many tenants as users that distrust each other.
+- Limits by caller (`MaxConcurrentRequestsPerCaller`, taking turns in the queue) are for applications of one owner that
+  should not crowd each other out. They are fairness, not isolation.
+
+[docs/security.md](../../docs/security.md) has the whole picture.
 
 ### Scaling on conversions instead
 
@@ -73,7 +95,8 @@ workers).
 | Scale-out from 1 to 3 pods | The autoscaler reacted after 25 s, then a pod was ready in 2 s. 3,389 requests, none lost; clients with open connections reached the new pods |
 | Documents that wait for a signal | CPU stayed under 6%; the conversions metric scaled from 1 to 3 |
 | Documents that are too big (60,000 rows, a PDF of 144 MB) | An error for their caller; others were served meanwhile |
-| **Six images of 4000 x 4000 pixels** | **The pod was killed for its memory and was back 1 s later.** Chrome's browser process, which has no limit of its own, took 878 MB |
+| Documents made to exhaust memory, in all three sizes: 200 blobs of 5 MB, 200 states of 4 MB in `history.pushState`, 60,000 rows, six images of 4000 x 4000 pixels | Each failed or converted alone, and invoices beside them were served. Blobs end Chrome's main process, so a conversion beside them got a `503`. Before Chrome's main process had a limit, such documents killed the pod |
+| **Three to six canvases of 4000 x 4000 random pixels, in 1Gi** | **The kernel killed one of Chrome's processes. Kubernetes then restarts the container, 1 s for everybody in it.** Canvases are shared memory, which no limit of a process counts. 1408Mi did not help. 512Mi and 2Gi held |
 | Network policy | Pods without the label and the internet were out of reach, the metrics port as well |
 
 Not measured: AMD64 nodes, a managed cluster, more than one zone, nodes with AppArmor, a cluster too small for the

@@ -73,6 +73,10 @@ spec:
           env:
             - name: ReportsEngine__Network__Mode
               value: Disabled
+            # The defaults, said here so that a change of theirs does not change this deployment: over a pipe Chrome
+            # opens no port, and exits with the server.
+            - name: ReportsEngine__Browser__Transport
+              value: Pipe
             - name: ReportsEngine__Concurrency__MaxConcurrentConversions
               value: "1"
             - name: ReportsEngine__Concurrency__MaxQueueLength
@@ -80,6 +84,14 @@ spec:
             # Short, so that a client hears 503 with Retry-After in time to try another pod.
             - name: ReportsEngine__Concurrency__QueueTimeout
               value: "00:00:10"
+            # A document that waits for its signal holds the only slot without using it. Shorter than the queue's
+            # patience, so that whoever waits behind it still gets a turn here.
+            - name: ReportsEngine__MaxSignalWait
+              value: "00:00:08"
+            # The longest anyone may hold the slot, the wait for it included. Well below the 90 s that a request may
+            # take and the 100 s after which many HTTP clients give up, so that they hear a 504 with its reason.
+            - name: ReportsEngine__ConversionTimeout
+              value: "00:00:30"
             # Running plus queued: one application may use all of a pod. With several, give each less, so
             # that no one can fill the queue alone: for example 4, or per caller with
             # ReportsServer__Callers__0__CallerId and ReportsServer__Callers__0__Limits__MaxConcurrentRequestsPerCaller.

@@ -47,21 +47,37 @@ def limit(row):
 
 
 def label(row):
-    return "OVER BUDGET" if row.over else row.verdict.upper() if row.verdict in (WORSE, BETTER) else row.verdict
+    if row.stopped:
+        return "BEYOND STOP"
+    if row.over:
+        return "OVER BUDGET" if row.about.decides else "OVER, WARNS"
+    return row.verdict.upper() if row.verdict in (WORSE, BETTER) else row.verdict
 
 
-def split(found):
-    """The rows to lead with, worst first, and the scenarios that differ from what all of them together say."""
+def note(row):
+    """Why a number is where it is in the list, when that is not clear from it."""
+    if row.stopped:
+        return f"no version may pass {digits(row.stop)}"
+    if row.over:
+        return f"allowed {row.allowed:.0%}"
+    if row.verdict in (SAME, UNKNOWN):
+        return f"at most {limit(row)} worse" if row.about.exact is None and row.verdict == SAME else ""
+    return f"accepted: {row.accepted}" if row.accepted and row.verdict == WORSE else ""
+
+
+def split(found, decides):
+    """The rows of one group to lead with, worst first, and the scenarios that differ from all of them together."""
+    found = [row for row in found if row.about.decides == decides]
     whole = {row.metric: row for row in found if not row.cell}
     alone = [row for row in found if row.cell]
     # One scenario over budget matters even if the others make up for it.
-    lead = list(whole.values()) + [row for row in alone if row.over and not (whole.get(row.metric) and whole[row.metric].over)]
+    lead = list(whole.values()) + [row for row in alone if row.stopped or row.over and not (whole.get(row.metric) and whole[row.metric].over)]
     odd = [
         row for row in alone
         if row not in lead and row.verdict in (WORSE, BETTER) and (row.metric not in whole or whole[row.metric].verdict != row.verdict)
     ]
     order = {WORSE: 1, BETTER: 2, SAME: 3, UNKNOWN: 4}
-    lead.sort(key=lambda row: (not row.over, order[row.verdict], list(METRICS).index(row.metric), -abs(row.change)))
+    lead.sort(key=lambda row: (not row.fails, not row.over, order[row.verdict], list(METRICS).index(row.metric), -abs(row.change)))
     return lead, odd
 
 
@@ -70,60 +86,67 @@ def luck(odd):
     return " (one in 200 is luck)" if any(row.about.exact is None for row in odd) else ""
 
 
-def headline(lead, failures):
-    count = lambda verdict: sum(row.verdict == verdict for row in lead)
-    over = sum(row.over for row in lead)
-    parts = [f"{count(verdict)} {verdict}" for verdict in (WORSE, BETTER, SAME, UNKNOWN) if count(verdict) or verdict in (WORSE, BETTER)]
-    broken = sum(failures[side] for side in failures)
-    unclear = noise(lead) or any(row.verdict == UNKNOWN for row in lead) or not lead
-    return ("FAIL: " if over or failures.get("candidate") else "UNCLEAR: " if unclear else "OK: ") + (f"{broken} runs FAILED; " if broken else "") + (f"{over} over budget; " if over else "") + ", ".join(parts)
+def headline(found, failures):
+    (users, _), (causes, _) = split(found, True), split(found, False)
+    parts = [f"{sum(failures.values())} runs FAILED"] if any(failures.values()) else []
+    if stopped := sum(row.stopped for row in users + causes):
+        parts.append(f"{stopped} beyond the stop")
+    if users:
+        over, count = sum(row.over for row in users), lambda verdict: sum(row.verdict == verdict for row in users)
+        counts = [f"{count(verdict)} {verdict}" for verdict in (WORSE, BETTER, SAME, UNKNOWN) if count(verdict) or verdict in (WORSE, BETTER)]
+        parts.append("for users " + ", ".join(([f"{over} over budget"] if over else []) + counts))
+    else:
+        parts.append("nothing that users notice was measured")
+    if warned := sum(row.over for row in causes):
+        parts.append(f"{warned} warning{'s' * (warned > 1)} from inside the server")
+    unclear = not users or noise(users) or any(row.verdict == UNKNOWN for row in users)
+    fails = failures.get("candidate") or any(row.fails for row in users + causes)
+    return ("FAIL: " if fails else "UNCLEAR: " if unclear else "OK: ") + "; ".join(parts)
 
 
 def failure_lines(failures, reasons):
     return [f"{failures[side]} runs of the {side} failed: {reasons[side]}" for side in ("candidate", "base") if failures.get(side)]
 
 
+GROUPS = ((True, "What users notice, which decides:"), (False, "What explains it, which only warns:"))
+
+
 def text(title, found, failures, reasons, warnings):
-    lead, odd = split(found)
-    lines = [headline(lead, failures), title, *failure_lines(failures, reasons), *warnings, *noise(found), ""]
-    told = [row for row in lead if row.over or row.verdict in (WORSE, BETTER)]
-    if told:
-        lines.append(f"{'':14}{'':42}{'before':>9} {'now':>9} {'':3} {'change':>8}   {CONFIDENCE}")
-    for row in told:
-        allowed = f"   allowed {row.allowed:.0%}" if row.over else ""
-        lines.append(
-            f"{label(row):14}{name(row):42}{digits(row.base):>9} {digits(row.candidate):>9} {row.about.unit:3} {percent(row.change):>8}   {span(row)}{allowed}".rstrip()
-        )
-    quiet = [row for row in lead if row not in told]
-    if quiet:
-        lines += [""] * bool(told) + ["Not distinguished, and at most this much worse:"]
-        lines += [f"  {name(row):40}{limit(row):>6}   {digits(row.candidate):>9} {row.about.unit:3} {span(row)}".rstrip() for row in quiet]
-    if odd:
-        lines += ["", f"In one scenario only{luck(odd)}:"]
-        lines += [f"  {row.verdict:7}{name(row):42}{percent(row.change):>8}   {span(row)}".rstrip() for row in odd]
+    lines = [headline(found, failures), title, *failure_lines(failures, reasons), *warnings, *noise(found)]
+    for decides, heading in GROUPS:
+        lead, odd = split(found, decides)
+        if not lead:
+            continue
+        lines += ["", f"{heading:62}{'before':>9} {'now':>9} {'':3} {'change':>8}   {CONFIDENCE}"]
+        for row in lead:
+            about = "   ".join(filter(None, (span(row), note(row))))
+            lines.append(f"  {label(row):18}{name(row):42}{digits(row.base):>9} {digits(row.candidate):>9} {row.about.unit:3} {percent(row.change):>8}   {about}".rstrip())
+        if odd:
+            lines.append(f"  In one scenario only{luck(odd)}:")
+        for row in odd:
+            about = "   ".join(filter(None, (span(row), note(row))))
+            lines.append(f"  {row.verdict:18}{name(row):66}{percent(row.change):>8}   {about}".rstrip())
     return "\n".join([*lines, "", NOTE])
 
 
-def markdown(title, found, failures, reasons, warnings):
-    lead, odd = split(found)
-    lines = [f"## {headline(lead, failures)}", "", title, ""]
-    lines += [f"> {line}" for line in [*failure_lines(failures, reasons), *warnings, *noise(found)]] + [""]
-    head = ["| | | Before | Now | Change | " + CONFIDENCE + " |", "| --- | --- | ---: | ---: | ---: | --- |"]
-    if lead:
-        lines += head
-    for row in lead:
-        strong = "**" if row.over or row.verdict == WORSE else ""
-        allowed = f" (allowed {row.allowed:.0%})" if row.over else ""
+def table(rows):
+    lines = ["| | | Before | Now | Change | " + CONFIDENCE + " |", "| --- | --- | ---: | ---: | ---: | --- |"]
+    for row in rows:
+        strong = "**" if row.over or row.stopped or row.verdict == WORSE else ""
+        about = "; ".join(filter(None, (span(row), note(row))))
         lines.append(
-            f"| {strong}{label(row)}{strong} | {name(row)} | {digits(row.base)} | {digits(row.candidate)} {row.about.unit} "
-            f"| {percent(row.change)} | {span(row)}{allowed} |"
+            f"| {strong}{label(row)}{strong} | {name(row)} | {digits(row.base)} | {digits(row.candidate)} {row.about.unit} | {percent(row.change)} | {about} |"
         )
-    alone = [row for row in found if row.cell]
-    if alone:
-        lines += ["", f"<details><summary>By scenario{luck(odd)}</summary>", "", *head]
-        lines += [
-            f"| {label(row)} | {name(row)} | {digits(row.base)} | {digits(row.candidate)} {row.about.unit} | {percent(row.change)} | {span(row)} |"
-            for row in alone
-        ]
-        lines += ["", "</details>"]
+    return lines
+
+
+def markdown(title, found, failures, reasons, warnings):
+    lines = [f"## {headline(found, failures)}", "", title, ""]
+    lines += [f"> {line}" for line in [*failure_lines(failures, reasons), *warnings, *noise(found)]]
+    for decides, heading in GROUPS:
+        lead, _ = split(found, decides)
+        if lead:
+            lines += ["", f"### {heading.rstrip(':')}", "", *table(lead)]
+    if alone := [row for row in found if row.cell]:
+        lines += ["", f"<details><summary>By scenario{luck(alone)}</summary>", "", *table(alone), "", "</details>"]
     return "\n".join([*lines, "", NOTE, ""])

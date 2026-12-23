@@ -2,6 +2,8 @@ use std::path::Path;
 
 use crate::{BrowserOptions, BrowserTransport};
 
+const DISABLED_FEATURES: &str = "--disable-features=";
+
 /// Builds the browser's command line. Extra arguments can override ordinary switches; those that
 /// restrict networking come last, so nothing overrides them.
 pub(super) fn build(
@@ -52,7 +54,24 @@ pub(super) fn build(
             arguments.push(switch.to_owned());
         }
     }
-    arguments.extend_from_slice(&options.extra_arguments);
+    let (disabled, others): (Vec<_>, Vec<_>) = options
+        .extra_arguments
+        .iter()
+        .partition(|argument| argument.starts_with(DISABLED_FEATURES));
+    arguments.extend(others.into_iter().cloned());
+    // Chromium takes only the last of these switches.
+    let mut disabled: Vec<_> = disabled
+        .iter()
+        .filter_map(|argument| argument.strip_prefix(DISABLED_FEATURES))
+        .collect();
+    if restrict_network {
+        // It announces a name for each address by multicast as soon as a document makes a peer connection.
+        // Without it a document could learn the address, but the policy below leaves it none to learn.
+        disabled.push("WebRtcHideLocalIpsWithMdns");
+    }
+    if !disabled.is_empty() {
+        arguments.push(format!("{DISABLED_FEATURES}{}", disabled.join(",")));
+    }
 
     if restrict_network {
         // HTTP and WebSocket traffic goes to the context's deny proxy. Close the common UDP and
@@ -121,6 +140,37 @@ mod tests {
         assert!(has(&arguments, "--no-sandbox"));
         assert!(has(&arguments, "--disable-dev-shm-usage"));
         assert_eq!(arguments.last().unwrap(), "--lang=es");
+    }
+
+    #[test]
+    fn features_disabled_by_configuration_and_by_the_engine_share_one_switch() {
+        let disabled = |extra: &[&str], restrict| {
+            let options = BrowserOptions {
+                extra_arguments: extra
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+                ..BrowserOptions::default()
+            };
+            let mut arguments = arguments(&options, restrict);
+            arguments.retain(|argument| argument.starts_with(DISABLED_FEATURES));
+            arguments
+        };
+        let extra = [
+            "--disable-features=A,B",
+            "--lang=es",
+            "--disable-features=C",
+        ];
+        assert_eq!(disabled(&extra, false), ["--disable-features=A,B,C"]);
+        assert_eq!(
+            disabled(&extra, true),
+            ["--disable-features=A,B,C,WebRtcHideLocalIpsWithMdns"]
+        );
+        assert_eq!(
+            disabled(&[], true),
+            ["--disable-features=WebRtcHideLocalIpsWithMdns"]
+        );
+        assert_eq!(disabled(&[], false), [""; 0]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use futures_util::future::join_all;
 use reports_core::TimeSpan;
 use serde_json::json;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::UnixStream,
     time::timeout,
 };
@@ -450,20 +450,55 @@ async fn a_browser_that_answers_late_is_kept() {
 }
 
 #[tokio::test]
-async fn a_browser_that_no_longer_reads_is_given_up() {
-    let peer = FakeDevTools::start().await;
-    let connection = impatient(&peer).await;
-    peer.pause_reading();
-    // It fills the socket's buffers and is never sent, so its own time never starts to run.
-    let big = connection
-        .message("Test.big")
-        .string("data", &"x".repeat(16 * 1024 * 1024))
-        .timeout(TimeSpan::from_secs(3600));
-    let error = timeout(LONG, connection.send(big))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.to_string(), "The browser stopped answering.");
+async fn a_browser_that_reads_slowly_is_kept_and_one_that_no_longer_reads_is_given_up() {
+    const MEBIBYTE: usize = 1024 * 1024;
+    for reads in [true, false] {
+        let (ours, mut browser) = UnixStream::pair().unwrap();
+        let connection = Connection::over_pipe(ours, TimeSpan::from_millis(200));
+        // It fills the socket's buffers, so its own time does not start to run before it has been read.
+        let big = connection
+            .message("Test.big")
+            .string("data", &"x".repeat(8 * MEBIBYTE))
+            .timeout(TimeSpan::from_secs(3600));
+        let started = tokio::time::Instant::now();
+        let read = async {
+            if !reads {
+                return std::future::pending().await;
+            }
+            // Eight megabytes a second: five times as long as a command may take.
+            let mut piece = vec![0; MEBIBYTE];
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(125)).await;
+                browser.read_exact(&mut piece).await.unwrap();
+            }
+            let mut rest = BufReader::new(browser);
+            rest.read_until(0, &mut Vec::new()).await.unwrap();
+            // Nobody has asked it whether it is still there.
+            assert!(
+                timeout(Duration::from_millis(50), rest.read_u8())
+                    .await
+                    .is_err()
+            );
+            rest.write_all(b"{\"id\":1,\"result\":{}}\0").await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let answer = tokio::select! {
+            answer = timeout(LONG, connection.send(big)) => answer.unwrap(),
+            () = read => unreachable!(),
+        };
+        if reads {
+            assert_eq!(answer.unwrap(), "{}");
+            assert!(connection.is_open());
+            connection.close();
+        } else {
+            assert_eq!(
+                answer.unwrap_err().to_string(),
+                "The browser stopped answering."
+            );
+            // The time for a command, and two seconds for eight megabytes.
+            assert!(started.elapsed() >= Duration::from_millis(2200));
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

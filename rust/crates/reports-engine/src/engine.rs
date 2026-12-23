@@ -42,10 +42,11 @@ impl Engine {
         let converter = Arc::new(HtmlToPdf {
             browsers: BrowserManager::new(Arc::clone(&options), tuning, Arc::clone(&metrics)),
             limiter: Limiter::new(&options.concurrency, Arc::clone(&metrics)),
-            process_memory: options.process_memory(),
+            page_memory: options.memory_limits().page,
             tracker: Arc::default(),
             metrics,
             timeout: options.conversion_timeout,
+            max_signal_wait: options.max_signal_wait,
         });
         Ok(Arc::new(Self { options, converter }))
     }
@@ -55,7 +56,9 @@ impl Engine {
     /// background.
     pub async fn start(&self) {
         // Nothing has to wait for it.
-        drop(tokio::task::spawn_blocking(delete_leftover_profiles));
+        drop(tokio::task::spawn_blocking(|| {
+            delete_leftover_profiles(&std::env::temp_dir());
+        }));
         if self.options.browser.warm_up_on_startup
             && let Err(error) = self.converter.browsers.warm_up().await
         {
@@ -74,8 +77,8 @@ impl Engine {
         self.converter.browsers.shut_down().await;
     }
 
-    /// `browser` (whether the browser can start) and `conversion_health` (how recent conversions
-    /// went), both for readiness.
+    /// `browser` (whether the browser starts and opens pages), for readiness, and `conversion_health` (how
+    /// recent conversions went), for whoever wants to know.
     pub fn health_checks(self: &Arc<Self>) -> Vec<Arc<dyn HealthCheck>> {
         vec![
             Arc::new(BrowserHealthCheck::new(

@@ -27,7 +27,6 @@ pub(crate) struct Limiter {
 struct State {
     /// The conversions running, by caller. Callers without any are not in it.
     active: HashMap<Arc<str>, usize>,
-    peak_active: usize,
     /// The callers with conversions waiting, the one to serve first in front. Each has at least one.
     queue: VecDeque<(Arc<str>, VecDeque<Waiter>)>,
     last_waiter: u64,
@@ -58,7 +57,6 @@ impl State {
 
     fn start(&mut self, caller: &Arc<str>) {
         *self.active.entry(Arc::clone(caller)).or_default() += 1;
-        self.peak_active = self.peak_active.max(self.running());
     }
 
     fn end(&mut self, caller: &str) {
@@ -210,10 +208,6 @@ impl Limiter {
     pub(crate) fn queued(&self) -> usize {
         self.lock().waiting()
     }
-
-    pub(crate) fn peak_active(&self) -> usize {
-        self.lock().peak_active
-    }
 }
 
 /// A held slot; dropping it releases it.
@@ -342,7 +336,6 @@ mod tests {
         drop(first);
         let _third = third.turn().await.unwrap();
         assert_eq!((limiter.active(), limiter.queued()), (2, 0));
-        assert_eq!(limiter.peak_active(), 2);
     }
 
     #[tokio::test]

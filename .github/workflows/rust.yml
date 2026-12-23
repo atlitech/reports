@@ -22,6 +22,7 @@ on:
       - ".github/scripts/smoke-test-*"
       - ".github/scripts/validate-kubernetes-security.sh"
       - ".github/workflows/rust.yml"
+      - "src/Atli.Reports.Client/**"
   push:
     # The second is where the Rust server is developed until it is merged.
     branches: [ "main", "t3/rust-next" ]
@@ -43,6 +44,7 @@ env:
   KUBECONFORM_VERSION: "0.8.0"
   KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
 
+# A job with a matrix has no name of its own: when it is skipped, as at night, GitHub would show the expression in it.
 jobs:
   # Everything that needs neither a compiler nor an image.
   policy:
@@ -82,7 +84,6 @@ jobs:
           done
 
   check:
-    name: Check (${{ matrix.arch }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -150,7 +151,6 @@ jobs:
           key: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
 
   image:
-    name: Image (${{ matrix.arch }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -195,7 +195,6 @@ jobs:
           retention-days: 1
 
   conformance:
-    name: Conformance (${{ matrix.machine.arch }}, ${{ matrix.transport }})
     needs: image
     runs-on: ${{ matrix.machine.runner }}
     timeout-minutes: 15
@@ -220,6 +219,25 @@ jobs:
         run: >
           python3 rust/conformance/run.py --server rust --image reports-server-rust:ci
           -e "ReportsEngine__Browser__Transport=$TRANSPORT"
+
+  # The library that .NET applications use, from this repository's sources.
+  dotnet-client:
+    name: .NET client
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *userns
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-image-amd64
+      - *load
+      - name: Convert, fail, and retry through Atli.Reports.Client
+        run: rust/conformance-dotnet-client/run.sh reports-server-rust:ci
 
   kubernetes:
     name: Kubernetes

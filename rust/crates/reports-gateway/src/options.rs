@@ -1,4 +1,4 @@
-use std::{collections::HashSet, str::FromStr, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 
 use reports_core::{
     TimeSpan,
@@ -47,7 +47,9 @@ impl ServerMode {
         match config.get("ReportsServer:Mode") {
             None | Some("" | "Integrated") => Ok(Self::Integrated),
             Some("Gateway") => Ok(Self::Gateway),
-            Some(_) => invalid("ReportsServer:Mode must be Integrated (the default) or Gateway."),
+            Some(other) => invalid(format!(
+                "ReportsServer:Mode must be Integrated (the default) or Gateway. It is '{other}'."
+            )),
         }
     }
 }
@@ -118,10 +120,6 @@ impl<'a> Section<'a> {
             .to_owned()
     }
 
-    fn value<T: FromStr>(&self, name: &str, default: T) -> Result<T, ConfigError> {
-        self.config.parse_or(&self.key(name), default)
-    }
-
     fn child(&self, name: &str) -> Self {
         Section {
             config: self.config,
@@ -150,12 +148,24 @@ impl<'a> Section<'a> {
         (min, max): (i64, i64),
         range: &str,
     ) -> Result<i64, GatewayError> {
-        let value = self.value(name, default)?;
-        if (min..=max).contains(&value) {
-            Ok(value)
-        } else {
-            invalid(format!("{} must be between {range}.", self.key(name)))
-        }
+        let key = self.key(name);
+        let rule = format!("{key} must be between {range}.");
+        Ok(self
+            .config
+            .number(&key, default, |value| (min..=max).contains(&value), &rule)?)
+    }
+
+    fn time(
+        &self,
+        name: &str,
+        default: i64,
+        allowed: impl FnOnce(TimeSpan) -> bool,
+        rule: &str,
+    ) -> Result<TimeSpan, ConfigError> {
+        let key = self.key(name);
+        let rule = format!("{key} must be {rule}.");
+        self.config
+            .time(&key, TimeSpan::from_secs(default), allowed, &rule)
     }
 
     fn count(&self, name: &str, default: i64, max: i64) -> Result<u32, GatewayError> {
@@ -199,12 +209,12 @@ impl GatewayOptions {
             &records,
             allow_http_renderers,
         )?;
-        let renderer_timeout = section.value("RendererTimeout", TimeSpan::from_secs(90))?;
-        if renderer_timeout <= TimeSpan::ZERO || renderer_timeout > TimeSpan::from_secs(86_400) {
-            return invalid(
-                "ReportsServer:Gateway:RendererTimeout must be positive and at most 24 hours.",
-            );
-        }
+        let renderer_timeout = section.time(
+            "RendererTimeout",
+            90,
+            |time| time > TimeSpan::ZERO && time <= TimeSpan::from_secs(86_400),
+            "positive and at most 24 hours",
+        )?;
         let max_pdf_bytes = section.between(
             "MaxPdfBytes",
             256 << 20,
@@ -387,12 +397,12 @@ impl RecordsOptions {
             }
             RecordsStore::External(options)
         };
-        let cache_duration = section.value("CacheDuration", TimeSpan::from_secs(30))?;
-        if cache_duration < TimeSpan::ZERO || cache_duration > TimeSpan::from_secs(3600) {
-            return invalid(
-                "ReportsServer:Gateway:Records:CacheDuration must be between zero and one hour.",
-            );
-        }
+        let cache_duration = section.time(
+            "CacheDuration",
+            30,
+            |time| time >= TimeSpan::ZERO && time <= TimeSpan::from_secs(3600),
+            "between zero and one hour",
+        )?;
         Ok(Self {
             store,
             cache_duration,
@@ -448,9 +458,10 @@ fn read_renderers(
         let max_concurrent_requests = entry
             .config
             .parse::<i32>(&entry.key("MaxConcurrentRequests"))?;
-        if max_concurrent_requests.is_some_and(|requests| requests < 1) {
+        if let Some(requests) = max_concurrent_requests.filter(|requests| *requests < 1) {
             return invalid(format!(
-                "The renderer MaxConcurrentRequests for tenant '{tenant_id}' must be at least 1."
+                "The renderer MaxConcurrentRequests for tenant '{tenant_id}' must be at least 1. {} is '{requests}'.",
+                entry.key("MaxConcurrentRequests")
             ));
         }
         records.push(Arc::new(RendererRecord {
@@ -483,18 +494,18 @@ impl ProvisioningOptions {
         let on_demand = match section.config.get(&section.key("Mode")) {
             None | Some("None") => false,
             Some("OnDemand") => true,
-            Some(_) => {
-                return invalid(
-                    "ReportsServer:Gateway:Provisioning:Mode must be None (the default) or OnDemand.",
-                );
+            Some(other) => {
+                return invalid(format!(
+                    "ReportsServer:Gateway:Provisioning:Mode must be None (the default) or OnDemand. It is '{other}'."
+                ));
             }
         };
-        let timeout = section.value("Timeout", TimeSpan::from_secs(60))?;
-        if timeout <= TimeSpan::ZERO || timeout > TimeSpan::from_secs(600) {
-            return invalid(
-                "ReportsServer:Gateway:Provisioning:Timeout must be positive and at most 10 minutes.",
-            );
-        }
+        let timeout = section.time(
+            "Timeout",
+            60,
+            |time| time > TimeSpan::ZERO && time <= TimeSpan::from_secs(600),
+            "positive and at most 10 minutes",
+        )?;
         let max_concurrent_deletes_per_caller =
             section.count("MaxConcurrentDeletesPerCaller", 2, 100)?;
         if !on_demand {

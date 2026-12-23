@@ -136,7 +136,7 @@ pub(crate) fn endpoints(config: &Config) -> Result<Vec<Endpoint>, StartupError> 
                     "The endpoint {name} is missing the required 'Url' parameter."
                 ))
             })?;
-        endpoints.push(parse_url(url)?);
+        endpoints.push(parse_url(&key, url)?);
     }
     let list = |key: &str| {
         let value = config.get(key).unwrap_or_default();
@@ -149,14 +149,14 @@ pub(crate) fn endpoints(config: &Config) -> Result<Vec<Endpoint>, StartupError> 
     };
     if endpoints.is_empty() {
         for url in list("urls") {
-            endpoints.push(parse_url(&url)?);
+            endpoints.push(parse_url("urls", &url)?);
         }
     }
     if endpoints.is_empty() {
         for port in list("http_ports") {
             let port = port
                 .parse()
-                .map_err(|_| StartupError::invalid(format!("Invalid url: 'http://*:{port}'")))?;
+                .map_err(|_| StartupError::invalid(format!("Invalid port: '{port}' at 'HTTP_PORTS'. Expected port numbers, separated by semicolons.")))?;
             endpoints.push(Endpoint::Any(port));
         }
     }
@@ -166,12 +166,16 @@ pub(crate) fn endpoints(config: &Config) -> Result<Vec<Endpoint>, StartupError> 
     Ok(endpoints)
 }
 
-fn parse_url(url: &str) -> Result<Endpoint, StartupError> {
-    let invalid = || StartupError::invalid(format!("Invalid url: '{url}'"));
+fn parse_url(key: &str, url: &str) -> Result<Endpoint, StartupError> {
+    let invalid = || {
+        StartupError::invalid(format!(
+            "Invalid url: '{url}' at '{key}'. Expected http://<host>:<port>, such as http://*:8080."
+        ))
+    };
     let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
     if scheme.eq_ignore_ascii_case("https") {
         return Err(StartupError::invalid(format!(
-            "The server does not serve HTTPS itself: '{url}'. Use http, and end TLS in front of it."
+            "The server does not serve HTTPS itself: '{url}' at '{key}'. Use http, and end TLS in front of it."
         )));
     }
     if !scheme.eq_ignore_ascii_case("http") {
@@ -226,57 +230,70 @@ pub(crate) struct DataRate {
 impl HttpLimits {
     pub(crate) fn from_config(config: &Config) -> Result<Self, StartupError> {
         let key = |name: &str| format!("Kestrel:Limits:{name}");
-        let size = |name: &str, default: usize| {
-            let value = config.parse_or(&key(name), default)?;
-            if value == 0 {
-                Err(not_positive())
-            } else {
-                Ok(value)
-            }
-        };
-        let timeout = |name: &str, default: i64| {
-            let value = config.parse_or(&key(name), TimeSpan::from_secs(default))?;
-            if value <= TimeSpan::ZERO && !value.is_infinite() {
-                return Err(StartupError::invalid(
-                    "Value must be a positive TimeSpan. (Parameter 'value')",
-                ));
-            }
-            Ok::<_, StartupError>(value.limit().unwrap_or(FOREVER))
+        let at_least = |name: &str, default: usize, least: usize, unit: &str| {
+            let key = key(name);
+            let rule = format!("{key} must be at least {least}{unit}.");
+            config.number(&key, default, |value| value >= least, &rule)
         };
         // An empty value is a .NET null: no limit.
-        let max_request_body_size = match config.get(&key("MaxRequestBodySize")) {
-            None => Some(30_000_000),
-            Some(_) => config.parse(&key("MaxRequestBodySize"))?,
+        let or_none = |name: &str, default: u64, unit: &str| {
+            let key = key(name);
+            if config.get(&key) == Some("") {
+                return Ok(None);
+            }
+            let rule = format!("{key} must be at least 1{unit}, or empty for no limit.");
+            config
+                .number(&key, default, |value| value > 0, &rule)
+                .map(Some)
         };
-        let max_concurrent_connections = match config.get(&key("MaxConcurrentConnections")) {
-            None => Some(1000),
-            Some(_) => config.parse(&key("MaxConcurrentConnections"))?,
+        let timeout = |name: &str, default: i64| {
+            let key = key(name);
+            let rule = format!(
+                "{key} must be more than zero and at most one day, or -00:00:00.001 for no limit."
+            );
+            let allowed = |time: TimeSpan| up_to_a_day(time) || time.is_infinite();
+            let time = config.time(&key, TimeSpan::from_secs(default), allowed, &rule)?;
+            Ok::<_, ConfigError>(time.limit().unwrap_or(FOREVER))
         };
-        if max_concurrent_connections == Some(0) {
-            return Err(not_positive());
-        }
         let data_rate = |name: &str| {
             let rate = key(name);
             if config.get(&rate) == Some("") {
                 return Ok(None);
             }
-            let bytes_per_second = config.parse_or(&format!("{rate}:BytesPerSecond"), 240.0)?;
-            let grace: TimeSpan =
-                config.parse_or(&format!("{rate}:GracePeriod"), TimeSpan::from_secs(5))?;
-            if bytes_per_second <= 0.0 || grace <= TimeSpan::from_secs(1) {
-                return Err(not_positive());
-            }
-            Ok(Some(DataRate {
+            let (bytes, grace) = (
+                format!("{rate}:BytesPerSecond"),
+                format!("{rate}:GracePeriod"),
+            );
+            let bytes_per_second = config.number(
+                &bytes,
+                240.0,
+                |rate: f64| rate > 0.0,
+                &format!("{bytes} must be more than 0. For no minimum, leave {rate} empty."),
+            )?;
+            let grace_period = config.time(
+                &grace,
+                TimeSpan::from_secs(5),
+                |time| time > TimeSpan::from_secs(1) && up_to_a_day(time),
+                &format!("{grace} must be more than one second and at most one day."),
+            )?;
+            Ok::<_, ConfigError>(Some(DataRate {
                 bytes_per_second,
-                grace_period: grace.limit().unwrap_or(FOREVER),
+                grace_period: grace_period.limit().unwrap_or(FOREVER),
             }))
         };
         Ok(Self {
-            max_request_body_size,
-            max_request_line_size: size("MaxRequestLineSize", 8 * 1024)?,
-            max_request_headers_total_size: size("MaxRequestHeadersTotalSize", 32 * 1024)?,
-            max_request_header_count: size("MaxRequestHeaderCount", 100)?,
-            max_concurrent_connections,
+            max_request_body_size: or_none("MaxRequestBodySize", 30_000_000, " byte")?,
+            // Less than this would refuse every request, health probes included.
+            max_request_line_size: at_least("MaxRequestLineSize", 8 * 1024, 256, " bytes")?,
+            max_request_headers_total_size: at_least(
+                "MaxRequestHeadersTotalSize",
+                32 * 1024,
+                1024,
+                " bytes",
+            )?,
+            max_request_header_count: at_least("MaxRequestHeaderCount", 100, 1, "")?,
+            max_concurrent_connections: or_none("MaxConcurrentConnections", 1000, "")?
+                .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)),
             max_connection_age: timeout("MaxConnectionAge", 30)?,
             keep_alive_timeout: timeout("KeepAliveTimeout", 130)?,
             request_headers_timeout: timeout("RequestHeadersTimeout", 30)?,
@@ -289,30 +306,30 @@ impl HttpLimits {
 /// Longer than any process runs, and still safe to add to an `Instant`.
 pub(crate) const FOREVER: Duration = Duration::from_hours(24 * 365 * 10);
 
-fn not_positive() -> StartupError {
-    StartupError::invalid("Value must be a positive number. (Parameter 'value')")
+fn up_to_a_day(time: TimeSpan) -> bool {
+    time > TimeSpan::ZERO && time <= TimeSpan::from_secs(86_400)
 }
 
-/// How long shutdown may take, draining included.
+/// How long the requests in flight may take to finish, once the server has stopped accepting. The drain
+/// delay comes before it, and the exporters' last words after it.
 pub(crate) fn shutdown_timeout(config: &Config) -> Result<Duration, StartupError> {
-    let timeout: TimeSpan =
-        config.parse_or("HostOptions:ShutdownTimeout", TimeSpan::from_secs(80))?;
-    if timeout <= TimeSpan::ZERO || timeout > TimeSpan::from_secs(86_400) {
-        return Err(StartupError::invalid(
-            "HostOptions:ShutdownTimeout must be positive and at most one day.",
-        ));
-    }
+    let timeout = config.time(
+        "HostOptions:ShutdownTimeout",
+        TimeSpan::from_secs(80),
+        up_to_a_day,
+        "HostOptions:ShutdownTimeout must be positive and at most one day.",
+    )?;
     Ok(timeout.limit().unwrap_or(FOREVER))
 }
 
-/// How long the server keeps accepting once it was told to stop, before that budget starts.
+/// How long the server keeps accepting once it was told to stop.
 pub(crate) fn drain_delay(config: &Config) -> Result<Duration, StartupError> {
-    let delay: TimeSpan = config.parse_or("HostOptions:DrainDelay", TimeSpan::ZERO)?;
-    if delay < TimeSpan::ZERO || delay > TimeSpan::from_secs(86_400) {
-        return Err(StartupError::invalid(
-            "HostOptions:DrainDelay must be between zero and one day.",
-        ));
-    }
+    let delay = config.time(
+        "HostOptions:DrainDelay",
+        TimeSpan::ZERO,
+        |time| time == TimeSpan::ZERO || up_to_a_day(time),
+        "HostOptions:DrainDelay must be between zero and one day.",
+    )?;
     Ok(delay.limit().unwrap_or_default())
 }
 
@@ -448,7 +465,13 @@ mod tests {
         );
         assert_eq!(
             of(&["--urls=foo"]).unwrap_err().to_string(),
-            "Invalid url: 'foo'"
+            "Invalid url: 'foo' at 'urls'. Expected http://<host>:<port>, such as http://*:8080."
+        );
+        assert!(
+            of(&["--http_ports=8080;x"])
+                .unwrap_err()
+                .to_string()
+                .contains("'x' at 'HTTP_PORTS'")
         );
         assert!(of(&["--urls=https://a"]).is_err());
     }
@@ -474,14 +497,78 @@ mod tests {
         assert_eq!(changed.keep_alive_timeout, Duration::from_secs(10));
         assert_eq!(changed.max_concurrent_connections, None);
         assert_eq!(changed.max_connection_age, FOREVER);
-        for bad in [
-            "--Kestrel:Limits:MaxRequestBodySize=x",
-            "--Kestrel:Limits:MaxRequestHeadersTotalSize=0",
-            "--Kestrel:Limits:KeepAliveTimeout=00:00:00",
-            "--Kestrel:Limits:MaxConcurrentConnections=0",
-            "--Kestrel:Limits:MaxConnectionAge=-00:00:01",
+    }
+
+    /// An operator who gets a setting wrong reads which one, what it is, and what it may be.
+    #[test]
+    fn a_limit_that_cannot_work_is_named_with_what_is_allowed() {
+        const TIME: &str =
+            "must be more than zero and at most one day, or -00:00:00.001 for no limit.";
+        const DAYS: &str = "which is a number of days. Write hours:minutes:seconds";
+        for (name, value, message) in [
+            ("MaxConnectionAge", "0", TIME),
+            ("MaxConnectionAge", "00:00:00", TIME),
+            ("MaxConnectionAge", "-00:00:01", TIME),
+            ("MaxConnectionAge", "30", DAYS),
+            ("MaxConnectionAge", "30s", "Expected hours:minutes:seconds"),
+            ("KeepAliveTimeout", "00:00:00", TIME),
+            ("KeepAliveTimeout", "130", DAYS),
+            ("RequestHeadersTimeout", "-1", DAYS),
+            (
+                "MaxConcurrentConnections",
+                "0",
+                "must be at least 1, or empty for no limit.",
+            ),
+            (
+                "MaxConcurrentConnections",
+                "-1",
+                "Expected a whole number without a sign",
+            ),
+            (
+                "MaxRequestBodySize",
+                "0",
+                "must be at least 1 byte, or empty for no limit.",
+            ),
+            (
+                "MaxRequestBodySize",
+                "10MB",
+                "Expected a whole number without a sign or unit",
+            ),
+            ("MaxRequestLineSize", "8", "must be at least 256 bytes."),
+            (
+                "MaxRequestHeadersTotalSize",
+                "32",
+                "must be at least 1024 bytes.",
+            ),
+            ("MaxRequestHeaderCount", "0", "must be at least 1."),
+            (
+                "MinRequestBodyDataRate:BytesPerSecond",
+                "0",
+                "must be more than 0. For no minimum, leave Kestrel:Limits:MinRequestBodyDataRate empty.",
+            ),
+            (
+                "MinResponseDataRate:BytesPerSecond",
+                "NaN",
+                "must be more than 0.",
+            ),
+            (
+                "MinResponseDataRate:GracePeriod",
+                "00:00:01",
+                "must be more than one second and at most one day.",
+            ),
+            ("MinResponseDataRate:GracePeriod", "5", DAYS),
         ] {
-            assert!(limits(&[bad]).is_err(), "{bad}");
+            let setting = format!("--Kestrel:Limits:{name}={value}");
+            let error = HttpLimits::from_config(&config(&[&setting]))
+                .unwrap_err()
+                .to_string();
+            for part in [
+                &format!("Kestrel:Limits:{name}"),
+                &format!("'{value}'"),
+                message,
+            ] {
+                assert!(error.contains(part), "{setting}: {error}");
+            }
         }
     }
 
@@ -497,8 +584,17 @@ mod tests {
             Duration::from_secs(80)
         );
         assert_eq!(of("00:00:05").unwrap(), Duration::from_secs(5));
-        for bad in ["00:00:00", "-00:00:01", "1.00:00:01", "x"] {
-            assert!(of(bad).is_err(), "{bad}");
+        for bad in [
+            "00:00:00",
+            "-00:00:01",
+            "-00:00:00.001",
+            "1.00:00:01",
+            "80",
+            "x",
+        ] {
+            let error = of(bad).unwrap_err().to_string();
+            let named = error.contains("HostOptions:ShutdownTimeout");
+            assert!(named && error.contains(&format!("'{bad}'")), "{error}");
         }
     }
 
@@ -508,8 +604,10 @@ mod tests {
             |value: &str| drain_delay(&config(&[&format!("--HostOptions:DrainDelay={value}")]));
         assert_eq!(drain_delay(&config(&[])).unwrap(), Duration::ZERO);
         assert_eq!(of("00:00:05").unwrap(), Duration::from_secs(5));
-        for bad in ["-00:00:00.001", "1.00:00:01", "5s"] {
-            assert!(of(bad).is_err(), "{bad}");
+        for bad in ["-00:00:00.001", "1.00:00:01", "5", "5s"] {
+            let error = of(bad).unwrap_err().to_string();
+            let named = error.contains("HostOptions:DrainDelay");
+            assert!(named && error.contains(&format!("'{bad}'")), "{error}");
         }
     }
 

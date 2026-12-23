@@ -62,6 +62,9 @@ fn signal(name: &str, timeout: TimeSpan) -> PdfOptions {
 
 const MINUTE: TimeSpan = TimeSpan::from_secs(60);
 
+const NONE_YET: &str = "No conversions yet.";
+const ONE_FAILED: &str = "0/1 succeeded (0 %) — 1 consecutive failure(s)";
+
 #[tokio::test]
 async fn invalid_requests_open_no_page() {
     let setup = Setup::new(|_| {}).await;
@@ -88,7 +91,7 @@ async fn invalid_requests_open_no_page() {
         assert_eq!(error.message, message);
     }
     assert_eq!(setup.engine.browsers().launches(), 0);
-    assert_eq!(setup.engine.tracker().health().total, 0);
+    assert_eq!(setup.engine.conversions(), NONE_YET);
 }
 
 #[tokio::test]
@@ -123,7 +126,7 @@ async fn a_page_loads_before_it_prints() {
             "IO.close"
         ]
     );
-    assert_eq!(setup.engine.tracker().health().successes, 1);
+    assert_eq!(setup.engine.conversions(), "1/1 succeeded (100 %)");
     setup.assert_clean().await;
 }
 
@@ -169,7 +172,7 @@ async fn the_signal_is_enabled_before_the_content_is_set() {
     assert_eq!(steps[4].params["runImmediately"], true);
     // What moves is taken to its end, but nothing is drawn or loaded that the document did not wait for.
     let settle = steps[6].params["expression"].as_str().unwrap();
-    assert!(settle.ends_with("(0, false)"), "{settle}");
+    assert!(settle.contains("(0, false)\n"), "{settle}");
     setup.assert_clean().await;
 }
 
@@ -185,7 +188,26 @@ async fn a_signal_that_never_comes_is_a_signal_timeout() {
         error.message,
         "Timed out waiting for signal 'pdfReady' after 0.2s"
     );
-    assert_eq!(setup.engine.tracker().health().document_failures, 1);
+    assert_eq!(setup.engine.conversions(), ONE_FAILED);
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn nobody_waits_longer_for_a_signal_than_the_engine_allows() {
+    let setup = Setup::new(|options| options.max_signal_wait = TimeSpan::from_millis(200)).await;
+    for (asked, message) in [
+        (MINUTE, "0.2s, the longest this server waits"),
+        (TimeSpan::INFINITE, "0.2s, the longest this server waits"),
+        (TimeSpan::from_millis(200), "0.2s"),
+        (TimeSpan::from_millis(100), "0.1s"),
+    ] {
+        let error = setup.convert(signal("ready", asked)).await.unwrap_err();
+        assert_eq!(error.kind, Kind::SignalTimeout);
+        assert_eq!(
+            error.message,
+            format!("Timed out waiting for signal 'ready' after {message}")
+        );
+    }
     setup.assert_clean().await;
 }
 
@@ -248,14 +270,12 @@ async fn failures_have_the_kind_and_message_clients_know() {
         setup.browser.on(method, move |_| answer.clone());
         let error = setup.convert(PdfOptions::default()).await.unwrap_err();
         assert_eq!((error.kind, error.message.as_str()), (kind, message));
-        // Only the browser's failures count, and the caller's mistakes do not even show.
-        let health = setup.engine.tracker().health();
-        let of_browser = usize::from(kind == Kind::BrowserUnavailable);
-        let of_document = usize::from(kind != Kind::InvalidRequest) - of_browser;
-        assert_eq!(
-            (health.total, health.document_failures),
-            (of_browser, of_document)
-        );
+        let shown = if kind == Kind::InvalidRequest {
+            NONE_YET
+        } else {
+            ONE_FAILED
+        };
+        assert_eq!(setup.engine.conversions(), shown);
         if method == "Runtime.evaluate" {
             assert_eq!(
                 setup.browser.count(method),
@@ -397,7 +417,7 @@ async fn a_document_that_does_not_finish_loading_is_a_timeout() {
         error.message,
         "Failed waiting for the page: The document did not finish loading within 0.3s."
     );
-    assert_eq!(setup.engine.tracker().health().document_failures, 1);
+    assert_eq!(setup.engine.conversions(), ONE_FAILED);
     setup.browser.release("Page.setDocumentContent");
     setup.assert_clean().await;
 }
@@ -450,7 +470,7 @@ async fn whatever_an_animation_starts_when_it_ends_is_ended_too_but_not_for_ever
         // The last one is asked after printing.
         assert_eq!(scripts.len(), asked + 1);
         for script in &scripts[..asked] {
-            assert!(script.ends_with("(2, true)"), "{script}");
+            assert!(script.contains("(2, true)\n"), "{script}");
         }
         setup.browser.release("Runtime.evaluate");
         setup.assert_clean().await;
@@ -553,7 +573,7 @@ async fn a_lost_connection_fails_the_conversion_and_the_next_one_gets_a_new_brow
     setup.browser.release("Page.printToPDF");
     assert_eq!(setup.convert(PdfOptions::default()).await.unwrap(), PDF);
     assert_eq!(setup.engine.browsers().launches(), 2);
-    assert!(setup.engine.is_idle());
+    eventually("everything is released", || setup.engine.is_idle()).await;
     setup.engine.shutdown().await;
 }
 
@@ -651,8 +671,7 @@ async fn a_full_queue_is_busy_and_does_not_count_as_a_failure() {
         second.message,
         "The engine is busy: 1 conversions are running and 0 are waiting, the most allowed."
     );
-    let health = setup.engine.tracker().health();
-    assert_eq!((health.total, health.successes), (1, 1));
+    assert_eq!(setup.engine.conversions(), "1/1 succeeded (100 %)");
     setup.assert_clean().await;
 }
 
@@ -677,7 +696,10 @@ async fn the_conversion_timeout_covers_printing_and_the_wait_for_a_turn() {
             "The conversion did not finish within the conversion timeout of 2s."
         );
     }
-    assert_eq!(setup.engine.tracker().health().document_failures, 2);
+    assert_eq!(
+        setup.engine.conversions(),
+        "0/2 succeeded (0 %) — 2 consecutive failure(s)"
+    );
     // The stage shows as cancelled, and .NET logs nothing for it either.
     let print = telemetry.span("atli.reports.pdf.print");
     assert_eq!(
@@ -772,7 +794,7 @@ async fn a_conversion_can_end_early_at_every_step_without_leaving_anything_behin
                     let error = result.unwrap_err();
                     assert_eq!(error.kind, Kind::Canceled, "{end:?} at {step}");
                     assert_eq!(error.message, "The conversion was canceled.");
-                    assert_eq!(setup.engine.tracker().health().total, 0);
+                    assert_eq!(setup.engine.conversions(), NONE_YET);
                 }
             }
             if step == "IO.read" {
@@ -978,7 +1000,7 @@ async fn a_restricted_page_gets_a_proxy_and_judges_every_request() {
         error.message,
         "The document requested an external resource or navigation denied by the rendering network policy."
     );
-    assert_eq!(setup.engine.tracker().health().total, 0);
+    assert_eq!(setup.engine.conversions(), NONE_YET);
     setup.browser.release("Runtime.evaluate");
     setup.assert_clean().await;
 }
@@ -1110,11 +1132,15 @@ async fn only_a_static_document_without_networking_goes_without_frames_and_netwo
 #[tokio::test]
 async fn a_script_in_a_document_taken_for_static_fails_the_conversion() {
     for (event, url, fails) in [
-        ("Debugger.scriptParsed", "", false),
-        ("Debugger.scriptParsed", "about:blank", true),
+        // The engine's own, by the name it gave it.
+        ("Debugger.scriptParsed", None, false),
+        // A `javascript:` URL has no name.
+        ("Debugger.scriptParsed", Some(""), true),
+        ("Debugger.scriptParsed", Some("about:blank"), true),
+        ("Debugger.scriptParsed", Some("reports-engine-0"), true),
         (
             "Debugger.scriptFailedToParse",
-            "data:text/javascript,(",
+            Some("data:text/javascript,("),
             true,
         ),
     ] {
@@ -1126,6 +1152,9 @@ async fn a_script_in_a_document_taken_for_static_fails_the_conversion() {
                 .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
         let conversion = tokio::spawn(conversion);
         let evaluate = setup.browser.received("Runtime.evaluate").await;
+        let script = evaluate.params["expression"].as_str().unwrap();
+        let (_, own_name) = script.rsplit_once("\n//# sourceURL=").unwrap();
+        let url = url.unwrap_or(own_name);
         setup.browser.emit(&json!({
             "method": event, "params": {"scriptId": "3", "url": url}, "sessionId": evaluate.session
         }));
@@ -1207,6 +1236,10 @@ async fn a_page_that_crashes_while_printing_says_so_and_names_its_memory_limit()
              It may have needed more than the 400 MiB of memory a document can have.",
         ),
     ] {
+        if limit.is_some() && !cfg!(target_os = "linux") {
+            // No other system limits it.
+            continue;
+        }
         let setup =
             Setup::new(|options| options.browser.max_process_memory = limit.or(Some(0))).await;
         setup.browser.on("Page.printToPDF", |_| Answer::Hold);
@@ -1288,7 +1321,7 @@ async fn a_browser_that_hangs_is_replaced() {
                 error.message,
                 "PDF generation failed: The browser stopped answering."
             );
-            assert_eq!(setup.engine.tracker().health().consecutive_failures, 1);
+            assert_eq!(setup.engine.conversions(), ONE_FAILED);
         } else {
             assert_eq!(result.unwrap(), PDF);
         }
@@ -1314,7 +1347,7 @@ async fn failures_of_documents_leave_the_engine_ready() {
     assert_eq!(health.status, reports_core::HealthStatus::Healthy);
     assert_eq!(
         health.description,
-        "No conversions yet. — 10 document failure(s)"
+        "0/10 succeeded (0 %) — 10 consecutive failure(s)"
     );
     assert_eq!(setup.engine.browsers().launches(), 1);
     setup.engine.shutdown().await;

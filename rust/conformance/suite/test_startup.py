@@ -2,7 +2,7 @@
 
 import concurrent.futures
 
-from .case import CONVERT, Case, api_keys
+from .case import CONVERT, Case, api_keys, only
 from .server import StartAttempts
 
 AUTH = "ReportsServer__Authentication__"
@@ -96,6 +96,15 @@ class ServerSettingsTests(StartupCase):
             "an origin with a wildcard": ({network + "Mode": "AllowList", network + "AllowedOrigins__0": "https://*.a.test"},
                                           [origins]),
             "no bytes": ({network + "MaxResponseBytes": 0}, ["Network request and response byte limits must be positive."]),
+        })
+
+    @only("rust", because="The .NET server does not have these settings.")
+    def test_settings_of_the_rust_engine_must_be_valid(self):
+        memory = "Browser:MaxProcessMemory is in bytes and must be 0 (unlimited) or at least 268435456 (256 MiB)."
+        self.assert_refused({
+            "megabytes": ({"ReportsEngine__Browser__MaxProcessMemory": 512}, [memory]),
+            "negative memory": ({"ReportsEngine__Browser__MaxProcessMemory": -1}, [memory]),
+            "no wait": ({"ReportsEngine__MaxSignalWait": "00:00:00"}, ["MaxSignalWait must be greater than zero, or infinite"]),
         })
 
 

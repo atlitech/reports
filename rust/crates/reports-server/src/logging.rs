@@ -43,7 +43,7 @@ impl Levels {
                 };
                 let level = parse_level(value).ok_or_else(|| {
                     StartupError::invalid(format!(
-                        "Configuration value '{value}' for '{key}' is not supported."
+                        "Configuration value '{value}' for '{key}' is not supported. Use Trace, Debug, Information, Warning, Error, Critical, or None."
                     ))
                 })?;
                 let prefix = if category.eq_ignore_ascii_case("Default") {

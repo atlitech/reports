@@ -1,9 +1,11 @@
 //! Layered configuration with .NET's rules: case-insensitive `Section:Key` paths from a JSON file,
 //! environment variables (`Section__Key`), and `--Section:Key=value` arguments, last one wins.
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{any::type_name, collections::BTreeMap, str::FromStr};
 
 use serde_json::Value;
+
+use crate::TimeSpan;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -11,6 +13,12 @@ pub enum ConfigError {
     File(String),
     #[error("Failed to convert configuration value '{value}' at '{key}'.")]
     Value { key: String, value: String },
+    #[error("Failed to convert configuration value '{value}' at '{key}'. Expected {expected}.")]
+    Unreadable {
+        key: String,
+        value: String,
+        expected: &'static str,
+    },
     /// Validation failures, one line each.
     #[error("{}", .0.join("; "))]
     Invalid(Vec<String>),
@@ -136,9 +144,10 @@ impl Config {
                 .trim()
                 .parse()
                 .map(Some)
-                .map_err(|_| ConfigError::Value {
+                .map_err(|_| ConfigError::Unreadable {
                     key: key.to_owned(),
                     value: value.to_owned(),
+                    expected: expected(type_name::<T>()),
                 }),
         }
     }
@@ -147,24 +156,81 @@ impl Config {
         Ok(self.parse(key)?.unwrap_or(default))
     }
 
+    /// The time at `key`, which must be one that is `allowed`; `rule` is the sentence that says so.
+    pub fn time(
+        &self,
+        key: &str,
+        default: TimeSpan,
+        allowed: impl FnOnce(TimeSpan) -> bool,
+        rule: &str,
+    ) -> Result<TimeSpan, ConfigError> {
+        let time = self.parse_or(key, default)?;
+        if allowed(time) {
+            return Ok(time);
+        }
+        let value = self.get(key).unwrap_or_default();
+        let unit = if value.contains(':') {
+            ""
+        } else {
+            ", which is a number of days. Write hours:minutes:seconds, such as 00:00:30"
+        };
+        Err(self.refuse(key, rule, unit))
+    }
+
+    /// The number at `key`, likewise.
+    pub fn number<T: FromStr + Copy>(
+        &self,
+        key: &str,
+        default: T,
+        allowed: impl FnOnce(T) -> bool,
+        rule: &str,
+    ) -> Result<T, ConfigError> {
+        let number = self.parse_or(key, default)?;
+        if allowed(number) {
+            Ok(number)
+        } else {
+            Err(self.refuse(key, rule, ""))
+        }
+    }
+
+    /// The error for a value that can be read but not used: the rule it breaks, its key, and the value.
+    fn refuse(&self, key: &str, rule: &str, note: &str) -> ConfigError {
+        let subject = if rule.contains(key) { "It" } else { key };
+        let value = self.get(key).unwrap_or_default();
+        ConfigError::Invalid(vec![format!("{rule} {subject} is '{value}'{note}.")])
+    }
+
     /// A Boolean in any letter case.
     pub fn flag(&self, key: &str, default: bool) -> Result<bool, ConfigError> {
         match self.get(key).map(str::trim) {
             None | Some("") => Ok(default),
             Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
             Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-            Some(value) => Err(ConfigError::Value {
+            Some(value) => Err(ConfigError::Unreadable {
                 key: key.to_owned(),
                 value: value.to_owned(),
+                expected: "true or false",
             }),
         }
+    }
+}
+
+/// What a setting of the Rust type with this name looks like.
+fn expected(name: &str) -> &'static str {
+    if name == type_name::<TimeSpan>() {
+        "hours:minutes:seconds, such as 00:00:30"
+    } else if name.starts_with('f') {
+        "a number without a unit"
+    } else if name.starts_with('u') {
+        "a whole number without a sign or unit, and not too large"
+    } else {
+        "a whole number without a unit, and not too large"
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TimeSpan;
 
     #[test]
     fn later_sources_win_whatever_the_case() {
@@ -201,10 +267,57 @@ mod tests {
     fn a_bad_value_names_its_key() {
         let mut config = Config::default();
         config.set("A:B", "nope");
-        let error = config.parse::<u32>("A:B").unwrap_err();
+        let start = "Failed to convert configuration value 'nope' at 'A:B'. Expected ";
+        for (error, expected) in [
+            (
+                config.parse::<u32>("A:B").map(drop),
+                "a whole number without a sign or unit, and not too large.",
+            ),
+            (
+                config.parse::<i64>("A:B").map(drop),
+                "a whole number without a unit, and not too large.",
+            ),
+            (
+                config.parse::<f64>("A:B").map(drop),
+                "a number without a unit.",
+            ),
+            (
+                config.parse::<TimeSpan>("A:B").map(drop),
+                "hours:minutes:seconds, such as 00:00:30.",
+            ),
+            (config.flag("A:B", true).map(drop), "true or false."),
+        ] {
+            assert_eq!(error.unwrap_err().to_string(), format!("{start}{expected}"));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_allowed_is_named_with_the_rule() {
+        let mut config = Config::default();
+        config.set("A:Wait", "30");
+        config.set("A:Count", "0");
+        let wait = |rule| {
+            let short = |time| time < TimeSpan::from_secs(60);
+            config
+                .time("A:Wait", TimeSpan::ZERO, short, rule)
+                .unwrap_err()
+                .to_string()
+        };
+        let days =
+            "is '30', which is a number of days. Write hours:minutes:seconds, such as 00:00:30.";
         assert_eq!(
-            error.to_string(),
-            "Failed to convert configuration value 'nope' at 'A:B'."
+            wait("A:Wait is short."),
+            format!("A:Wait is short. It {days}")
         );
+        assert_eq!(
+            wait("Waits are short."),
+            format!("Waits are short. A:Wait {days}")
+        );
+        let count = config.number("A:Count", 1, |count| count > 0, "A:Count must be positive.");
+        assert_eq!(
+            count.unwrap_err().to_string(),
+            "A:Count must be positive. It is '0'."
+        );
+        assert_eq!(config.number("A:Other", 1, |count| count > 0, ""), Ok(1));
     }
 }

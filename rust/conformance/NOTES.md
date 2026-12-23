@@ -133,6 +133,8 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 - **A browser that hangs is never replaced.** Stopped with SIGSTOP, it fails every conversion with a
   `504` for as long as it exists.
 - **A dialog blocks.** `alert(1)` fails the conversion after the command timeout of 30 seconds.
+- **A peer connection reaches the network.** `new RTCPeerConnection()` sends multicast (IGMP and mDNS), whatever the network
+  policy.
 - **A silent identity provider holds up everyone in turn.** Requests with a token ask it one after the
   other, 60 seconds each: the second waits 120.
 - **A PDF that does not fit** into `/tmp` is a failed read, `500`, and so is a full `/tmp`. Rust tells them apart: a full
@@ -140,7 +142,8 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 - **Messages of any size.** `fetch` of a `data:` URL of 200 MB, three times, takes the server's process
   from 100 MB to 1.2 GB.
 - **A memory bomb is the kernel's to end.** In a container of 1 GiB it kills a process, here always the
-  page's; Kubernetes may end the whole container instead.
+  page's; Kubernetes may end the whole container instead. The same happens with 200 blobs of 10 MB, which are in the
+  browser's own process.
 - **One caller can fill the queue.** Turns come in order of arrival, whoever asks.
 - **A busy or leaving server keeps its connections.** No refusal closes one, none is too old, and at
   shutdown the server stops accepting at once.
@@ -153,7 +156,7 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 | Failures by an unavailable sandbox | Needs a container without the seccomp profile; the image smoke test covers it |
 | Telemetry over OTLP, log events | Not HTTP behaviour; the suite only checks that secrets stay out of the log |
 | Expiry of failures after 2 minutes, forgetting known tenants after 10, readiness of a store that fails after it answered (30 seconds) | Too slow for a suite of a minute |
-| Which signal, page, or process a crash inside Chrome comes from | The suite kills the page's process with SIGKILL; other signals wait in Chrome's crash handler for 5 to 30 seconds |
+| Which signal, page, or process a crash inside Chrome comes from | The suite kills the page's process with SIGKILL; other signals wait in Chrome's crash handler for 5 seconds, because the page's process is the first of its PID namespace, which a signal from outside does not end |
 | That Kubernetes kills the whole container for one process | Docker leaves `memory.oom.group` off; the suite asserts that the kernel had to kill nothing |
 | Content that only the print reveals by an animation (`@media print { p { animation: … } }`), or that is skipped until then (`content-visibility: auto`) | Printed at its beginning by both servers, every time: Chromium starts these when it prints |
 | Closed shadow trees with animations | Out of reach for both servers |

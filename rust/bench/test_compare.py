@@ -18,7 +18,9 @@ import summary
 import verdicts
 from verdicts import BETTER, SAME, UNKNOWN, WORSE
 
-BUDGET = tomllib.loads((containers.BENCH / "budget.toml").read_text())
+DATA = tomllib.loads((containers.BENCH / "budget.toml").read_text())
+# As for a base that has every loss that was accepted.
+BUDGET = verdicts.Budget.read(DATA, lambda commit: True)
 
 
 def runs(metric, cell, base, candidate):
@@ -110,68 +112,126 @@ class Verdict(unittest.TestCase):
 
 
 class Budget(unittest.TestCase):
-    def test_every_metric_has_an_allowance(self):
-        self.assertEqual(set(BUDGET["allowed"]), set(verdicts.METRICS))
-        self.assertLessEqual(set(BUDGET["limit"]), set(verdicts.METRICS))
+    def test_every_metric_has_an_allowance_in_its_group(self):
+        for group, decides in (("allowed", True), ("explains", False)):
+            self.assertEqual(set(DATA[group]), {name for name, about in verdicts.METRICS.items() if about.decides == decides})
+        self.assertLessEqual(set(DATA["stop"]), set(verdicts.METRICS))
+        for stop in DATA["stop"].values():
+            self.assertLessEqual(set(stop) if isinstance(stop, dict) else set(), set(compare.SCENARIOS))
+        for one in DATA["accepted"]:
+            self.assertIn(one["metric"], DATA["allowed"] | DATA["explains"])
+            self.assertIn(one["scenario"], compare.SCENARIOS)
+            self.assertTrue(one["reason"])
 
     def test_the_whole_interval_must_be_beyond_it(self):
-        budget = {"allowed": {"cpu_ms": 0.02, "pdfs_s": 0.02}}
-        self.assertFalse(row("cpu_ms", [100] * 10, [101.9] * 10, budget).over)
-        self.assertTrue(row("cpu_ms", [100] * 10, [102.1] * 10, budget).over)
+        budget = verdicts.Budget({"cpu_ms": 0.02, "pdfs_s": 0.02})
+        self.assertFalse(row("cpu_ms", [100] * 10, [101.9] * 10, budget).fails)
+        self.assertTrue(row("cpu_ms", [100] * 10, [102.1] * 10, budget).fails)
         # Worse for certain, but perhaps by less than is allowed.
         spread = row("cpu_ms", [100] * 10, [101, 105, 101, 105, 101, 105, 101, 105, 101, 105], budget)
         self.assertEqual((spread.verdict, spread.over), (WORSE, False))
-        self.assertTrue(row("pdfs_s", [100] * 10, [97] * 10, budget).over)
-        self.assertFalse(row("pdfs_s", [100] * 10, [120] * 10, budget).over)
+        self.assertTrue(row("pdfs_s", [100] * 10, [97] * 10, budget).fails)
+        self.assertFalse(row("pdfs_s", [100] * 10, [120] * 10, budget).fails)
 
-    def test_a_limit_holds_whatever_came_before(self):
-        budget = {"allowed": {"binary_mb": 0.02}, "limit": {"binary_mb": 12}}
-        self.assertTrue(row("binary_mb", [12.5], [12.4], budget).over)
-        self.assertFalse(row("binary_mb", [11.9], [11.9], budget).over)
+    def test_what_only_explains_warns_until_its_stop(self):
+        budget = verdicts.Budget({"instructions": 0.02}, {"instructions": {"short": 3.0}})
+        for before, now, over, fails in ((1.0, 1.0, False, False), (1.0, 2.9, True, False), (2.9, 3.1, True, True), (3.2, 3.1, False, True)):
+            judged = row("instructions", [before], [now], budget, "short")
+            self.assertEqual((judged.over, judged.fails), (over, fails), (before, now))
+        self.assertFalse(row("instructions", [30.0], [40.0], budget, "long").fails)
+
+    def test_a_stop_is_for_one_scenario_and_not_for_a_mean(self):
+        values = {"instructions": {cell: {"base": {0: 1.0}, "candidate": {0: now}} for cell, now in (("short", 3.5), ("long", 1.0))}}
+        whole, short, long = verdicts.rows(values, verdicts.Budget({"instructions": 0.02}, {"instructions": {"short": 3.0, "long": 90.0}}))
+        self.assertEqual([one.stopped for one in (whole, short, long)], [False, True, False])
+
+    def test_an_accepted_loss_is_forgiven_once_and_no_more_than_that(self):
+        data = {"allowed": {"cpu_ms": 0.02}, "explains": {}, "stop": {}, "accepted": [
+            {"metric": "cpu_ms", "scenario": "scripted", "allowed": 0.10, "since": "abc", "reason": "It waits."},
+        ]}
+        before = verdicts.Budget.read(data, lambda commit: False)
+        after = verdicts.Budget.read(data, lambda commit: commit == "abc")
+        loss = ("cpu_ms", [100] * 10, [108] * 10)
+        self.assertFalse(row(*loss, before, "scripted@1").fails)
+        self.assertEqual(row(*loss, before, "scripted@1").accepted, "It waits.")
+        self.assertTrue(row("cpu_ms", [100] * 10, [111] * 10, before, "scripted@1").fails)
+        self.assertTrue(row(*loss, after, "scripted@1").fails)
+        self.assertTrue(row(*loss, before, "short@1").fails)
+        # Its share of all scenarios together, and not one for each of the others.
+        values = runs("cpu_ms", "scripted@1", [100] * 10, [108] * 10)
+        values["cpu_ms"] |= runs("cpu_ms", "short@1", [100] * 10, [100] * 10)["cpu_ms"]
+        whole = verdicts.rows(values, before)[0]
+        self.assertAlmostEqual(whole.allowed, math.sqrt(1.10 * 1.02) - 1)
+        self.assertFalse(whole.fails)
+        self.assertTrue(verdicts.rows(values, after)[0].fails)
 
 
 class Summary(unittest.TestCase):
     def setUp(self):
         values = runs("cpu_ms", "short@1", [100] * 10, [120] * 10)
         values |= runs("pdfs_s", "short@1", [10] * 10, [12] * 10)
-        values |= runs("server_mb", "short@1", [10] * 10, [10.2] * 10)
         values |= runs("p50_ms", "short@1", [10, 11] * 5, [11, 10] * 5)
+        values |= runs("server_mb", "short@1", [10] * 10, [12] * 10)
+        values |= runs("server_cpu_ms", "short@1", [10] * 10, [8] * 10)
         self.rows = verdicts.rows(values, BUDGET)
+        # Everything that users notice is fine.
+        self.fine = [one for one in self.rows if one.metric != "cpu_ms"]
 
-    def test_text_leads_with_what_got_worse(self):
+    def test_text_has_what_users_notice_first_and_leads_with_what_got_worse(self):
         lines = summary.text("a against b", self.rows, {}, {}, []).splitlines()
-        self.assertEqual(lines[0], "FAIL: 1 over budget; 2 worse, 1 better, 1 not distinguished")
-        order = [next(index for index, line in enumerate(lines) if text in line) for text in ("OVER BUDGET", "WORSE", "BETTER", "Latency, median")]
+        self.assertEqual(lines[0], "FAIL: for users 1 over budget, 1 worse, 1 better, 1 not distinguished; 1 warning from inside the server")
+        order = [next(index for index, line in enumerate(lines) if text in line) for text in (
+            "What users notice", "CPU per PDF", "PDFs per second", "Latency, median", "What explains it", "Server memory", "Server CPU",
+        )]
         self.assertEqual(order, sorted(order))
-        self.assertRegex(lines[order[0]], r"CPU per PDF +100\.0 +120\.0 ms +\+20\.0% .*allowed 2%")
+        self.assertRegex(lines[order[1]], r"OVER BUDGET +CPU per PDF +100\.0 +120\.0 ms +\+20\.0% .*allowed 2%")
         # What could still hide in an undecided number is what its reader wants to know.
-        self.assertRegex(lines[order[3]], r"Latency, median +10\.0% ")
+        self.assertRegex(lines[order[3]], r"not distinguished +Latency, median .*at most 10\.0% worse")
+        self.assertRegex(lines[order[5]], r"OVER, WARNS +Server memory, peak .*allowed 5%")
+
+    def test_a_loss_inside_the_server_warns_and_does_not_fail(self):
+        text = summary.text("", self.fine, {}, {}, [])
+        self.assertTrue(text.startswith("OK: for users 0 worse, 1 better, 1 not distinguished; 1 warning"), text)
+
+    def test_a_number_beyond_its_stop_fails_and_says_so(self):
+        beyond = verdicts.rows(runs("server_mb", "short@1", [80] * 10, [80] * 10), BUDGET)
+        text = summary.text("", [*self.fine, *beyond], {}, {}, [])
+        self.assertTrue(text.startswith("FAIL: 1 beyond the stop; "), text)
+        self.assertRegex(text, r"BEYOND STOP +Server memory, peak .*no version may pass 75\.00")
 
     def test_a_single_scenario_over_budget_leads_too(self):
         values = runs("cpu_ms", "short@1", [100] * 10, [120] * 10)
         values["cpu_ms"] |= runs("cpu_ms", "long@1", [120] * 10, [100] * 10)["cpu_ms"]
         text = summary.text("", verdicts.rows(values, BUDGET), {}, {}, [])
-        self.assertTrue(text.startswith("FAIL: 1 over budget"))
+        self.assertTrue(text.startswith("FAIL: for users 1 over budget"))
         self.assertRegex(text, r"OVER BUDGET +CPU per PDF, short@1")
         self.assertRegex(text, r"In one scenario only.*\n  better +CPU per PDF, long@1")
 
+    def test_an_accepted_loss_is_shown_with_its_reason(self):
+        budget = verdicts.Budget({"cpu_ms": 0.02}, {}, ({"metric": "cpu_ms", "scenario": "scripted", "allowed": 0.10, "since": "abc", "reason": "It waits."},))
+        text = summary.text("", verdicts.rows(runs("cpu_ms", "scripted@1", [100] * 10, [108] * 10), budget), {}, {}, [])
+        self.assertTrue(text.startswith("OK: for users 1 worse"))
+        self.assertRegex(text, r"WORSE +CPU per PDF .*accepted: It waits\.")
+
     def test_failures_come_first_and_fail(self):
-        text = summary.text("", self.rows, {"candidate": 3}, {"candidate": "load short@1: http_500"}, [])
+        text = summary.text("", self.fine, {"candidate": 3}, {"candidate": "load short@1: http_500"}, [])
         self.assertTrue(text.startswith("FAIL: 3 runs FAILED"))
         self.assertIn("http_500", text)
-        self.assertTrue(summary.text("", self.rows[2:], {"base": 1}, {"base": "gone"}, []).startswith("OK: 1 runs FAILED; "))
+        self.assertTrue(summary.text("", self.fine, {"base": 1}, {"base": "gone"}, []).startswith("OK: 1 runs FAILED; "))
 
     def test_too_much_noise_is_not_called_ok(self):
         noisy = verdicts.rows(runs("cpu_ms", "short@1", [100, 150] * 5, [150, 100] * 5), BUDGET)
         text = summary.text("", noisy, {}, {}, [])
         self.assertTrue(text.startswith("UNCLEAR: "))
         self.assertIn("could be 50% worse", text)
-        self.assertTrue(summary.text("", [], {}, {}, []).startswith("UNCLEAR: "))
+        self.assertTrue(summary.text("", [], {}, {}, []).startswith("UNCLEAR: nothing that users notice"))
 
-    def test_markdown_has_a_row_for_each_number(self):
+    def test_markdown_has_a_table_for_each_group(self):
         text = summary.markdown("a against b", self.rows, {}, {}, ["Noisy."])
-        self.assertTrue(text.startswith("## FAIL: 1 over budget"))
-        self.assertIn("| **OVER BUDGET** | CPU per PDF | 100.0 | 120.0 ms | +20.0% |", text)
+        self.assertTrue(text.startswith("## FAIL: for users 1 over budget"))
+        users, causes = text.split("### What users notice")[1].split("### What explains it")
+        self.assertIn("| **OVER BUDGET** | CPU per PDF | 100.0 | 120.0 ms | +20.0% |", users)
+        self.assertIn("| **OVER, WARNS** | Server memory, peak |", causes)
         self.assertIn("> Noisy.", text)
         tables = [line.count("|") for line in text.splitlines() if line.startswith("|")]
         self.assertEqual(set(tables), {7})
@@ -292,6 +352,15 @@ class Base(unittest.TestCase):
         self.git("switch", "--quiet", "work")
         self.commit("rust/crates/c.rs")
         self.assertEqual(self.base(), "rust-round-1")
+
+    def test_a_base_has_what_was_committed_before_it(self):
+        self.commit("rust/crates/a.rs", "rust-round-1")
+        self.commit("rust/crates/b.rs", "rust-round-2")
+        self.assertTrue(compare.contains("rust-round-2", "rust-round-1", self.path))
+        self.assertTrue(compare.contains("rust-round-1", "rust-round-1", self.path))
+        self.assertFalse(compare.contains("rust-round-1", "rust-round-2", self.path))
+        self.assertFalse(compare.contains(None, "rust-round-1", self.path))
+        self.assertTrue(compare.contains("rust-round-1", "0123456789ab", self.path))  # rebased away
 
     def test_without_rounds_it_is_where_main_was_left(self):
         with self.assertRaisesRegex(SystemExit, "main has no Rust server"):

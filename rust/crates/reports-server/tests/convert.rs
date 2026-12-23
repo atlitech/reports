@@ -564,3 +564,46 @@ async fn a_forced_shutdown_resets_an_unframed_response() {
     let (bytes, reset) = read_rest(stalled).await;
     assert!(reset && bytes.len() < 32 << 20, "{} {reset}", bytes.len());
 }
+
+/// A browser that hangs takes its time to give a page back, whatever the request's deadline says.
+#[tokio::test]
+async fn at_the_deadline_the_answer_does_not_wait_for_the_conversion() {
+    let unwound = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&unwound);
+    let converter = FakeConverter::new(move |call, sink, cancel| {
+        let count = std::sync::Arc::clone(&count);
+        async move {
+            // The second one hangs in the middle of its PDF.
+            if call == 2 {
+                send(&sink, "%PDF-").await?;
+            }
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(sink);
+            Err(support::canceled())
+        }
+    });
+    let server = TestServer::open(
+        converter.clone(),
+        &[
+            "--ReportsServer:Limits:MaxConcurrentRequestsPerCaller=1",
+            "--ReportsServer:Limits:RequestTimeout=00:00:00.500",
+        ],
+    )
+    .await;
+    let started = std::time::Instant::now();
+    problem(server.post(support::SAFE).await, 504, "Timeout").await;
+    // The caller's only place is free again.
+    let response = server.post(support::SAFE).await;
+    assert_eq!(response.status(), 200);
+    assert!(response.bytes().await.is_err(), "it is broken off");
+    problem(server.post(support::SAFE).await, 504, "Timeout").await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(converter.calls(), 3);
+    let finished = support::eventually(Duration::from_secs(10), async || {
+        unwound.load(std::sync::atomic::Ordering::SeqCst) == 3
+    });
+    assert!(finished.await, "every conversion was awaited");
+    server.stop().await;
+}

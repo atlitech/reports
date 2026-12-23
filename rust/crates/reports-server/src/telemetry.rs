@@ -115,8 +115,8 @@ impl Exporters {
         }
         .map_err(|error| failed(&error))?;
         let mut reader = PeriodicReader::builder(points);
-        if let Some(interval) = config.parse("OTEL_METRIC_EXPORT_INTERVAL")? {
-            reader = reader.with_interval(Duration::from_millis(interval));
+        if let Some(interval) = milliseconds(config, "OTEL_METRIC_EXPORT_INTERVAL")? {
+            reader = reader.with_interval(interval);
         }
 
         let logs = Target::from_config(config, "LOGS")?;
@@ -244,10 +244,10 @@ impl Target {
                 .or_else(|| shared("HEADERS"))
                 .unwrap_or_default(),
         );
-        let timeout = own("TIMEOUT")
-            .or_else(|| shared("TIMEOUT"))
-            .and_then(|value| value.trim().parse().ok())
-            .map(Duration::from_millis);
+        let timeout = match milliseconds(config, &format!("OTEL_EXPORTER_OTLP_{signal}_TIMEOUT"))? {
+            Some(own) => Some(own),
+            None => milliseconds(config, "OTEL_EXPORTER_OTLP_TIMEOUT")?,
+        };
         Ok(Self {
             endpoint,
             protocol,
@@ -288,6 +288,16 @@ impl Target {
     }
 }
 
+/// One of the standard variables that hold a time, all in milliseconds.
+fn milliseconds(config: &Config, key: &str) -> Result<Option<Duration>, StartupError> {
+    if config.get(key).is_none_or(|value| value.trim().is_empty()) {
+        return Ok(None);
+    }
+    let rule = format!("{key} must be at least 1, in milliseconds.");
+    let time = config.number(key, 0, |time| time > 0, &rule)?;
+    Ok(Some(Duration::from_millis(time)))
+}
+
 /// The `key=value,key=value` lists of the OpenTelemetry variables, with escaped values.
 fn pairs(text: &str) -> impl Iterator<Item = (String, String)> {
     text.split(',').filter_map(|pair| {
@@ -303,7 +313,7 @@ fn pairs(text: &str) -> impl Iterator<Item = (String, String)> {
 fn resource(config: &Config) -> Resource {
     let mut random = [0_u8; 16];
     // Only tells replicas apart; without entropy they look alike.
-    let _ = aws_lc_rs::rand::fill(&mut random);
+    let _ = getrandom::fill(&mut random);
     let instance = format!("{:032x}", u128::from_be_bytes(random));
     let mut attributes = BTreeMap::from([
         ("service.name".to_owned(), SERVICE_NAME.to_owned()),
@@ -565,5 +575,31 @@ impl Extractor for Headers<'_> {
 
     fn keys(&self) -> Vec<&str> {
         self.0.keys().map(HeaderName::as_str).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_milliseconds_and_never_ignored() {
+        let mut config = Config::default();
+        let key = "OTEL_EXPORTER_OTLP_TIMEOUT";
+        let timeout = |config: &Config| Target::from_config(config, "LOGS").map(|to| to.timeout);
+        assert_eq!(timeout(&config).unwrap(), None);
+        config.set(key, "1500");
+        assert_eq!(timeout(&config).unwrap(), Some(Duration::from_millis(1500)));
+        config.set("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "20");
+        assert_eq!(timeout(&config).unwrap(), Some(Duration::from_millis(20)));
+        config.set("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "");
+        for bad in ["0", "-1", "10s"] {
+            config.set(key, bad);
+            let error = timeout(&config).unwrap_err().to_string();
+            assert!(
+                error.contains(key) && error.contains(&format!("'{bad}'")),
+                "{error}"
+            );
+        }
     }
 }

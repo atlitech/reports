@@ -144,12 +144,22 @@ pub(crate) fn canceled() -> ConversionError {
     )
 }
 
-pub(crate) fn signal_timeout(signal_name: &str, timeout: TimeSpan) -> ConversionError {
+/// `is_cut` if the document asked for more time than it got.
+pub(crate) fn signal_timeout(
+    signal_name: &str,
+    timeout: TimeSpan,
+    is_cut: bool,
+) -> ConversionError {
     ConversionError::new(
         ConversionErrorKind::SignalTimeout,
         format!(
-            "Timed out waiting for signal '{signal_name}' after {}s",
-            double(timeout.as_secs_f64())
+            "Timed out waiting for signal '{signal_name}' after {}s{}",
+            double(timeout.as_secs_f64()),
+            if is_cut {
+                ", the longest this server waits"
+            } else {
+                ""
+            }
         ),
     )
 }
@@ -246,7 +256,7 @@ mod tests {
             assert_eq!((mapped.kind, mapped.message.as_str()), (kind, message));
         }
         assert_eq!(
-            signal_timeout("ready", TimeSpan::from_millis(500)).message,
+            signal_timeout("ready", TimeSpan::from_millis(500), false).message,
             "Timed out waiting for signal 'ready' after 0.5s"
         );
         assert_eq!(

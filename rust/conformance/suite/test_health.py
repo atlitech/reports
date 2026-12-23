@@ -6,7 +6,7 @@ import time
 
 from . import gate, http, pdf
 from .case import FAILED, REFUSAL_CLOSES, UNAVAILABLE, Case, either, only
-from .server import Target, wait_for
+from .server import LABEL, RUN, Target, docker, wait_for
 from .test_convert import NOISE
 
 
@@ -73,6 +73,7 @@ class HealthTests(Case):
         server.convert("<p>x")
         self.assertEqual(health(), (200, "Healthy", "3/6 succeeded (50 %)"))
 
+    @only("dotnet", because="Whether the next browser works is what counts on the Rust server: see BrowserChecksTests.")
     def test_failures_of_the_browser_make_the_server_unready_until_enough_succeed(self):
         held = self.open_gate()
         server = self.serve(gate.ENV)
@@ -93,16 +94,63 @@ class HealthTests(Case):
             self.assert_converted(server.convert("<p>x"))
         self.assertEqual(server.get("/health/ready").status, 200)
 
-    def test_whether_a_signal_that_never_comes_is_a_failure(self):
+    def test_whether_signals_that_never_come_speak_against_the_server(self):
         server = self.serve({})
-        server.convert("<p>x", waitForSignal="done", waitTimeoutSeconds=0)
-        self.assertRegex(
-            details(server)["checks"]["conversion_health"]["description"],
-            either(
-                rust=r"\ANo conversions yet\.", dotnet=r"\A0/1 succeeded \(0 %\) — 1 consecutive failure\(s\)\Z",
-                because="It says something about the document, and nothing about the engine.",
-            ),
-        )
+        for _ in range(3):
+            server.convert("<p>x", waitForSignal="done", waitTimeoutSeconds=0)
+        self.assertEqual(details(server)["checks"]["conversion_health"], {
+            "status": either(rust="Healthy", dotnet="Unhealthy", because="They say something about the documents alone."),
+            "description": "0/3 succeeded (0 %) — 3 consecutive failure(s)",
+        })
+
+
+@only("rust", because="The .NET server counts failed conversions, whoever caused them, and checks nothing by itself.")
+class BrowserChecksTests(Case):
+    """Ready is a server whose browser opens pages. It finds that out by itself."""
+
+    cost = 25
+
+    def test_documents_that_take_the_browser_along_leave_the_server_ready(self):
+        held = self.open_gate()
+        server = self.serve({**gate.ENV, "ReportsEngine__Concurrency__MaxConcurrentConversions": 2})
+        for round_ in range(3):
+            before = server.browser().pid
+            names = [f"{round_}-{n}" for n in range(2)]
+            connections = [self.start(server, held.document(name)) for name in names]
+            for name in names:
+                held.wait_started(name)
+            server.kill(before)
+            for connection in connections:
+                self.assertEqual(connection.read_response().status, 503)
+            self.assertEqual(server.get("/health/ready").status, 200)
+            # The next browser is there before anybody asks for it.
+            wait_for(lambda: (server.browser() or server.process()).pid not in (before, server.process().pid), message="another browser")
+        self.assertEqual(server.get("/health/ready").status, 200)
+        self.assertEqual(
+            details(server)["checks"]["conversion_health"]["description"], "0/6 succeeded (0 %) — 6 consecutive failure(s)")
+        self.assert_converted(server.convert("<p>x"))
+
+    def test_a_browser_that_opens_no_page_makes_the_server_unready_until_it_does(self):
+        if not Target.in_docker():
+            self.skipTest("limits the number of processes")
+        # Without another process a page crashes, or it hangs until the command timeout.
+        server = self.serve({"ReportsEngine__Browser__CommandTimeout": "00:00:03"})
+        self.assert_converted(server.convert("<p>x"))
+        for page in server.renderers():
+            server.shell(f"kill -KILL {page.pid}", check=False)
+        time.sleep(1)
+        # Enough for the processes that are left, and not for those of another page.
+        docker("update", "--pids-limit", server.shell("cat /sys/fs/cgroup/pids.current").strip(), server.name)
+        for _ in range(2):
+            self.assertNotEqual(server.convert("<p>x").status, 200)
+        self.assertEqual(server.get("/health/ready").status, 503)
+        check = details(server)["checks"]["browser"]
+        self.assertRegex(check["description"], r"\AThe browser (does not open a page|failed to start) \(\d+ failed ")
+        self.assertEqual(server.get("/health/live").status, 200)
+        # Without another conversion, as in Kubernetes, which sends an unready pod none.
+        docker("update", "--pids-limit", "-1", server.name)
+        wait_for(lambda: server.get("/health/ready").status == 200, timeout=40, message="a ready server")
+        self.assert_converted(server.convert("<p>x"))
 
 
 class BadDocumentTests(Case):
@@ -333,6 +381,34 @@ def busiest_renderer(server):
         used.append((seconds, process.pid))
     used.sort(reverse=True)
     return used[0][1] if used and used[0][0] > 0.4 + (used[1][0] if len(used) > 1 else 0) else None
+
+
+@only("rust", because="The .NET server leaves such directories behind.")
+class LeftoverProfileTests(Case):
+    cost = 25
+    VOLUME = f"{RUN}-tmp"
+
+    def test_only_profiles_that_no_container_uses_are_deleted(self):
+        if not Target.in_docker():
+            self.skipTest("shares a volume between containers")
+        docker("volume", "create", "--label", f"{LABEL}={RUN}", self.VOLUME)
+        self.addCleanup(docker, "volume", "rm", "--force", self.VOLUME, check=False)
+        first = self.serve({}, volume=self.VOLUME)
+        [used] = profiles(first)
+        others = ["atli-reports-renderer-1", "atli-reports-old", "something"]
+        first.shell("cd /tmp && mkdir reports-engine-profile-old " + " ".join(others) + " && touch -d '1 hour ago' *")
+        second = self.serve({}, volume=self.VOLUME)
+        wait_for(lambda: "reports-engine-profile-old" not in profiles(second), message="the end of what was left behind")
+        self.assertEqual(set(profiles(first)) & {used, *others}, {used, *others})
+        self.assert_converted(first.convert("<p>x"))
+
+        first.shell(f"kill -KILL {first.process().pid}", check=False)
+        first.wait_for_exit()
+        second.shell(f"touch -d '1 hour ago' /tmp/{used}")
+        third = self.serve({}, volume=self.VOLUME)
+        wait_for(lambda: used not in profiles(third), message="the end of a killed server's profile")
+        self.assertEqual(set(profiles(third)) & set(others), set(others))
+        self.assert_converted(second.convert("<p>x"))
 
 
 class RecyclingTests(Case):

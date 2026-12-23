@@ -207,7 +207,7 @@ impl Drop for Place {
 fn jitter() -> f64 {
     let mut random = [0];
     // Without entropy there is no jitter, which is no reason to fail.
-    let _ = aws_lc_rs::rand::fill(&mut random);
+    let _ = getrandom::fill(&mut random);
     0.8 + f64::from(random[0]) / 255.0 * 0.4
 }
 

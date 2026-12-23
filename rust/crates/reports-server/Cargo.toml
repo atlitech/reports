@@ -23,6 +23,9 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 base64 = "0.23"
 bytes.workspace = true
 futures-util.workspace = true
+# The operating system's random numbers for IDs. The first ones from aws-lc-rs take 30 ms, and the first health
+# probe of a new pod would wait for them.
+getrandom = "0.4"
 http.workspace = true
 http-body = "1.1"
 hyper = { version = "1.13", features = ["http1", "server"] }

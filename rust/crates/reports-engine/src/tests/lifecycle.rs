@@ -7,14 +7,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::Level;
 
 use super::support::{
-    Answer, Collector, FakeBrowser, FakeDevTools, NO_USABLE_SANDBOX, PDF, TestEngine, eventually,
-    processes_mentioning,
+    Answer, Collector, FakeBrowser, FakeDevTools, LONG, NO_USABLE_SANDBOX, PDF, TestEngine,
+    eventually, processes_mentioning,
 };
 use crate::{
-    BrowserOptions, BrowserTransport, NetworkMode,
-    browser::BrowserProcess,
+    BrowserOptions, BrowserTransport, EngineOptions, NetworkMode,
+    browser::{BrowserProcess, FailureKind},
     error::{EngineError, SANDBOX_REMEDY},
-    options::Tuning,
+    options::{MemoryLimits, Tuning},
 };
 
 const HOUR: TimeSpan = TimeSpan::from_secs(3600);
@@ -34,7 +34,8 @@ async fn launch(fake: &FakeBrowser) -> Result<BrowserProcess, EngineError> {
         transport: BrowserTransport::WebSocket,
         ..BrowserOptions::default()
     };
-    BrowserProcess::launch(&options, None, true, &CancellationToken::new()).await
+    let limits = MemoryLimits::default();
+    BrowserProcess::launch(&options, limits, true, &CancellationToken::new()).await
 }
 
 fn no_usable_sandbox() -> FakeBrowser {
@@ -198,7 +199,8 @@ async fn an_executable_that_is_missing_or_not_executable_is_reported() {
         executable_path: Some(file.clone()),
         ..BrowserOptions::default()
     };
-    let error = BrowserProcess::launch(&options, None, false, &CancellationToken::new())
+    let limits = MemoryLimits::default();
+    let error = BrowserProcess::launch(&options, limits, false, &CancellationToken::new())
         .await
         .unwrap_err();
     assert_eq!(
@@ -262,7 +264,7 @@ async fn conversions_and_the_health_check_report_the_remedy_whole() {
     assert!(!error.message.contains(SANDBOX_REMEDY));
     let status = engine.browsers().status();
     let failure = status.failure.unwrap();
-    assert!(!failure.sandbox_unavailable);
+    assert_eq!(failure.kind, FailureKind::Launch);
     assert!(failure.reason.contains("exited with code 127"));
     engine.shutdown().await;
     assert_eq!(
@@ -283,7 +285,7 @@ async fn a_failed_warm_up_is_retried_with_backoff_until_the_browser_starts() {
     eventually("it keeps retrying", || telemetry.logs(309).len() >= 4).await;
 
     let status = engine.browsers().status();
-    assert!(status.failed_launches >= 4 && status.retrying);
+    assert!(status.failed_attempts >= 4 && status.retrying);
     let retries: Vec<_> = telemetry.logs(309)[..4]
         .iter()
         .map(|log| log.name.clone())
@@ -291,10 +293,10 @@ async fn a_failed_warm_up_is_retried_with_backoff_until_the_browser_starts() {
     assert_eq!(
         retries,
         [
-            "Retrying the browser launch in 00:00:00.0500000 (attempt 2)",
-            "Retrying the browser launch in 00:00:00.1000000 (attempt 3)",
-            "Retrying the browser launch in 00:00:00.2000000 (attempt 4)",
-            "Retrying the browser launch in 00:00:00.2000000 (attempt 5)",
+            "Trying the browser again in 00:00:00.0500000 (attempt 2)",
+            "Trying the browser again in 00:00:00.1000000 (attempt 3)",
+            "Trying the browser again in 00:00:00.2000000 (attempt 4)",
+            "Trying the browser again in 00:00:00.2000000 (attempt 5)",
         ]
     );
     assert_eq!(telemetry.logs(307).len(), 1, "warm-up failed once");
@@ -323,7 +325,7 @@ async fn a_failed_warm_up_is_retried_with_backoff_until_the_browser_starts() {
     assert!(
         telemetry.logs(310)[0]
             .name
-            .ends_with("failed launch(es); the engine can convert again")
+            .ends_with("failed attempt(s); the engine can convert again")
     );
     let running = engine.browser();
     assert_eq!(
@@ -520,31 +522,29 @@ async fn an_unused_browser_is_closed_when_idle() {
 }
 
 #[test]
-fn only_old_profiles_that_nobody_uses_are_left_over() {
-    use crate::browser::delete_profiles_except;
+fn only_old_profiles_that_nobody_has_locked_are_left_over() {
+    use crate::browser::delete_leftover_profiles;
 
     let directory = tempfile::Builder::new()
         .prefix("rustexp-engine-")
         .tempdir()
         .unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(60);
-    for name in [
-        "atli-reports-old",
-        "atli-reports-used",
-        "atli-reports-new",
-        "other",
-    ] {
+    let profiles = ["old", "used", "new"].map(|name| format!("reports-engine-profile-{name}"));
+    // The .NET engine's, a renderer's, and somebody else's.
+    let others = ["atli-reports-old", "atli-reports-renderer-1", "other"].map(str::to_owned);
+    for name in profiles.iter().chain(&others) {
         let path = directory.path().join(name);
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("Local State"), "{}").unwrap();
-        if name != "atli-reports-new" {
+        if !name.ends_with("new") {
             std::fs::File::open(&path)
                 .unwrap()
                 .set_modified(old)
                 .unwrap();
         }
     }
-    let file = directory.path().join("atli-reports-file");
+    let file = directory.path().join("reports-engine-profile-file");
     std::fs::write(&file, "").unwrap();
     std::fs::File::options()
         .write(true)
@@ -552,20 +552,215 @@ fn only_old_profiles_that_nobody_uses_are_left_over() {
         .unwrap()
         .set_modified(old)
         .unwrap();
+    let left = || {
+        let mut left: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !others.contains(name))
+            .collect();
+        left.sort();
+        left
+    };
 
-    delete_profiles_except(directory.path(), |name| name == "atli-reports-used");
-    let mut left: Vec<_> = std::fs::read_dir(directory.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
+    let used = std::fs::File::open(directory.path().join(&profiles[1])).unwrap();
+    used.lock().unwrap();
+    delete_leftover_profiles(directory.path());
     assert_eq!(
-        left,
-        [
-            "atli-reports-file",
-            "atli-reports-new",
-            "atli-reports-used",
-            "other"
-        ]
+        left(),
+        ["file", "new", "used"].map(|name| format!("reports-engine-profile-{name}"))
     );
+    drop(used);
+    delete_leftover_profiles(directory.path());
+    assert_eq!(
+        left(),
+        ["file", "new"].map(|name| format!("reports-engine-profile-{name}"))
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 5);
+}
+
+#[tokio::test]
+async fn a_browsers_profile_is_locked_while_it_lives() {
+    let fake = FakeBrowser::new("echo 'DevTools listening on ws://127.0.0.1:1/' >&2; sleep 600");
+    let process = launch(&fake).await.unwrap();
+    let profile = std::fs::File::open(process.profile_directory()).unwrap();
+    assert!(profile.try_lock().is_err());
+    process.dispose().await;
+    drop(process);
+    // A process that another test starts at this moment has a copy of the lock for as long.
+    eventually("it is unlocked", || profile.try_lock().is_ok()).await;
+}
+
+/// A scripted browser and an engine that retries quickly.
+async fn quick(
+    configure: impl FnOnce(&mut EngineOptions),
+) -> (FakeDevTools, FakeBrowser, TestEngine) {
+    let browser = FakeDevTools::start().await;
+    let script = browser.script();
+    let engine = TestEngine::new(|options, tuning| {
+        options.browser.executable_path = Some(script.path());
+        options.network.mode = NetworkMode::Unrestricted;
+        tuning.launch_retry_delay = TimeSpan::from_millis(20);
+        tuning.max_launch_retry_delay = TimeSpan::from_millis(50);
+        configure(options);
+    });
+    (browser, script, engine)
+}
+
+/// Waits until so many pages have been opened in all.
+async fn opens_pages(browser: &FakeDevTools, count: usize) {
+    // The last thing a new page is told.
+    eventually("the pages are open", || {
+        browser.count("Page.createIsolatedWorld") == count
+    })
+    .await;
+}
+
+async fn is_ready(engine: &TestEngine) -> bool {
+    engine.health("browser").await.status == HealthStatus::Healthy
+}
+
+async fn becomes_ready(engine: &TestEngine, ready: bool) {
+    let started = Instant::now();
+    while is_ready(engine).await != ready {
+        assert!(started.elapsed() < LONG, "it never became {ready}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_engine_whose_browser_opens_no_page_is_unready_until_it_does() {
+    let (browser, _script, engine) = quick(|_| {}).await;
+    engine.pdf("<p>x</p>").await;
+    opens_pages(&browser, 2).await;
+    browser.on("Target.createTarget", |_| {
+        Answer::Error(-32000, "Failed to open a new tab")
+    });
+    // The one that was prepared.
+    engine.pdf("<p>x</p>").await;
+    let error = engine
+        .convert("<p>x</p>", PdfOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::RenderFailed);
+    let health = engine.health("browser").await;
+    assert_eq!(health.status, HealthStatus::Unhealthy);
+    assert!(
+        health
+            .description
+            .starts_with("The browser does not open a page ("),
+        "{}",
+        health.description
+    );
+    assert!(health.description.ends_with(
+        "; retrying in the background. Target.createTarget failed: Failed to open a new tab (-32000)"
+    ));
+    // Perhaps another one does.
+    eventually("the browser is replaced", || {
+        engine.browsers().launches() >= 3
+    })
+    .await;
+    assert!(!is_ready(&engine).await);
+
+    // Nobody asks for a conversion any more.
+    browser.release("Target.createTarget");
+    becomes_ready(&engine, true).await;
+    eventually("the checks end", || !engine.browsers().status().retrying).await;
+    let launches = engine.browsers().launches();
+    engine.pdf("<p>x</p>").await;
+    assert_eq!(engine.browsers().launches(), launches);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_page_that_fails_once_does_not_cost_the_browser() {
+    let (browser, _script, engine) = quick(|_| {}).await;
+    let mut has_failed = false;
+    browser.on("Target.createTarget", move |_| {
+        if std::mem::replace(&mut has_failed, true) {
+            Answer::Default
+        } else {
+            Answer::Error(-32000, "Failed to open a new tab")
+        }
+    });
+    engine.browsers().warm_up().await.unwrap();
+    becomes_ready(&engine, false).await;
+    becomes_ready(&engine, true).await;
+    assert_eq!(engine.browsers().launches(), 1);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_engine_whose_first_page_hangs_is_not_ready_for_long() {
+    let (browser, _script, engine) = quick(|_| {}).await;
+    browser.on("Target.createTarget", |_| Answer::Hold);
+    engine.browsers().warm_up().await.unwrap();
+    assert!(is_ready(&engine).await);
+    becomes_ready(&engine, false).await;
+    browser.release("Target.createTarget");
+    becomes_ready(&engine, true).await;
+    assert_eq!(engine.browsers().launches(), 1);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_page_that_does_not_open_in_a_conversions_time_is_the_browsers_failure() {
+    let (browser, _script, engine) = quick(|options| {
+        options.browser.command_timeout = TimeSpan::from_millis(400);
+        options.conversion_timeout = TimeSpan::from_millis(200);
+    })
+    .await;
+    engine.browsers().warm_up().await.unwrap();
+    opens_pages(&browser, 1).await;
+    engine.browsers().open_page().await.unwrap().0.close().await;
+    browser.on("Target.createTarget", |_| Answer::Hold);
+    let error = engine
+        .convert("<p>x</p>", PdfOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout);
+    becomes_ready(&engine, false).await;
+    browser.forget("Target.createTarget");
+    becomes_ready(&engine, true).await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn documents_that_kill_the_browser_leave_the_engine_ready_if_another_one_works() {
+    let (browser, script, engine) = quick(|_| {}).await;
+    let kill = async |died: usize| {
+        browser.on("Page.printToPDF", |_| Answer::Hold);
+        let abort = async {
+            eventually("it prints", || browser.count("Page.printToPDF") == died).await;
+            browser.forget("Page.printToPDF");
+            browser.abort();
+        };
+        let (result, ()) = tokio::join!(engine.convert("<p>x</p>", PdfOptions::default()), abort);
+        assert_eq!(result.unwrap_err().kind, Kind::BrowserUnavailable);
+    };
+    for died in 1..=5 {
+        kill(died).await;
+        // The next one is there without another conversion.
+        eventually("the next browser has opened a page", || {
+            assert!(engine.browsers().status().failure.is_none());
+            engine.browsers().current().is_some_and(|browser| {
+                browser.generation() as usize == died + 1 && browser.pending_commands() == 0
+            }) && !engine.browsers().status().retrying
+        })
+        .await;
+    }
+    assert_eq!(
+        engine.conversions(),
+        "0/5 succeeded (0 %) — 5 consecutive failure(s)"
+    );
+    assert!(is_ready(&engine).await);
+
+    // It is not if none starts any more, which nobody has to ask for either.
+    script.replace("echo 'missing library' >&2; exit 127");
+    kill(6).await;
+    becomes_ready(&engine, false).await;
+    let works = browser.script();
+    std::fs::copy(works.path(), script.directory().join("new.sh")).unwrap();
+    std::fs::rename(script.directory().join("new.sh"), script.path()).unwrap();
+    becomes_ready(&engine, true).await;
+    engine.shutdown().await;
 }

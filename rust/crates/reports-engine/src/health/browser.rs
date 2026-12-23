@@ -5,7 +5,7 @@ use reports_core::{BoxFuture, HealthCheck, HealthReport};
 
 use crate::{
     EngineOptions,
-    browser::{BrowserManager, find},
+    browser::{BrowserManager, FailureKind, find},
     error::SANDBOX_REMEDY,
 };
 
@@ -13,8 +13,9 @@ use crate::{
 const MAX_REASON_LENGTH: usize = 500;
 const ELISION: &str = " ... ";
 
-/// Reports whether the engine can launch its browser: unhealthy while it shuts down and while the
-/// most recent launch has failed, otherwise healthy while a browser runs or its executable exists.
+/// Reports whether the engine has a browser that works: unhealthy while it shuts down, and from the moment
+/// a launch or a page failed until a page opens. Otherwise healthy while a browser runs or its executable
+/// exists.
 pub(crate) struct BrowserHealthCheck {
     browsers: Arc<BrowserManager>,
     options: Arc<EngineOptions>,
@@ -37,14 +38,18 @@ impl BrowserHealthCheck {
                 ""
             };
             // The remedy is the engine's own text, so it is neither masked nor shortened.
-            let remedy = if failure.sandbox_unavailable {
+            let remedy = if failure.kind == FailureKind::Sandbox {
                 format!("{SANDBOX_REMEDY} ")
             } else {
                 String::new()
             };
+            let (what, attempts) = match failure.kind {
+                FailureKind::Launch | FailureKind::Sandbox => ("failed to start", "launch(es)"),
+                FailureKind::Page => ("does not open a page", "attempt(s)"),
+            };
             return HealthReport::unhealthy(format!(
-                "The browser failed to start ({} failed launch(es) in a row){retrying}. {remedy}{}",
-                status.failed_launches,
+                "The browser {what} ({} failed {attempts} in a row){retrying}. {remedy}{}",
+                status.failed_attempts,
                 sanitize_reason(&failure.reason)
             ));
         }

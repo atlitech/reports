@@ -3,7 +3,7 @@
 import re
 import time
 
-from .case import NO_SIGNAL, Case, either
+from .case import NO_SIGNAL, Case, either, only
 
 RANGE = (
     "waitTimeoutSeconds must be between 0 and 4294967 seconds (about 49 days), "
@@ -149,6 +149,23 @@ class DefaultTimeoutTests(Case):
         self.assert_problem(
             response, 422, "SignalTimeout", NO_SIGNAL, "Timed out waiting for signal 'done' after 30s"
         )
+
+
+@only("rust", because="The .NET server has no ReportsEngine:MaxSignalWait.")
+class LongestWaitTests(Case):
+    env = {"ReportsEngine__MaxSignalWait": "00:00:01"}
+
+    def test_a_longer_wait_is_cut_short_and_not_refused(self):
+        for options, ending in (({}, "1s, the longest this server waits"), ({"waitTimeoutSeconds": -0.001}, "1s, the longest this server waits"),
+                                ({"waitTimeoutSeconds": 1}, "1s"), ({"waitTimeoutSeconds": 0.5}, "0.5s")):
+            with self.subTest(options):
+                started = time.monotonic()
+                response = self.server.convert("<p>x", waitForSignal="done", **options)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assert_problem(
+                    response, 422, "SignalTimeout", NO_SIGNAL, f"Timed out waiting for signal 'done' after {ending}")
+        html = "<!DOCTYPE html><title>t</title><script>setTimeout(() => done(), 300)</script>"
+        self.assertEqual(self.server.pdf(html, waitForSignal="done", waitTimeoutSeconds=60).title, "t")
 
 
 def utf16(text):

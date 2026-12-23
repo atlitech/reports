@@ -26,6 +26,10 @@ use crate::{
     telemetry::{self, Metrics, TELEMETRY_NAME, category::BROWSER_MANAGER, engine_span},
 };
 
+/// How long a check may take before the browser counts as failing. The engine is ready while the first page
+/// opens, which takes a few hundredths of a second, and not while that hangs.
+const CHECK_PATIENCE: Duration = Duration::from_secs(2);
+
 /// Owns the engine's long-lived browser: starts it on first use, replaces it when it crashes,
 /// recycles it after a number of conversions or an age, and shuts it down cleanly.
 ///
@@ -33,9 +37,10 @@ use crate::{
 /// and closes when its last one ends, so running conversions finish undisturbed while new ones go to
 /// its replacement. One browser launches at a time, and everyone who needs it waits for that launch.
 ///
-/// A failed launch is remembered for the health check until one succeeds, and starts a retry loop:
-/// an engine whose readiness probe fails would otherwise get no conversions, and so no launch, ever
-/// again.
+/// A browser works if it opens pages: what fails later is the document's doing, also when it takes the
+/// browser along. A failed launch or page is remembered for the health check until a page opens, and
+/// checked again in the background: an engine whose readiness probe fails would otherwise get no
+/// conversions, and so no browser, ever again. The same check follows whenever a browser dies.
 pub(crate) struct BrowserManager {
     options: Arc<EngineOptions>,
     tuning: Tuning,
@@ -44,8 +49,8 @@ pub(crate) struct BrowserManager {
     state: Mutex<State>,
     /// Stops launches; cancelled once shutdown has drained.
     stopping: CancellationToken,
-    /// Stops the retry loop; cancelled as soon as shutdown starts.
-    retry_stopping: CancellationToken,
+    /// Stops the checks; cancelled as soon as shutdown starts.
+    checks_stopping: CancellationToken,
     /// Notified when a lease ends.
     released: Notify,
     /// The browsers being closed.
@@ -62,9 +67,15 @@ struct State {
     /// Browsers that only finish what they are doing.
     retired: Vec<Entry>,
     launch: Option<Launch>,
-    retrying: Option<JoinHandle<()>>,
-    failure: Option<LaunchFailure>,
-    failed_launches: u32,
+    /// The task that checks the browser until it works.
+    checking: Option<JoinHandle<()>>,
+    /// When the attempt under way began.
+    attempt_since: Option<Instant>,
+    /// Whether something happened since the last check that casts doubt on the browser.
+    is_doubtful: bool,
+    failure: Option<BrowserFailure>,
+    /// How many launches and checks have failed since a page opened.
+    failed_attempts: u32,
     idle_since: Option<Instant>,
     idle_timer: Option<JoinHandle<()>>,
     shutdown: Option<Shared<BoxFuture<'static, ()>>>,
@@ -78,12 +89,21 @@ struct Entry {
 
 type Launch = Shared<BoxFuture<'static, Result<(), EngineError>>>;
 
-/// Why the most recent launch failed.
+/// Why there is no browser that works.
 #[derive(Debug, Clone)]
-pub(crate) struct LaunchFailure {
+pub(crate) struct BrowserFailure {
     /// Without the engine's own remedy for a missing sandbox, which the health check adds.
     pub(crate) reason: String,
-    pub(crate) sandbox_unavailable: bool,
+    pub(crate) kind: FailureKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Launch,
+    /// A launch without a usable sandbox.
+    Sandbox,
+    /// The browser runs, but opens no page.
+    Page,
 }
 
 /// What the engine knows about its browser right now, for the health check.
@@ -92,8 +112,8 @@ pub(crate) struct BrowserStatus {
     pub(crate) shutting_down: bool,
     /// The generation and process ID of the browser new conversions go to.
     pub(crate) running: Option<(u32, u32)>,
-    pub(crate) failure: Option<LaunchFailure>,
-    pub(crate) failed_launches: u32,
+    pub(crate) failure: Option<BrowserFailure>,
+    pub(crate) failed_attempts: u32,
     pub(crate) retrying: bool,
 }
 
@@ -125,7 +145,7 @@ impl BrowserManager {
             metrics,
             state: Mutex::default(),
             stopping: CancellationToken::new(),
-            retry_stopping: CancellationToken::new(),
+            checks_stopping: CancellationToken::new(),
             released: Notify::new(),
             closing: TaskTracker::new(),
             runtime: OnceLock::new(),
@@ -134,6 +154,11 @@ impl BrowserManager {
 
     pub(crate) fn status(&self) -> BrowserStatus {
         let state = self.lock();
+        let is_stuck = |since: Instant| since.elapsed() > CHECK_PATIENCE;
+        let stuck = || BrowserFailure {
+            reason: "It is still trying.".to_owned(),
+            kind: FailureKind::Page,
+        };
         BrowserStatus {
             shutting_down: state.shutdown.is_some(),
             running: state
@@ -141,9 +166,12 @@ impl BrowserManager {
                 .as_ref()
                 .filter(|entry| entry.browser.is_alive())
                 .map(|entry| (entry.browser.generation(), entry.browser.process_id())),
-            failure: state.failure.clone(),
-            failed_launches: state.failed_launches,
-            retrying: state.retrying.is_some(),
+            failure: state
+                .failure
+                .clone()
+                .or_else(|| state.attempt_since.is_some_and(is_stuck).then(stuck)),
+            failed_attempts: state.failed_attempts,
+            retrying: state.checking.is_some(),
         }
     }
 
@@ -161,20 +189,38 @@ impl BrowserManager {
                 i64::from(lease.browser.generation()),
             );
             match lease.browser.create_page().await {
-                Ok(page) => return Ok((page, lease)),
+                Ok(page) => {
+                    self.works(lease.browser.generation());
+                    return Ok((page, lease));
+                }
                 Err(error)
                     if !retried && error.is_browser_unavailable() && !lease.browser.is_alive() =>
                 {
                     retried = true;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.page_failed(&error);
+                    return Err(error);
+                }
             }
         }
     }
 
-    /// Starts the browser now, if it is not running yet.
+    /// Starts the browser now, if it is not running yet. Whether it opens a page is found out in the
+    /// background.
     pub(crate) async fn warm_up(self: &Arc<Self>) -> Result<(), EngineError> {
-        self.acquire(false).await.map(drop)
+        let lease = self.acquire(false).await?;
+        self.check_soon();
+        drop(lease);
+        Ok(())
+    }
+
+    /// Finds out in the background whether a browser runs and opens a page, and if not, goes on until one
+    /// does. For whenever there is reason to doubt it.
+    pub(crate) fn check_soon(self: &Arc<Self>) {
+        let mut state = self.lock();
+        state.is_doubtful = true;
+        self.start_checking(&mut state);
     }
 
     /// Stops accepting conversions, waits for running ones, then closes every browser. Later calls
@@ -248,6 +294,7 @@ impl BrowserManager {
                 let lease = BrowserLease {
                     manager: Arc::clone(self),
                     browser,
+                    is_conversions: count_conversion,
                 };
                 return (Ok(Ok(lease)), recycled);
             }
@@ -261,6 +308,7 @@ impl BrowserManager {
                     let error = EngineError::unavailable(
                         "The browser keeps exiting right after it starts.",
                     );
+                    self.failed(&mut state, FailureKind::Launch, error.to_string());
                     return (Err(error), None);
                 }
             }
@@ -332,13 +380,14 @@ impl BrowserManager {
         }
     }
 
-    fn release(self: &Arc<Self>, generation: u32) {
+    fn release(self: &Arc<Self>, generation: u32, is_conversions: bool) {
         let mut state = self.lock();
         let is = |entry: &Entry| entry.browser.generation() == generation;
         if let Some(entry) = state.current.as_mut().filter(|entry| is(entry)) {
             entry.in_flight -= 1;
             let (browser, is_idle) = (Arc::clone(&entry.browser), entry.in_flight == 0);
-            if state.shutdown.is_none()
+            if is_conversions
+                && state.shutdown.is_none()
                 && let Some(runtime) = self.runtime.get()
             {
                 let _runtime = runtime.enter();
@@ -426,7 +475,7 @@ impl BrowserManager {
         parent: Span,
     ) -> Result<(), EngineError> {
         // Taking the lock also waits until the caller has stored this launch.
-        let attempt = self.lock().failed_launches + 1;
+        let attempt = self.lock().failed_attempts + 1;
         // A child of the conversion whose page needed the browser; a trace of its own otherwise.
         let span = engine_span!(
             parent: parent.id(),
@@ -473,7 +522,7 @@ impl BrowserManager {
         span: &Span,
     ) -> Result<(), EngineError> {
         let generation = browser.generation();
-        let failed_launches = {
+        {
             let mut state = self.lock();
             state.launch = None;
             if state.shutdown.is_some() {
@@ -495,24 +544,47 @@ impl BrowserManager {
                 conversions_started: 0,
                 in_flight: 0,
             });
-            state.failure = None;
-            std::mem::take(&mut state.failed_launches)
-        };
-        self.metrics.browser_launched();
-        if failed_launches > 0 {
-            tracing::info!(
-                target: BROWSER_MANAGER,
-                parent: span,
-                event_id = 310,
-                "Browser {generation} started after {failed_launches} failed launch(es); the engine can convert again"
-            );
         }
+        self.metrics.browser_launched();
         Ok(())
+    }
+
+    /// Notes that a browser has opened a page.
+    fn works(&self, generation: u32) {
+        let failed_attempts = {
+            let mut state = self.lock();
+            let is_current = |entry: &Entry| entry.browser.generation() == generation;
+            // An old browser says nothing about the one that new conversions go to.
+            if state.failure.is_none() || !state.current.as_ref().is_some_and(is_current) {
+                return;
+            }
+            state.failure = None;
+            std::mem::take(&mut state.failed_attempts)
+        };
+        tracing::info!(
+            target: BROWSER_MANAGER,
+            event_id = 310,
+            "Browser {generation} works after {failed_attempts} failed attempt(s); the engine can convert again"
+        );
+    }
+
+    /// Notes that a running browser opened no page.
+    fn page_failed(self: &Arc<Self>, error: &EngineError) {
+        self.failed(&mut self.lock(), FailureKind::Page, error.to_string());
+    }
+
+    fn failed(self: &Arc<Self>, state: &mut State, kind: FailureKind, reason: String) {
+        // What fails while the engine shuts down says nothing about the browser.
+        if state.shutdown.is_none() {
+            state.failed_attempts += 1;
+            state.failure = Some(BrowserFailure { reason, kind });
+            self.start_checking(state);
+        }
     }
 
     /// Remembers the failure and returns what those who waited for the launch are told.
     fn launch_failed(self: &Arc<Self>, error: EngineError) -> EngineError {
-        let canceled = matches!(error, EngineError::Canceled);
+        // Only shutdown cancels a launch.
         let failure = match error {
             EngineError::Canceled => EngineError::SHUTTING_DOWN,
             error if error.is_browser_unavailable() => error,
@@ -520,70 +592,92 @@ impl BrowserManager {
         };
         let mut state = self.lock();
         state.launch = None;
-        // A launch that shutdown cancelled says nothing about whether the browser can start.
-        if state.shutdown.is_none() && !canceled {
-            state.failed_launches += 1;
-            state.failure = Some(match &failure {
-                EngineError::SandboxUnavailable { detail } => LaunchFailure {
-                    reason: detail.clone(),
-                    sandbox_unavailable: true,
-                },
-                failure => LaunchFailure {
-                    reason: failure.to_string(),
-                    sandbox_unavailable: false,
-                },
-            });
-            if state.retrying.is_none() {
-                state.retrying = Some(tokio::spawn(Arc::clone(self).retry_launch()));
-            }
-        }
+        let (kind, reason) = match &failure {
+            EngineError::SandboxUnavailable { detail } => (FailureKind::Sandbox, detail.clone()),
+            failure => (FailureKind::Launch, failure.to_string()),
+        };
+        self.failed(&mut state, kind, reason);
         failure
     }
 
-    /// Retries a failed launch until one succeeds, this loop's or a conversion's, or shutdown starts.
-    async fn retry_launch(self: Arc<Self>) {
-        let stopping = self.retry_stopping.clone();
+    fn start_checking(self: &Arc<Self>, state: &mut State) {
+        if state.checking.is_none()
+            && state.shutdown.is_none()
+            && let Some(runtime) = self.runtime.get()
+        {
+            state.checking = Some(runtime.spawn(Arc::clone(self).check()));
+        }
+    }
+
+    /// Checks the browser until it works or shutdown starts.
+    async fn check(self: Arc<Self>) {
+        let stopping = self.checks_stopping.clone();
         tokio::select! {
             biased;
-            () = stopping.cancelled() => self.lock().retrying = None,
-            () = self.retry_launch_core() => {}
+            () = stopping.cancelled() => self.lock().checking = None,
+            () = self.check_until_it_works() => {}
         }
     }
 
-    async fn retry_launch_core(self: &Arc<Self>) {
-        let first_delay = self.tuning.launch_retry_delay;
-        let mut delay = first_delay;
-        while let Some(attempt) = self.next_retry() {
-            tracing::info!(
-                target: BROWSER_MANAGER,
-                event_id = 309,
-                "Retrying the browser launch in {delay} (attempt {attempt})"
-            );
-            sleep(delay.limit().unwrap_or(Duration::MAX)).await;
-            // A conversion may have launched the browser in the meantime.
-            if self.next_retry().is_none() {
-                return;
-            }
-            // Leased like warm-up: a launch already under way is waited for, not duplicated. A
-            // launch that fails has logged and traced why.
-            delay = match self.warm_up().await {
-                Ok(()) => first_delay,
-                Err(_) => TimeSpan::from_ticks(
+    async fn check_until_it_works(self: &Arc<Self>) {
+        let mut delay = self.tuning.launch_retry_delay;
+        while let Some(failed_attempts) = self.needs_check() {
+            if failed_attempts > 0 {
+                tracing::info!(
+                    target: BROWSER_MANAGER,
+                    event_id = 309,
+                    "Trying the browser again in {delay} (attempt {})",
+                    failed_attempts + 1
+                );
+                sleep(delay.limit().unwrap_or(Duration::MAX)).await;
+                // A conversion may have found it working in the meantime.
+                if self.needs_check().is_none() {
+                    return;
+                }
+                delay = TimeSpan::from_ticks(
                     (delay.ticks() * 2).min(self.tuning.max_launch_retry_delay.ticks()),
-                ),
-            };
+                );
+            }
+            {
+                let mut state = self.lock();
+                state.is_doubtful = false;
+                state.attempt_since = Some(Instant::now());
+            }
+            self.check_once(failed_attempts > 0).await;
+            self.lock().attempt_since = None;
         }
     }
 
-    /// The number of the next attempt, or `None` when retrying is over. The loop ends in the same
-    /// lock that decides it, so a launch that fails afterwards starts a new one.
-    fn next_retry(&self) -> Option<u32> {
+    /// The number of failed attempts so far, or `None` when there is nothing left to check. The task ends in
+    /// the same lock that decides it, so whatever happens afterwards starts a new one.
+    fn needs_check(&self) -> Option<u32> {
         let mut state = self.lock();
-        if state.shutdown.is_none() && state.failure.is_some() {
-            return Some(state.failed_launches + 1);
+        if state.shutdown.is_none() && (state.is_doubtful || state.failure.is_some()) {
+            return Some(state.failed_attempts);
         }
-        state.retrying = None;
+        state.checking = None;
         None
+    }
+
+    /// Launches the browser if none runs, and has it open a page. One that fails `again` is replaced.
+    async fn check_once(self: &Arc<Self>, again: bool) {
+        // A launch already under way is waited for, not duplicated. One that fails has noted and logged why.
+        let Ok(lease) = self.acquire(false).await else {
+            return;
+        };
+        let generation = lease.browser.generation();
+        match lease.browser.check().await {
+            Ok(()) => self.works(generation),
+            // One that has died is replaced by the next attempt anyway.
+            Err(error) => {
+                self.page_failed(&error);
+                let mut state = self.lock();
+                let is_current = |entry: &Entry| entry.browser.generation() == generation;
+                if again && state.current.as_ref().is_some_and(is_current) {
+                    self.retire_current(&mut state);
+                }
+            }
+        }
     }
 
     /// Cleans up after a browser that exited or disconnected on its own.
@@ -597,6 +691,9 @@ impl BrowserManager {
             };
             // Otherwise the engine closed it.
             let Some(entry) = entry else { return };
+            // Whatever killed it, the next one has to work.
+            state.is_doubtful = true;
+            self.start_checking(&mut state);
             // Conversions still running on it fail on their own as the connection closes. Kill
             // whatever is left of the process right away.
             self.close(Arc::clone(&entry.browser));
@@ -605,7 +702,7 @@ impl BrowserManager {
         tracing::warn!(
             target: BROWSER_MANAGER,
             event_id = 303,
-            "Browser {generation} (process {}) exited or disconnected unexpectedly; the next conversion starts a new one",
+            "Browser {generation} (process {}) exited or disconnected unexpectedly; a new one starts",
             browser.process_id()
         );
         self.metrics.browser_crashed();
@@ -641,10 +738,10 @@ impl BrowserManager {
 
     async fn shut_down_core(self: Arc<Self>) {
         // Nothing may start a browser from now on.
-        self.retry_stopping.cancel();
-        let retrying = self.lock().retrying.take();
-        if let Some(retrying) = retrying {
-            drop(retrying.await);
+        self.checks_stopping.cancel();
+        let checking = self.lock().checking.take();
+        if let Some(checking) = checking {
+            drop(checking.await);
         }
 
         let drain = self.options.browser.shutdown_timeout.limit();
@@ -726,15 +823,18 @@ async fn close_when_idle(manager: Weak<BrowserManager>, since: Instant, idle_tim
     }
 }
 
-/// A conversion's hold on the browser it runs in; dropping it releases it.
+/// The hold of a conversion or a check on the browser it runs in; dropping it releases it.
 pub(crate) struct BrowserLease {
     manager: Arc<BrowserManager>,
     browser: Arc<BrowserInstance>,
+    /// The end of a conversion is the time to open the next one's page.
+    is_conversions: bool,
 }
 
 impl Drop for BrowserLease {
     fn drop(&mut self) {
-        self.manager.release(self.browser.generation());
+        self.manager
+            .release(self.browser.generation(), self.is_conversions);
     }
 }
 

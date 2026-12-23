@@ -1,4 +1,9 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    path::Path,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use reports_core::{PdfOptions, PdfSink, TimeSpan};
 use serde::Deserialize;
@@ -6,7 +11,10 @@ use tokio::{runtime::Handle, sync::Notify, time::timeout};
 use tracing::{Instrument, Span};
 
 use crate::{
-    devtools::{Connection, Session, json::members},
+    devtools::{
+        Connection, Message, Session,
+        json::{members, string_contents},
+    },
     document::Life,
     error::EngineError,
     loading::Loading,
@@ -34,6 +42,11 @@ const FONTS_SCRIPT: &str = "document.fonts.ready.then(() => false)";
 /// The name of the engine's own JavaScript world in every frame. It shares the document with the page, but
 /// no global: whatever a page does to `Promise` or `getAnimations`, the engine's are intact.
 pub(crate) const WORLD: &str = "atli-reports";
+
+/// What V8 calls the engine's own scripts, so that they can be told from all others, including those without
+/// any name, such as `javascript:` URLs. Nobody can guess it: it is another one in each process.
+static SCRIPT_NAME: LazyLock<String> =
+    LazyLock::new(|| format!("reports-engine-{:016x}", RandomState::new().hash_one(0)));
 
 /// The frames drawn before looking for animations. Scripts often start them in the next frame, or the one
 /// after it so that the browser notices the change, and events such as `animationend` come with a frame.
@@ -156,19 +169,20 @@ impl IsolatedPage {
     ///   alone: only it reports a WebSocket that Chrome refuses before the proxy sees it. Requests are
     ///   still intercepted, and the proxy and the browser's switches still close every other way out.
     ///   It is turned off here, not on for the others, so that a waiting page is never without it.
-    /// - In exchange, V8 tells when it compiles anything, which nothing can run without. That document was
-    ///   misjudged, and its conversion fails instead of going on with less protection than it needs.
+    /// - In exchange, V8 tells when it compiles anything but the engine's own scripts, which nothing can run
+    ///   without. That document was misjudged, and its conversion fails instead of going on with less
+    ///   protection than it needs.
     pub(crate) async fn hold_still(&self, window: i32) -> Result<(), EngineError> {
         let session = &self.session;
         session.subscribe(|session, method, parameters| {
-            // The engine's own script, which waits for the page to load, has no URL.
-            let is_foreign = |(name, value): (&[u8], std::ops::Range<usize>)| {
-                name == b"url" && &parameters[value] != b"\"\""
+            let is_own = |(name, value): (&[u8], std::ops::Range<usize>)| {
+                name == b"url"
+                    && string_contents(&parameters[value]) == Some(SCRIPT_NAME.as_bytes())
             };
             if matches!(
                 method,
                 "Debugger.scriptParsed" | "Debugger.scriptFailedToParse"
-            ) && members(parameters).flatten().any(is_foreign)
+            ) && !members(parameters).flatten().any(is_own)
             {
                 session.fail(&EngineError::Unexpected(
                     "The document ran a script, but was taken for one without any.".to_owned(),
@@ -311,10 +325,7 @@ impl IsolatedPage {
             Some(world) => world,
             None => create_world(session, frame).await?,
         };
-        let evaluate = session
-            .message("Runtime.evaluate")
-            .string("expression", script)
-            .int("contextId", world)
+        let evaluate = evaluate(session, script, world)
             .bool("awaitPromise", true)
             .bool("returnByValue", true);
         let evaluated: Evaluated = serde_json::from_slice(&session.send(evaluate).await?)
@@ -374,11 +385,7 @@ impl IsolatedPage {
         // A request that the document made up to now may be reported after the PDF. The page answers in turn,
         // and nothing is sent before it has. In the engine's world, because a page without scripts has no
         // other one, and making one takes a millisecond.
-        let last_word = self
-            .session
-            .message("Runtime.evaluate")
-            .string("expression", "0")
-            .int("contextId", self.setup.world);
+        let last_word = evaluate(&self.session, "0", self.setup.world);
         let last_word = self.session.start(last_word)?;
         let span = engine_span!(
             parent: Span::current().id(),
@@ -453,6 +460,17 @@ impl PageResources {
         self.session.detach();
         dispose_context(&self.connection, &self.context_id).await;
     }
+}
+
+/// The command that runs a script of the engine in a world of its own.
+fn evaluate(session: &Session, script: &str, world: i32) -> Message {
+    session
+        .message("Runtime.evaluate")
+        .string(
+            "expression",
+            &format!("{script}\n//# sourceURL={}", *SCRIPT_NAME),
+        )
+        .int("contextId", world)
 }
 
 /// Makes the engine's own JavaScript world in a frame.

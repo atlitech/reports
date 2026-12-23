@@ -51,7 +51,7 @@ IMAGES = {
 }
 # Variants that only run when they are named: one image under a second name, and with a setting.
 EXTRA_IMAGES = {"rust-b": IMAGES["rust"], "rust-pipe": IMAGES["rust"]}
-SETTINGS = {"rust-pipe": {"ReportsEngine__Browser__Transport": "Pipe"}}
+SETTINGS = {name: {"ReportsEngine__Browser__Transport": transport} for name, transport in (("rust", "WebSocket"), ("rust-b", "WebSocket"), ("rust-pipe", "Pipe"))}
 # Suites A to C keep at most eight of this machine's ten CPUs busy; suite D fills eight.
 BUSY_LOAD = 12
 LIMITS = ["--cpus", "2", "--memory", "2g", "--memory-swap", "2g"]
@@ -1030,6 +1030,8 @@ def trace(options):
                     images[variant], "--network", NETWORK, *LIMITS, "--volume", f"{WORK / 'bin'}:/bench:ro",
                     "--volume", f"{logs}:/traces",
                     *settings({
+                        # The recorder speaks no other. The commands are the same over a pipe.
+                        **SETTINGS["rust"],
                         "ReportsEngine__Browser__ExecutablePath": "/bench/devtools-recorder",
                         prefix + "RECORDER_BROWSER": path,
                         prefix + "RECORDER_LOG": f"/traces/{log.name}",
@@ -1042,6 +1044,8 @@ def trace(options):
                 remove(f"{PREFIX}-server")
             traces[variant, browser] = read_trace(log.read_text())
     reference = traces[next(iter(traces))[0], "chrome"]
+    if not all(found["pages"] for found in traces.values()):
+        sys.exit(f"A browser was asked for no page. See {logs}")
     good = True
     for (variant, browser), found in traces.items():
         parts = {"commands": found["pages"] == reference["pages"], "browser commands": found["browser"] == reference["browser"]}

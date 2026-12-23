@@ -8,7 +8,7 @@ request that was sent although the conversion was refused.
 import pathlib
 import unittest
 
-from .case import DENIED, Case, deviates, either
+from .case import DENIED, Case, deviates, either, only
 from .server import LABEL, RUN, Server, Target, docker, wait_for
 
 SCRIPT = pathlib.Path(__file__).with_name("assets.pl")
@@ -120,6 +120,7 @@ SILENT = {
     "a local file": 'location = "file:///etc/passwd"',
     "a frame with a local file": 'const f = document.createElement("iframe"); f.src = "file:///etc/passwd"; document.body.append(f)',
     "a connection ahead of need": f'const l = document.createElement("link"); l.rel = "preconnect"; l.href = "{ASSETS}"; document.head.append(l)',
+    "a web socket in a worker": 'const w = new Worker(URL.createObjectURL(new Blob(["new WebSocket(\'ws://assets.test/socket\')"])))',
     "WebRTC": 'const p = new RTCPeerConnection({iceServers: [{urls: "stun:assets.test:80"}]}); p.createDataChannel("x");'
               " p.createOffer().then(o => p.setLocalDescription(o))",
 }
@@ -155,6 +156,17 @@ class DisabledTests(NetworkCase):
                 document = self.server.pdf(self.script(code), waitForSignal="done")
                 self.assertEqual((document.title, document.text), ("original", ""))
                 self.assertEqual(self.reached(), [])
+
+    @only("rust", because="With .NET, Chrome announces a peer connection's addresses to the local network (mDNS).")
+    def test_a_peer_connection_sends_no_multicast(self):
+        def sent():
+            names, values = (line.split() for line in self.server.shell("grep ^IpExt: /proc/net/netstat").splitlines())
+            return int(dict(zip(names, values))["OutMcastPkts"])
+
+        before = sent()
+        self.server.pdf(self.script("const p = new RTCPeerConnection(); p.createDataChannel('x');"
+                                    " p.createOffer().then(o => p.setLocalDescription(o))"), waitForSignal="done")
+        self.assertEqual(sent(), before)
 
     def test_inline_resources_work(self):
         svg = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='96' height='96'%3E%3Crect width='96' height='96' fill='blue'/%3E%3C/svg%3E"
