@@ -38,6 +38,9 @@ pub struct Browser {
     sent: u64 = 0
     inbox: std.bytes.Bytes
     scanned: u64 = 0
+    /// The message that arrives is too long. It is thrown away but for its last bytes, which are here.
+    skips: bool = false
+    tail: std.bytes.Bytes
     next_command: u64 = 1
     commands: Map<u64, Command>
     /// It has answered.
@@ -57,7 +60,52 @@ pub struct Browser {
 }
 
 pub fn Browser.none() -> Browser {
-    Browser { outbox: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), commands: Map.new() }
+    Browser { outbox: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), commands: Map.new() }
+}
+
+/// The longest message that is read. One document with a script can make Chrome send one of any size: it reports every
+/// request with its URL, `data:` URLs included.
+pub const MAX_MESSAGE: u64 = 67_108_864
+/// What is kept of the end of a longer one. Whom it is about stands there.
+const TAIL: u64 = 1024
+
+/// Throws away what has arrived of a message that is too long, up to its end. Returns whether that was there.
+pub fn Browser.skip(mut browser: Browser, mut inbox: std.bytes.Bytes) -> bool {
+    let end = std.bytes.find_byte(inbox, 0, inbox.len(), 0)
+    let from = if end > TAIL { end - TAIL } else { 0 }
+    browser.tail.push_bytes(inbox.view_of()[from..end])
+    if browser.tail.len() > TAIL { let more = browser.tail.len() - TAIL; browser.tail.consume(more) }
+    if end == inbox.len() { inbox.clear(); return false }
+    inbox.consume(end + 1)
+    browser.skips = false
+    true
+}
+
+/// The session at the end of a message, or nothing.
+pub fn session_of(tail: str) -> str {
+    let parts = tail.split("\"sessionId\":\"")
+    if parts.len() < 2 { return "" }
+    let last = parts[parts.len() - 1]
+    if !last.ends_with("\"}") { return "" }
+    let session = last[0..last.len() - 2].clone()
+    if session.contains("\"") { "" } else { session }
+}
+
+test "a message that is too long is skipped, and it is known whose it was" {
+    let browser = Browser.none()
+    browser.skips = true
+    for _ in 0..5u64 {
+        let part = std.bytes.Bytes.new()
+        for _ in 0..900u64 { part.push_byte('x') }
+        assert !browser.skip(mut part)
+        assert part.len() == 0
+    }
+    let last = std.bytes.Bytes.new()
+    last.push_str("\"},\"sessionId\":\"ABC\"}\0{\"id\":1}")
+    assert browser.skip(mut last)
+    assert last.to_str()? == "{\"id\":1}" && !browser.skips
+    assert browser.tail.len() <= 1024 && session_of(std.text.from_utf8_lossy(browser.tail)) == "ABC"
+    for other in ["", "{\"id\":1,\"result\":{}}", "\"sessionId\":\"A\",\"x\":\"b\"}"] { assert session_of(other) == "" }
 }
 
 /// The start of a command, up to its parameters. `finish_command` ends it.

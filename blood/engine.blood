@@ -354,6 +354,24 @@ pub fn on_message(mut s: Server, message: [u8]) needs { std.sys.Clock, std.sys.S
     on_event(mut s, page, session, method, parameters)?
 }
 
+/// A message was too long to be read. Whom it is about cannot go on, and nobody else is concerned.
+pub fn on_skipped(mut s: Server) needs { std.sys.Clock, std.sys.Stdio } {
+    let session = session_of(std.text.from_utf8_lossy(s.browser.tail))
+    s.browser.tail.clear()
+    std.sys.Stdio.eprintln("Chrome sent a message of more than ${MAX_MESSAGE / 1_048_576} MiB, which was skipped")
+    let at: Option<u64> = if session.is_empty() { .None } else { s.pages.find_index { page => page.session == session } }
+    let .Some(found) = at else {
+        // It was about a page that is gone, or about all of them.
+        if session.is_empty() { s.browser.broken = true }
+        return
+    }
+    let page = s.pages[found].id
+    match s.job_at(page) {
+        .Some(i) => fail_job(mut s, i, .RenderFailed, "${stage_of(s.jobs[i].step)}: The document made the browser send a message of more than ${MAX_MESSAGE / 1_048_576} MiB."),
+        .None => { discard_page(mut s, page); schedule(mut s) },
+    }
+}
+
 priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad } {
     if method == "Fetch.requestPaused" {
         let url = parameters.field("request")?.str_or("url", "")?

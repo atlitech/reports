@@ -322,11 +322,16 @@ priv fn read_browser(mut s: Server, mut poll: std.sys.Poller)
         }
         // No writer yet, or none any more.
         if n == 0 { break s.browser.works }
-        if n < 65_536 { break false }
+        // The clients have their turn, too.
+        if n < 65_536 || s.browser.inbox.len() - s.browser.scanned > 4_194_304 { break false }
     }
     let _ = std.os.into_raw(move fd)
     // The messages are handled with nothing else in hand, so they leave the browser first.
     let inbox = std.mem.replace(mut s.browser.inbox, std.bytes.Bytes.new())
+    if s.browser.skips {
+        s.browser.scanned = 0
+        if s.browser.skip(mut inbox) { on_skipped(mut s) }
+    }
     let from: u64 = 0
     let at = s.browser.scanned
     loop {
@@ -337,7 +342,19 @@ priv fn read_browser(mut s: Server, mut poll: std.sys.Poller)
         at = from
     }
     if s.browser.pid != 0 {
-        inbox.consume(from)
+        if from > 2_097_152 {
+            // It was a large one, and its memory is not needed again soon.
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(inbox.view_of()[from..])
+            inbox = move rest
+        } else {
+            inbox.consume(from)
+        }
+        if inbox.len() > MAX_MESSAGE {
+            s.browser.skips = true
+            let _ = s.browser.skip(mut inbox)
+            inbox = std.bytes.Bytes.new()
+        }
         s.browser.scanned = inbox.len()
         s.browser.inbox = move inbox
     }
