@@ -67,12 +67,16 @@ async function recordWith(browser: string, path: string, image: string): Promise
     // The stub reports these for every document, Chrome for the one that has them.
     ReportsEngine__Browser__EnvironmentVariables__FAKE_BROWSER_IMAGES: imageUrls("images"),
   };
+  // Our own choice: OrbStack publishes a port that another program on the Mac already has.
+  using probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const { port } = probe;
+  probe.stop();
   await docker(
-    "run", "--detach", "--name", name, "--security-opt", `seccomp=${SECCOMP}`, "--cpus", 2, "--memory", "2g", "--memory-swap", "2g", "--publish", "127.0.0.1::8080",
+    "run", "--detach", "--name", name, "--security-opt", `seccomp=${SECCOMP}`, "--cpus", 2, "--memory", "2g", "--memory-swap", "2g", "--publish", `127.0.0.1:${port}:8080`,
     "--volume", `${join(WORK, "bin")}:/bench:ro`, "--volume", `${directory}:/traces`,
     ...Object.entries(variables).flatMap(([variable, value]) => ["--env", `${variable}=${value}`]), image,
   );
-  const address = `http://${(await docker("port", name, "8080")).split("\n")[0]}`;
+  const address = `http://127.0.0.1:${port}`;
   const isReady = () => fetch(`${address}/health/ready`).then((response) => response.ok, () => false);
   for (const limit = Date.now() + 60_000; !(await isReady()); await Bun.sleep(100)) {
     if (Date.now() > limit) throw new Stop(`${browser}: the server did not become ready.\n${await docker("logs", "--tail", 20, name)}`);

@@ -49,7 +49,7 @@ cannot work stops the start and is named with its value and what is allowed.
 | What | Command | Needs |
 | --- | --- | --- |
 | Format, lint, and all tests | `rust/check.sh`, or for one crate `rust/check.sh -p reports-server`; with `--quick` first, without the tests that start Chrome | Rust and [Bun](https://bun.sh) 1.5.0; tests with a browser pass without one and say so |
-| What clients see, against an image | `python3 rust/conformance/run.py --server rust --image reports-server-rust` | Docker |
+| What clients see, against an image | `bun rust/conformance/run.ts --server rust --image reports-server-rust` | Docker and Bun |
 | The .NET client, against an image | `rust/conformance-dotnet-client/run.sh reports-server-rust` | Docker and the .NET SDK |
 | The image itself | `.github/scripts/smoke-test-rust-image.sh reports-server-rust` | Docker |
 

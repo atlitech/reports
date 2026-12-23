@@ -35,8 +35,8 @@ step test cargo test "${scope[@]}" --locked --no-fail-fast ${tests[@]+"${tests[@
 if [ -n "${REPORTS_TEST_PIPE:-}" ]; then
   step chrome-pipe cargo test -p reports-engine --locked chrome
 fi
-# The scripts: bench/ and the types of conformance/, whose tests need an image.
+# The scripts: bench/ and conformance/, whose suite itself needs an image.
 step packages bun install --frozen-lockfile
 step types bun run tsc --noEmit
-step bench bun test bench
+step scripts bun test bench conformance
 exit $failed

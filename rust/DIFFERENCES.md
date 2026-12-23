@@ -28,6 +28,8 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   Chromium's own syntax; and paper sides outside 0.01 to 910 inches. Chrome prints nothing larger than that, and a side
   close to zero crashed the whole browser. A page range past the end of the document is still a 500, because only
   printing can tell.
+- **C** WebGL canvases are printed. With the .NET server they are mostly empty, unless the page keeps the drawing buffer
+  (`preserveDrawingBuffer`).
 - **C** What moves is printed at its end: CSS animations and transitions, those of scripts (`element.animate`), and those in
   SVG, also in frames and open shadow trees. Handlers such as `onanimationend` run first, and what they start is ended as
   well, up to ten times in a row. What repeats for ever, is paused, or follows the scroll position stays as it is. This
