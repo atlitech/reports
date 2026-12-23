@@ -94,6 +94,9 @@ priv fn run(move settings: Settings)
     loop {
         keep_browser(mut s, mut poll)
         let wait = on_time(mut s)
+        let now = std.sys.Clock.now()
+        let client = watch_clients(mut s, now)
+        if client < std.u64.MAX { wait = .Some(std.num.min(wait ?? std.u64.MAX, client - now)) }
         if s.browser.pid == 0 || !s.browser.works { wait = .Some(std.num.min(wait ?? 50_000_000, 50_000_000)) }
         // In this order: a client that has taken its part of a PDF makes the server ask Chrome for the next.
         flush_clients(mut s, mut poll)
@@ -272,25 +275,31 @@ priv fn listen(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError }
     raw
 }
 
-priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller, scrapes: bool) needs { std.sys.Net, std.sys.Poll } {
+/// So many may be connected at once. Each takes a descriptor, and Chrome needs some, too.
+const MAX_CLIENTS: u64 = 1000
+
+priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller, scrapes: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let door = if scrapes { s.metrics_listener } else { s.listener }
     while door >= 0 {
         let listener = std.os.from_raw(door)
         let next = try std.sys.Net.accept_nonblocking(listener)
         let _ = std.os.into_raw(move listener)
         let fd = match move next { .Ok(client) => std.os.into_raw(move client), .Err(_) => return }
+        if s.clients.len() >= MAX_CLIENTS { close_raw(fd); continue }
         let id = s.take_id()
         let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
-        if watched { s.clients.push(Client { id, fd, scrapes, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) } else { close_raw(fd) }
+        if watched { s.clients.push(Client { id, fd, scrapes, since: std.sys.Clock.now(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) } else { close_raw(fd) }
     }
 }
 
 priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let .Some(at) = client_at(s, id) else { return }
     let fd = std.os.from_raw(s.clients[at].fd)
+    if s.clients[at].rx.len() == 0 && !s.clients[at].busy && !s.clients[at].lingers { s.clients[at].since = std.sys.Clock.now() }
     loop {
-        // One request in hand is enough; the rest can wait in the socket.
-        if s.clients[at].rx.len() > s.settings.max_body + 65_536 { break }
+        if s.clients[at].lingers { s.clients[at].rx.clear() }
+        // Only told that it is gone: nobody listens to what it says.
+        if !wants_more(s, at) { s.clients[at].broken = true; break }
         let n = try { std.sys.Net.recv_upto(fd, mut s.clients[at].rx, 262_144)? } catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .WouldBlock) { s.clients[at].broken = true }
@@ -301,7 +310,12 @@ priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, 
         if n < 65_536 { break }
     }
     let _ = std.os.into_raw(move fd)
-    if !s.clients[at].broken { take_requests(mut s, id) }
+    if !s.clients[at].broken && !s.clients[at].lingers { take_requests(mut s, id) }
+}
+
+/// Whether to read from a client. One request in hand is enough; the next can wait in the socket.
+priv fn wants_more(s: Server, at: u64) -> bool {
+    s.clients[at].lingers || s.clients[at].rx.len() <= if s.clients[at].busy { 65_536 } else { s.settings.max_body + 65_536 }
 }
 
 /// Sends every client what its socket takes, and lets go of those that are done or gone.
@@ -326,7 +340,19 @@ priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.N
             s.clients[at].tx.clear()
             s.clients[at].sent = 0
         }
-        if s.clients[at].broken || (s.clients[at].closing && is_sent && !s.clients[at].busy) {
+        if is_sent && !s.clients[at].busy && s.clients[at].caller.is_empty() && !s.clients[at].slot.is_empty() {
+            s.clients[at].slot = ""
+            s.clients[at].since = std.sys.Clock.now()
+        }
+        if s.clients[at].closing && s.clients[at].unread && is_sent && !s.clients[at].busy && !s.clients[at].lingers {
+            // Closed with something unread, the connection would be reset, and the answer lost.
+            let half = std.os.from_raw(raw)
+            std.sys.Net.shutdown_write(half) catch { std.sys.IoError { .. } => { s.clients[at].broken = true } }
+            let _ = std.os.into_raw(move half)
+            s.clients[at].lingers = true
+            s.clients[at].until = std.sys.Clock.now() + LINGER
+        }
+        if s.clients[at].broken || (s.clients[at].closing && is_sent && !s.clients[at].busy && !s.clients[at].lingers) {
             std.sys.Poll.deregister(mut poll, raw) ?? ()
             close_raw(raw)
             let _ = s.clients.swap_remove(at) ?? { return }
@@ -334,13 +360,17 @@ priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.N
             if s.jobs.find_index({ job => job.client == id }) is .Some(i) { end_job(mut s, i, 499, "Canceled") }
             continue
         }
-        if !is_sent != s.clients[at].watches_writing {
+        let reads = wants_more(s, at)
+        if !is_sent != s.clients[at].watches_writing || reads != s.clients[at].watches_reading {
             s.clients[at].watches_writing = !is_sent
-            let interest = std.sys.Interest.of(.Readable)
-            if !is_sent { interest = interest.with(.Writable) }
-            std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: id }, interest) ?? ()
+            s.clients[at].watches_reading = reads
+            // It cannot watch for nothing, and with something to send writing is the next thing that happens.
+            let interest = if reads { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+            if reads && !is_sent { interest = interest.with(.Writable) }
+            if !reads && is_sent { std.sys.Poll.deregister(mut poll, raw) ?? () }
+            else { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: id }, interest) catch { std.sys.IoError { .. } => std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: id }, interest) ?? () } }
         }
-        if is_sent {
+        if is_sent && !s.clients[at].lingers {
             resume(mut s, id)
             // The next request may have come with this one.
             if !s.clients[at].busy && s.clients[at].rx.len() > 0 { take_requests(mut s, id) }

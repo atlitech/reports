@@ -12,15 +12,27 @@ pub struct ApiKey {
     expires: i64
 }
 
-pub struct CallerLimit { caller: str, requests: u64 }
+/// What one caller may do.
+@derive(Copy)
+pub struct Limits {
+    /// Under way at once, from the upload to the last byte of the response.
+    requests: u64
+    /// Bytes in one body.
+    body: u64
+    /// Nanoseconds from the head of the request to the last byte of the response.
+    timeout: u64
+}
+
+pub struct CallerLimit { caller: str, limits: Limits }
 
 pub struct Callers {
     /// Everybody may do everything.
     open: bool
     keys: Vec<ApiKey> = []
-    /// How many requests a caller may have under way, and all of them together.
-    each: u64 = 4
+    /// For everybody without limits of their own.
+    each: Limits = Limits { requests: 4, body: 10_485_760, timeout: 90_000_000_000 }
     own: Vec<CallerLimit> = []
+    /// How many requests all callers together may have under way.
     together: u64 = 128
 }
 
@@ -38,7 +50,7 @@ pub fn read_callers() -> Callers needs { std.sys.Env } fails { BadSetting } {
     let mode = text_setting(name, "")
     let callers = Callers {
         open: mode == "None"
-        each: number_setting("ReportsServer__Limits__MaxConcurrentRequestsPerCaller", 4)?
+        each: read_limits("ReportsServer", Limits { requests: 4, body: 10_485_760, timeout: 90_000_000_000 })?
         together: number_setting("ReportsServer__MaxConcurrentRequests", 128)?
     }
     // There is no default. Without authentication everybody who reaches the port may convert, so somebody has to say so.
@@ -46,7 +58,7 @@ pub fn read_callers() -> Callers needs { std.sys.Env } fails { BadSetting } {
     for i in 0..1000u64 {
         let own = text_setting("ReportsServer__Callers__${i}__CallerId", "")
         if own.is_empty() { break }
-        callers.own.push(CallerLimit { caller: move own, requests: number_setting("ReportsServer__Callers__${i}__Limits__MaxConcurrentRequestsPerCaller", callers.each)? })
+        callers.own.push(CallerLimit { caller: move own, limits: read_limits("ReportsServer__Callers__$i", callers.each)? })
     }
     if callers.open { return callers }
     for i in 0..1000u64 {
@@ -76,6 +88,14 @@ pub fn read_callers() -> Callers needs { std.sys.Env } fails { BadSetting } {
     callers
 }
 
+priv fn read_limits(section: str, usual: Limits) -> Limits needs { std.sys.Env } fails { BadSetting } {
+    Limits {
+        requests: number_setting("${section}__Limits__MaxConcurrentRequestsPerCaller", usual.requests)?
+        body: number_setting("${section}__Limits__MaxRequestBodyBytes", usual.body)?
+        timeout: time_setting("${section}__Limits__RequestTimeout", usual.timeout / 1_000_000)?
+    }
+}
+
 priv fn is_url_safe(id: str) -> bool {
     let bytes: [u8] = id
     for c in bytes { if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false } }
@@ -101,9 +121,8 @@ pub fn Callers.admit(callers: Callers, credential: str, permission: str, now: i6
 
 pub const ANONYMOUS: str = "anonymous"
 
-/// How many requests this caller may have under way.
-pub fn Callers.limit_of(callers: Callers, caller: str) -> u64 {
-    match callers.own.find_index({ own => own.caller == caller }) { .Some(at) => callers.own[at].requests, .None => callers.each }
+pub fn Callers.limits_of(callers: Callers, caller: str) -> Limits {
+    match callers.own.find_index({ own => own.caller == caller }) { .Some(at) => callers.own[at].limits, .None => callers.each }
 }
 
 priv fn test_callers() -> Callers {
@@ -115,7 +134,7 @@ priv fn test_callers() -> Callers {
     Callers {
         open: false
         keys: [ApiKey { id: "app", hash: move hash, caller: "billing", permissions: ["reports.convert"], enabled: true, expires: 0 }, move old, move off]
-        own: [CallerLimit { caller: "billing", requests: 9 }]
+        own: [CallerLimit { caller: "billing", limits: Limits { requests: 9, body: 1, timeout: 1 } }]
     }
 }
 
@@ -127,5 +146,5 @@ test "only the right credential is let in" {
     for bad in ["", "app", "app.", ".$secret", "app.short", "app.${secret}x", "new.$secret", "old.$secret", "off.$secret", "APP.$secret"] {
         assert callers.admit(bad, "reports.convert", 10) is .Unknown(_)
     }
-    assert callers.limit_of("billing") == 9 && callers.limit_of("other") == 4
+    assert callers.limits_of("billing").requests == 9 && callers.limits_of("other").requests == 4
 }

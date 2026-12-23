@@ -10,6 +10,7 @@ pub struct Settings {
     queue_timeout: u64
     conversion_timeout: u64
     command_timeout: u64
+    /// Bytes in one body, whoever sends it.
     max_body: u64
     /// The longest a document may wait for its signal, or 0.
     max_signal_wait: u64
@@ -44,7 +45,7 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Bad
         queue_timeout: time_setting("ReportsEngine__Concurrency__QueueTimeout", 30_000)?
         conversion_timeout: time_setting("ReportsEngine__ConversionTimeout", 60_000)?
         command_timeout: time_setting("ReportsEngine__Browser__CommandTimeout", 30_000)?
-        max_body: number_setting("ReportsServer__Limits__MaxRequestBodyBytes", 10_485_760)?
+        max_body: number_setting("Kestrel__Limits__MaxRequestBodySize", 30_000_000)?
         max_signal_wait: time_setting("ReportsEngine__MaxSignalWait", 0)?
         offline: network == "Disabled"
         callers: move callers
@@ -77,7 +78,7 @@ pub fn number_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } fai
 }
 
 /// Nanoseconds, from `hours:minutes:seconds`.
-priv fn time_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+pub fn time_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
     let value = text_setting(name, "")
     if value.is_empty() { return fallback_ms * 1_000_000 }
     parse_time(value) ?? fail BadSetting { name: name.clone(), value: value.clone() }

@@ -18,11 +18,28 @@ pub struct Client {
     continued: bool = false
     /// Who sends the request whose body is still arriving.
     caller: str = ""
+    trace: str = ""
+    /// Whose place its conversion takes, from the head of the request to the last byte of the response.
+    slot: str = ""
+    /// When it connected, was last answered in full, or began the request that is still arriving.
+    since: u64
+    /// When its request has to be answered.
+    until: u64 = 0
+    /// Where the next chunk of the body begins, and how much there is before it.
+    chunk: u64 = 0
+    length: u64 = 0
+    /// It speaks HTTP/1.0, which has no chunks.
+    is_old: bool = false
+    /// It has been refused, and may still be sending.
+    unread: bool = false
+    /// Everything is sent. What still comes is thrown away until it has read that, too.
+    lingers: bool = false
     /// Close once everything is sent.
     closing: bool = false
     /// Close now.
     broken: bool = false
     watches_writing: bool = false
+    watches_reading: bool = true
 }
 
 @derive(Copy, Eq, Show, std.Name)
@@ -48,7 +65,7 @@ pub fn status_of(kind: Kind) -> u16 {
     }
 }
 
-pub struct Problem { status: u16, title: str, detail: str, kind: str, retry_after: u64 = 0, allow: str = "", challenge: str = "" }
+pub struct Problem { status: u16, title: str, detail: str, kind: str, retry_after: u64 = 0, allow: str = "", challenge: str = "", fault: str = "" }
 
 pub fn problem(kind: Kind, detail: str) -> Problem {
     Problem {
@@ -70,13 +87,14 @@ pub fn problem(kind: Kind, detail: str) -> Problem {
 
 /// A request that never got as far as a conversion.
 pub fn plain_problem(status: u16) -> Problem {
-    let kind = match status { 401 => "Unauthorized", 403 => "Forbidden", _ => "InvalidRequest" }
+    let kind = match status { 401 => "Unauthorized", 403 => "Forbidden", 408 => "Timeout", _ => "InvalidRequest" }
     let (title, detail) = match status {
         401 => ("Unauthorized", "Valid conversion service credentials are required."),
         403 => ("Forbidden", "The caller is not authorized for this operation."),
         400 => ("Bad Request", "The request body is not a conversion request. Send a JSON object with an html string and, optionally, options."),
         404 => ("Not Found", ""),
         405 => ("Method Not Allowed", ""),
+        408 => ("Request Timeout", ""),
         413 => ("Content Too Large", "The request body is larger than the server accepts."),
         415 => ("Unsupported Media Type", "The request body must be JSON, sent with Content-Type: application/json."),
         _ => ("The request cannot be served.", ""),
@@ -86,7 +104,7 @@ pub fn plain_problem(status: u16) -> Problem {
 
 priv fn reason_of(status: u16) -> str {
     match status {
-        200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 429 => "Too Many Requests", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large",
+        200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 429 => "Too Many Requests", 404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 431 => "Request Header Fields Too Large", 413 => "Content Too Large",
         415 => "Unsupported Media Type", 422 => "Unprocessable Content", 500 => "Internal Server Error",
         501 => "Not Implemented", 503 => "Service Unavailable", 504 => "Gateway Timeout", _ => "Error",
     }
@@ -94,7 +112,7 @@ priv fn reason_of(status: u16) -> str {
 
 priv fn type_of(status: u16) -> str {
     match status {
-        400 => "rfc9110#section-15.5.1", 401 => "rfc9110#section-15.5.2", 403 => "rfc9110#section-15.5.4", 404 => "rfc9110#section-15.5.5", 405 => "rfc9110#section-15.5.6",
+        400 => "rfc9110#section-15.5.1", 401 => "rfc9110#section-15.5.2", 403 => "rfc9110#section-15.5.4", 404 => "rfc9110#section-15.5.5", 405 => "rfc9110#section-15.5.6", 408 => "rfc9110#section-15.5.9",
         413 => "rfc9110#section-15.5.14", 415 => "rfc9110#section-15.5.16", 422 => "rfc4918#section-11.2",
         500 => "rfc9110#section-15.6.1", 503 => "rfc9110#section-15.6.4", 504 => "rfc9110#section-15.6.5", _ => "",
     }
@@ -127,6 +145,13 @@ pub fn send_problem(mut s: Server, id: u64, p: Problem, trace: str) {
     raw_parameter(mut body, "status", "${p.status}")
     if !p.detail.is_empty() { text_parameter(mut body, "detail", p.detail) }
     text_parameter(mut body, "kind", p.kind)
+    if !p.fault.is_empty() {
+        let errors = std.bytes.Bytes.new()
+        errors.push_byte('{')
+        std.json.push_str(mut errors, p.fault)
+        errors.push_str(":[\"This is not what a conversion request has here.\"]}")
+        raw_parameter(mut body, "errors", errors.to_str() ?? "{}")
+    }
     text_parameter(mut body, "traceId", trace)
     body.push_byte('}')
     let headers = ""
@@ -139,7 +164,8 @@ pub fn send_problem(mut s: Server, id: u64, p: Problem, trace: str) {
 pub fn begin_pdf(mut s: Server, id: u64) {
     let .Some(at) = client_at(s, id) else { return }
     if s.stopping { s.clients[at].closing = true }
-    s.clients[at].tx.push_str("HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\ncontent-disposition: attachment; filename=output.pdf; filename*=UTF-8''output.pdf\r\ntransfer-encoding: chunked\r\n")
+    s.clients[at].tx.push_str("HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\ncontent-disposition: attachment; filename=output.pdf; filename*=UTF-8''output.pdf\r\n")
+    if s.clients[at].is_old { s.clients[at].closing = true } else { s.clients[at].tx.push_str("transfer-encoding: chunked\r\n") }
     if s.clients[at].closing { s.clients[at].tx.push_str("connection: close\r\n") }
     s.clients[at].tx.push_str("\r\n")
 }
@@ -147,6 +173,7 @@ pub fn begin_pdf(mut s: Server, id: u64) {
 pub fn send_chunk(mut s: Server, id: u64, data: [u8]) {
     if data.len() == 0 { return }
     let .Some(at) = client_at(s, id) else { return }
+    if s.clients[at].is_old { s.clients[at].tx.push_bytes(data); return }
     push_length(mut s.clients[at].tx, data.len())
     s.clients[at].tx.push_str("\r\n")
     s.clients[at].tx.push_bytes(data)
@@ -168,7 +195,7 @@ const DIGITS: [u8; 16] = b"0123456789abcdef"
 
 pub fn finish_pdf(mut s: Server, id: u64) {
     let .Some(at) = client_at(s, id) else { return }
-    s.clients[at].tx.push_str("0\r\n\r\n")
+    if !s.clients[at].is_old { s.clients[at].tx.push_str("0\r\n\r\n") }
     s.clients[at].busy = false
 }
 
@@ -191,8 +218,15 @@ pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Rand
         // Before the body: nobody gets to send ten megabytes without a key.
         if s.clients[at].caller.is_empty() && !s.clients[at].scrapes && !judge(mut s, id, head) { return }
         let available = s.clients[at].rx.len()
-        let body: Upload = if head.chunked { join_chunks(s.clients[at].rx, start, s.settings.max_body) }
-            else if head.content_length > s.settings.max_body { .TooLarge }
+        let most = std.num.min(s.settings.max_body, s.settings.callers.limits_of(s.clients[at].caller).body)
+        let body: Upload = if head.chunked {
+                if s.clients[at].chunk == 0 { s.clients[at].chunk = start }
+                match walk_chunks(s.clients[at].rx, mut s.clients[at].chunk, mut s.clients[at].length, most) {
+                    .Whole { .. } => join_chunks(s.clients[at].rx, start, most),
+                    other => other,
+                }
+            }
+            else if head.content_length > most { .TooLarge }
             else if available - start < head.content_length { .More }
             else { .Whole { body: s.clients[at].rx.view_of()[start..start + head.content_length].to_vec(), end: start + head.content_length } }
         match move body {
@@ -214,6 +248,9 @@ pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Rand
                 s.clients[at].busy = true
                 s.clients[at].head_only = head.method is .Head
                 if !head.keep_alive { s.clients[at].closing = true }
+                s.clients[at].is_old = head.minor == 0
+                s.clients[at].chunk = 0
+                s.clients[at].length = 0
                 let caller = std.mem.replace(mut s.clients[at].caller, "")
                 on_request(mut s, id, head, bytes, body, caller)
             },
@@ -226,29 +263,111 @@ priv fn judge(mut s: Server, id: u64, head: http.RequestHead) -> bool needs { st
     let .Some(at) = client_at(s, id) else { return false }
     let path = path_of(s.clients[at].rx, head)
     let is_convert = path == "/convert" && head.method is .Post
+    let now = std.sys.Clock.now()
+    s.clients[at].since = now
+    s.clients[at].until = now + s.settings.callers.each.timeout
     if !is_convert && path != "/health/details" { s.clients[at].caller = "-"; return true }
     let trace = new_trace(header_text(s.clients[at].rx, head, "traceparent"))
     let has_body = head.chunked || head.content_length > 0
     // Whether something can be converted at all is said before who asks.
-    if is_convert && has_body && !is_json(header_text(s.clients[at].rx, head, "content-type")) {
+    if is_convert && has_body && charset_of(header_text(s.clients[at].rx, head, "content-type")).is_none() {
         s.clients[at].closing = true
+        s.clients[at].unread = true
         send_problem(mut s, id, plain_problem(415), trace)
         return false
     }
     let credential = only_header(s.clients[at].rx, head, "x-reports-api-key") ?? "more than one"
     let permission = if is_convert { "reports.convert" } else { "reports.diagnostics" }
     let .Some(caller) = admit(mut s, id, credential, permission, trace) else {
-        if has_body { s.clients[at].closing = true }
+        if has_body { s.clients[at].closing = true; s.clients[at].unread = true }
         else { s.clients[at].rx.clear(); s.clients[at].scanned = 0 }
         return false
     }
+    if is_convert && !has_place(mut s, id, caller, trace) { return false }
     s.clients[at].caller = move caller
+    s.clients[at].trace = trace
     true
+}
+
+/// Gives the request of client `id` a place, before its body: an upload takes one, too. Without one the answer is on its way.
+priv fn has_place(mut s: Server, id: u64, caller: str, trace: str) -> bool needs { std.sys.Clock } {
+    let own: u64 = 0
+    let all: u64 = 0
+    for client in s.clients {
+        if client.slot.is_empty() { continue }
+        all += 1
+        if client.slot == caller { own += 1 }
+    }
+    let limits = s.settings.callers.limits_of(caller)
+    let .Some(at) = client_at(s, id) else { return false }
+    let is_caller = own >= limits.requests
+    if !is_caller && all < s.settings.callers.together {
+        s.clients[at].slot = caller.clone()
+        s.clients[at].until = s.clients[at].since + limits.timeout
+        return true
+    }
+    s.metrics.count("atli_reports_server_rejections_total{reason=\"${if is_caller { "caller_limit" } else { "server_limit" }}\"}")
+    let refused = problem(.Busy, "The in-flight request limit was reached. Retry later.")
+    refused.title = "Conversion capacity is exhausted."
+    if is_caller { refused.status = 429 }
+    s.clients[at].unread = true
+    send_problem(mut s, id, refused, trace)
+    false
+}
+
+/// How long a client may take for the head of a request, and how long it may stay without sending one.
+const HEAD_TIME: u64 = 30_000_000_000
+const IDLE_TIME: u64 = 130_000_000_000
+/// A body may be slow, but after this it has to have come with 240 bytes a second on average.
+const GRACE: u64 = 5_000_000_000
+const NANOSECONDS_PER_BYTE: u64 = 1_000_000_000 / 240
+/// How long a client that was refused may take to read that.
+pub const LINGER: u64 = 2_000_000_000
+const LATE: str = "The request exceeded the caller's time limit."
+
+/// Ends what has taken a client too long, and says when to look again.
+pub fn watch_clients(mut s: Server, now: u64) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let next: u64 = std.u64.MAX
+    for at in 0..s.clients.len() {
+        if s.clients[at].broken { continue }
+        let id = s.clients[at].id
+        let until = s.clients[at].until
+        if s.clients[at].lingers {
+            if now >= until { s.clients[at].broken = true } else { next = std.num.min(next, until) }
+            continue
+        }
+        if s.clients[at].busy || (!s.clients[at].slot.is_empty() && s.clients[at].caller.is_empty()) {
+            if s.clients[at].slot.is_empty() { continue }
+            if now < until { next = std.num.min(next, until); continue }
+            match s.jobs.find_index({ job => job.client == id }) {
+                .Some(i) => fail_job(mut s, i, .Timeout, LATE),
+                // It does not take the end of its PDF.
+                .None => { s.clients[at].broken = true },
+            }
+            continue
+        }
+        if !s.clients[at].caller.is_empty() {
+            let pace = s.clients[at].since + std.num.max(GRACE, s.clients[at].rx.len() * NANOSECONDS_PER_BYTE)
+            if now >= until || now >= pace {
+                s.clients[at].closing = true
+                s.clients[at].unread = true
+                s.clients[at].caller = ""
+                let trace = s.clients[at].trace.clone()
+                send_problem(mut s, id, if now >= until { problem(.Timeout, LATE) } else { plain_problem(408) }, trace)
+            } else { next = std.num.min(next, std.num.min(until, pace)) }
+            continue
+        }
+        let end = s.clients[at].since + if s.clients[at].rx.len() > 0 { HEAD_TIME } else { IDLE_TIME }
+        if now >= end { s.clients[at].broken = true } else { next = std.num.min(next, end) }
+    }
+    next
 }
 
 /// The path without its query. Letter case and a slash at the end make no difference.
 priv fn path_of(bytes: [u8], head: http.RequestHead) -> str {
-    let path = std.text.ascii_lower_str(http.path(bytes, head))
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, http.path(bytes, head))
+    let path = std.text.ascii_lower_str(decoded)
     if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
 }
 
@@ -270,6 +389,10 @@ priv fn only_header(bytes: [u8], head: http.RequestHead, name: str) -> Option<st
 priv fn refuse(mut s: Server, id: u64, status: u16) needs { std.sys.Random } {
     let .Some(at) = client_at(s, id) else { return }
     s.clients[at].closing = true
+    s.clients[at].unread = true
+    // It may not be a program that speaks HTTP at all, so there is nothing to explain.
+    if status == 400 && s.clients[at].caller.is_empty() { respond(mut s, id, 400, "text/plain", "", ""); return }
+    s.clients[at].caller = ""
     send_problem(mut s, id, plain_problem(status), new_trace(""))
 }
 
@@ -278,6 +401,28 @@ pub enum Upload {
     TooLarge
     Broken
     Whole { body: Vec<u8>, end: u64 }
+}
+
+/// Goes on from chunk to chunk, as far as they have arrived. `.Whole` says that all are there, and has no body: putting it
+/// together after every piece that arrives would take a time that grows with the square of its size.
+pub fn walk_chunks(bytes: [u8], mut at: u64, mut length: u64, most: u64) -> Upload {
+    loop {
+        let line = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if line == bytes.len() { return if line - at > 1024 { .Broken } else { .More } }
+        if line == at || bytes[line - 1] != '\r' { return .Broken }
+        let digits = std.bytes.find_byte(bytes, at, line - 1, ';')
+        let .Some(size) = read_length(bytes[at..digits]) else { return .Broken }
+        if size > most - length { return .TooLarge }
+        if size == 0 {
+            // Behind the last one there may be trailers, but not without end.
+            if bytes.len() - at > 32_768 && !(join_chunks(bytes[at..], 0, 0) is .Whole { .. }) { return .Broken }
+            return join_chunks(bytes[at..], 0, 0)
+        }
+        if bytes.len() - line - 1 < size + 2 { return .More }
+        at = line + 1 + size + 2
+        length += size
+        if bytes[at - 2] != '\r' || bytes[at - 1] != '\n' { return .Broken }
+    }
 }
 
 /// Puts a body together that comes in chunks, from `start` on.
@@ -395,42 +540,87 @@ priv fn details(mut s: Server, id: u64) needs { std.sys.Clock } {
 
 const NOT_STORED: str = "cache-control: no-store, no-cache\r\n"
 
-/// Whether a body of this type is JSON in UTF-8.
-pub fn is_json(content_type: str) -> bool {
+/// How a body is written.
+@derive(Copy, Eq, Show)
+pub enum Charset { Utf8, Utf16Le, Utf16Be, Latin1, Ascii }
+
+/// The charset of a body that is JSON, or nothing if it is something else.
+pub fn charset_of(content_type: str) -> Option<Charset> {
     let parts = content_type.split(";")
     let kind = std.text.ascii_lower_str(parts[0].trim())
-    if kind != "application/json" && !(kind.starts_with("application/") && kind.ends_with("+json")) { return false }
+    if kind != "application/json" && !(kind.starts_with("application/") && kind.ends_with("+json")) { return .None }
+    let charset: Charset = .Utf8
     for i in 1..parts.len() {
         let pair = parts[i].split("=")
         if pair.len() == 2 && std.text.eq_ignore_ascii_case(pair[0].trim(), "charset") {
-            let charset = pair[1].trim().replace("\"", "")
-            if !std.text.eq_ignore_ascii_case(charset, "utf-8") && !std.text.eq_ignore_ascii_case(charset, "utf8") { return false }
+            charset = match std.text.ascii_lower_str(pair[1].trim().replace("\"", "")) {
+                "utf-8" | "utf8" => .Utf8,
+                "utf-16" | "utf-16le" => .Utf16Le,
+                "utf-16be" => .Utf16Be,
+                "iso-8859-1" | "latin1" => .Latin1,
+                "us-ascii" | "ascii" => .Ascii,
+                _ => return .None,
+            }
         }
     }
-    true
+    .Some(charset)
+}
+
+/// The same text in UTF-8, or nothing if `bytes` are not in that charset.
+pub fn to_utf8(bytes: [u8], charset: Charset) -> Option<Vec<u8>> {
+    let text = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 2)
+    if charset == .Latin1 || charset == .Ascii {
+        for byte in bytes {
+            if byte < 128 { text.push_byte(byte) }
+            else if charset == .Ascii { return .None }
+            else { text.push_byte(192 | (byte >> 6)); text.push_byte(128 | (byte & 63)) }
+        }
+        return .Some(text.view_of().to_vec())
+    }
+    if bytes.len() % 2 != 0 { return .None }
+    let high: u32 = 0
+    for i in 0..bytes.len() / 2 {
+        let first = bytes[2 * i].to_u32()
+        let second = bytes[2 * i + 1].to_u32()
+        let unit = if charset == .Utf16Le { first | (second << 8) } else { (first << 8) | second }
+        // A mark in front says the order of the bytes, which is known.
+        if i == 0 && unit == 0xfeff { continue }
+        let is_low = unit >= 0xdc00 && unit < 0xe000
+        if is_low != (high != 0) { return .None }
+        if unit >= 0xd800 && unit < 0xdc00 { high = unit; continue }
+        let c = if is_low { 0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00) } else { unit }
+        high = 0
+        let written = ""
+        std.text.push_char(mut written, std.text.Char.check(c)?)
+        text.push_str(written)
+    }
+    if high != 0 { .None } else { .Some(text.view_of().to_vec()) }
 }
 
 priv fn convert(mut s: Server, id: u64, caller: str, content_type: str, body: [u8], trace: str) needs { std.sys.Clock, std.sys.Stdio } {
-    let under_way: u64 = 0
-    for job in s.jobs { if job.caller == caller { under_way += 1 } }
-    let is_caller = under_way >= s.settings.callers.limit_of(caller)
-    if is_caller || s.jobs.len() >= s.settings.callers.together {
-        s.metrics.count("atli_reports_server_rejections_total{reason=\"${if is_caller { "caller_limit" } else { "server_limit" }}\"}")
-        let refused = problem(.Busy, "The in-flight request limit was reached. Retry later.")
-        refused.title = "Conversion capacity is exhausted."
-        if is_caller { refused.status = 429 }
-        send_problem(mut s, id, refused, trace)
-        return
-    }
     if body.len() == 0 {
         send_problem(mut s, id, plain_problem(400), trace)
         return
     }
-    if !is_json(content_type) {
+    let .Some(charset) = charset_of(content_type) else {
         send_problem(mut s, id, plain_problem(415), trace)
         return
     }
-    let document = try { read_document(body)? } catch {
+    let decoded: Vec<u8> = []
+    if charset != .Utf8 {
+        decoded = to_utf8(body, charset) ?? {
+            send_problem(mut s, id, plain_problem(415), trace)
+            return
+        }
+    }
+    let document = try { if charset == .Utf8 { read_document(body)? } else { read_document(decoded)? } } catch {
+        Fault { path } => {
+            let refused = plain_problem(400)
+            refused.title = "One or more validation errors occurred."
+            refused.fault = path
+            send_problem(mut s, id, refused, trace)
+            return
+        },
         Invalid { detail } => { send_problem(mut s, id, problem(.InvalidRequest, detail), trace); return },
         std.json.Bad { .. } => { send_problem(mut s, id, plain_problem(400), trace); return },
     }
@@ -483,9 +673,17 @@ pub fn is_traceparent(text: str) -> bool {
     text[3..35] != "00000000000000000000000000000000" && text[36..52] != "0000000000000000"
 }
 
-test "only JSON in UTF-8 is taken" {
-    for good in ["application/json", "Application/JSON; charset=UTF-8", "application/json; charset=\"utf-8\""] { assert is_json(good) }
-    for bad in ["", "text/plain", "application/json; charset=utf-7", "application/jsonx"] { assert !is_json(bad) }
+test "only JSON is taken" {
+    for good in ["application/json", "Application/JSON; charset=UTF-8", "application/json; charset=\"utf-8\""] { assert charset_of(good) == .Some(.Utf8) }
+    for bad in ["", "text/plain", "application/json; charset=utf-7", "application/jsonx"] { assert charset_of(bad) == .None }
+    assert charset_of("application/json; charset=utf-16") == .Some(.Utf16Le)
+}
+
+test "other charsets become UTF-8" {
+    assert std.text.from_utf8_lossy(to_utf8(b"\xe9", .Latin1) ?? []) == "é"
+    assert std.text.from_utf8_lossy(to_utf8(b"\xff\xfe\x3d\xd8\x00\xdex\x00", .Utf16Le) ?? []) == "😀x"
+    assert std.text.from_utf8_lossy(to_utf8(b"\x00\xe9", .Utf16Be) ?? []) == "é"
+    assert to_utf8(b"\x3d\xd8", .Utf16Le) == .None && to_utf8(b"\xe9", .Ascii) == .None && to_utf8(b"x", .Utf16Le) == .None
 }
 
 test "lengths are written in hexadecimal" {
@@ -507,6 +705,18 @@ test "a body in chunks is put together" {
     assert join_chunks("x\r\n", 0, 100) is .Broken
     assert join_chunks("3\r\nabcd\r\n", 0, 100) is .Broken
     assert join_chunks("ff\r\n", 0, 100) is .TooLarge
+}
+
+test "chunks are walked once, however they arrive" {
+    let text: [u8] = "3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\nTrailer: x\r\n\r\n"
+    let at: u64 = 0
+    let length: u64 = 0
+    for end in 0..text.len() { assert walk_chunks(text[0..end], mut at, mut length, 13) is .More }
+    assert walk_chunks(text, mut at, mut length, 13) is .Whole { .. }
+    assert length == 13
+    let from: u64 = 0
+    let none: u64 = 0
+    assert walk_chunks(text, mut from, mut none, 12) is .TooLarge
 }
 
 test "a trace continues the caller's" {

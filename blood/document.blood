@@ -15,20 +15,20 @@ pub struct Document {
 /// The request is wrong, and `detail` says how.
 pub struct Invalid { detail: str }
 
+/// The body is no request, and `path` says from where on.
+pub struct Fault { path: str }
+
 const MAX_WAIT_SECONDS: f64 = 4_294_967.0
 
-pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
+pub fn read_document(body: [u8]) -> Document fails { Invalid, Fault, std.json.Bad } {
     // Some programs put a mark before UTF-8.
     let text = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
     let request = std.json.Cursor.new(text)
-    // One value, and nothing after it.
-    let whole = request.clone()
-    whole.skip_value()?
-    if !whole.at_end() { fail not_a_request(whole.offset()) }
+    if request.kind()? is .Null { if is_only_null(text) { fail not_a_request(0) } }
+    if find_fault(text) is .Some(path) { fail Fault { path } }
     let html_key = spelling(request, "html")?
-    if html_key.is_empty() { fail not_a_request(0) }
     let html = request.opt_str(html_key)? ?? ""
-    if html.trim().is_empty() { fail Invalid { detail: "HTML content is required." } }
+    if is_blank(html) { fail Invalid { detail: "HTML content is required." } }
     let print = std.bytes.Bytes.new()
     let document = Document { html: move html, print: "" }
     let options_key = spelling(request, "options")?
@@ -92,7 +92,7 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
     }
     if text_option(options, "waitForSignal")? is .Some(name) {
         document.life = .Scripts
-        if name.trim().is_empty() { fail Invalid { detail: "The signal name must not be blank." } }
+        if is_blank(name) { fail Invalid { detail: "The signal name must not be blank." } }
         let letters: u64 = 0
         for _ in name.chars() { letters += 1 }
         if letters > 256 { fail Invalid { detail: "waitForSignal must be at most 256 characters long." } }
@@ -106,6 +106,18 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, std.json.Bad } {
     }
     document
 }
+
+/// Whether there is nothing but white space, which Unicode has more of than ASCII.
+pub fn is_blank(text: str) -> bool {
+    for c in text.chars() {
+        let is_space = (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+            || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+        if !is_space { return false }
+    }
+    true
+}
+
+priv fn is_only_null(text: [u8]) -> bool { (std.text.from_utf8_lossy(text)).trim() == "null" }
 
 /// Whether Chrome can read `ranges`: pages (`3`) and ranges (`2-4`, `-4`, `2-`, or `-` for all), with commas between.
 /// Whether the document has the pages only printing can tell.
@@ -161,7 +173,10 @@ priv fn number_option(object: std.json.Cursor, name: str) -> Option<f64> fails {
     let key = spelling(object, name)?
     let .Some(value) = object.opt_field(key)? else { return .None }
     if value.kind()? is .Null { return .None }
-    if !(value.kind()? is .Str) { return .Some(value.as_f64()?) }
+    if !(value.kind()? is .Str) {
+        // It is a number, that much is known. One that is too large is no less wrong than one that is infinite.
+        return .Some(value.as_f64() ?? 1.0 / 0.0)
+    }
     let text = value.as_str()?
     if text == "NaN" || text == "Infinity" || text == "-Infinity" { return .Some(0.0 / 0.0) }
     .Some(std.num.parse_f64(text) ?? fail not_a_request(value.offset()))
@@ -177,6 +192,13 @@ const PAPERS: [(str, f64, f64); 4] = [("letter", 8.5, 11.0), ("legal", 8.5, 14.0
 
 /// Width and height, in inches.
 priv fn paper(options: std.json.Cursor) -> (f64, f64) fails { Invalid, std.json.Bad } {
+    let name = text_option(options, "paperSize")? ?? "letter"
+    let named: Option<(f64, f64)> = .None
+    for size in PAPERS {
+        if std.text.eq_ignore_ascii_case(name, size.0) { named = .Some((size.1, size.2)) }
+    }
+    // Also where a size of its own would take its place.
+    let .Some(usual) = named else { fail Invalid { detail: "Unknown paper size '$name'. Use letter, legal, a4, or a3, or set paperWidth and paperHeight." } }
     let width = number_option(options, "paperWidth")?
     let height = number_option(options, "paperHeight")?
     if width is .Some(wide) {
@@ -192,11 +214,7 @@ priv fn paper(options: std.json.Cursor) -> (f64, f64) fails { Invalid, std.json.
     if width.is_some() || height.is_some() {
         fail Invalid { detail: "paperWidth and paperHeight must be set together, in inches, and be greater than zero." }
     }
-    let name = text_option(options, "paperSize")? ?? "letter"
-    for size in PAPERS {
-        if std.text.eq_ignore_ascii_case(name, size.0) { return (size.1, size.2) }
-    }
-    fail Invalid { detail: "Unknown paper size '$name'. Use letter, legal, a4, or a3, or set paperWidth and paperHeight." }
+    usual
 }
 
 /// The script that gives the page a function with the signal's name, which calls the binding.
@@ -239,9 +257,14 @@ test "options that cannot work are refused" {
         "\"scale\":3", "\"paperSize\":\"b5\"", "\"paperWidth\":3", "\"margins\":{\"left\":9}", "\"margins\":{\"top\":-1}",
         "\"orientation\":\"up\"", "\"waitForSignal\":\" \"", "\"waitForSignal\":\"x\",\"waitTimeoutSeconds\":-2",
     ] {
-        let refused = try { let _ = read_document("{\"html\":\"x\",\"options\":{$options}}")?; false } catch { Invalid { .. } => true, std.json.Bad { .. } => false }
+        let refused = try { let _ = read_document("{\"html\":\"x\",\"options\":{$options}}")?; false } catch { Invalid { .. } => true, Fault { .. } | std.json.Bad { .. } => false }
         assert refused
     }
+}
+
+test "white space is blank, and what cannot be seen is not" {
+    for blank in ["", " \r\n\t", "\u{a0}\u{2003}\u{3000}"] { assert is_blank(blank) }
+    for text in ["x", " x ", "\u{200b}", "\u{feff}"] { assert !is_blank(text) }
 }
 
 test "no signal name breaks out of its string" {

@@ -1,0 +1,230 @@
+/// Whether a body is a conversion request, and if not, where it stops being one.
+namespace reports
+
+/// What may stand at a place in the request.
+@derive(Copy, Eq, Show)
+priv enum Shape {
+    Request
+    Options
+    Margins
+    Text
+    Flag
+    Number
+    /// A member that the server does not know. It only has to be JSON.
+    Any
+}
+
+/// How deep objects and arrays may be nested.
+const MAX_DEPTH: u64 = 64
+
+/// The path of the first value that is wrong, such as `$.options.scale`, or nothing.
+pub fn find_fault(text: [u8]) -> Option<str> {
+    let at: u64 = 0
+    if check_value(text, mut at, .Request, "$", 1) is .Some(path) { return .Some(path) }
+    skip_space(text, mut at)
+    if at < text.len() { .Some("$") } else { .None }
+}
+
+priv fn shape_of(parent: Shape, name: str) -> Shape {
+    let members = members_of(parent)
+    for known in members { if std.text.eq_ignore_ascii_case(known.0, name) { return known.1 } }
+    .Any
+}
+
+priv fn members_of(parent: Shape) -> Vec<(str, Shape)> {
+    match parent {
+        .Request => [("html", .Text), ("options", .Options)],
+        .Options => [
+            ("orientation", .Text), ("paperSize", .Text), ("paperWidth", .Number), ("paperHeight", .Number), ("margins", .Margins),
+            ("scale", .Number), ("printBackground", .Flag), ("displayHeaderFooter", .Flag), ("headerTemplate", .Text),
+            ("footerTemplate", .Text), ("pageRanges", .Text), ("preferCSSPageSize", .Flag), ("generateTaggedPdf", .Flag),
+            ("waitForSignal", .Text), ("waitTimeoutSeconds", .Number),
+        ],
+        .Margins => [("top", .Number), ("bottom", .Number), ("left", .Number), ("right", .Number)],
+        _ => [],
+    }
+}
+
+priv fn skip_space(text: [u8], mut at: u64) {
+    while at < text.len() && (text[at] == ' ' || text[at] == '\n' || text[at] == '\r' || text[at] == '\t') { at += 1 }
+}
+
+priv fn next_byte(text: [u8], at: u64) -> u8 { if at < text.len() { text[at] } else { 0 } }
+
+/// Reads one value from `at` on. `path` is where it stands.
+priv fn check_value(text: [u8], mut at: u64, shape: Shape, path: str, depth: u64) -> Option<str> {
+    skip_space(text, mut at)
+    let first = next_byte(text, at)
+    let is_object = shape == .Request || shape == .Options || shape == .Margins
+    let fits = match first {
+        '{' => is_object || shape == .Any,
+        '[' => shape == .Any,
+        // A number may stand in quotes.
+        '"' => shape == .Text || shape == .Number || shape == .Any,
+        't' | 'f' => shape == .Flag || shape == .Any,
+        'n' => shape != .Request,
+        _ => shape == .Number || shape == .Any,
+    }
+    if !fits { return .Some(path.clone()) }
+    let is_good = match first {
+        '{' => return check_object(text, mut at, shape, path, depth),
+        '[' => return check_array(text, mut at, path, depth),
+        '"' => {
+            let from = at
+            check_text(text, mut at) && (shape != .Number || is_number_in_quotes(text[from + 1..at - 1]))
+        },
+        't' => take_word(text, mut at, "true"),
+        'f' => take_word(text, mut at, "false"),
+        'n' => take_word(text, mut at, "null"),
+        _ => check_number(text, mut at),
+    }
+    if is_good { .None } else { .Some(path.clone()) }
+}
+
+priv fn check_object(text: [u8], mut at: u64, shape: Shape, path: str, depth: u64) -> Option<str> {
+    if depth > MAX_DEPTH { return .Some(path.clone()) }
+    at += 1
+    let seen: Vec<str> = []
+    skip_space(text, mut at)
+    if next_byte(text, at) == '}' { at += 1 }
+    else {
+        loop {
+            skip_space(text, mut at)
+            let from = at
+            if next_byte(text, at) != '"' || !check_text(text, mut at) { return .Some(path.clone()) }
+            let name = name_of(text[from..at])
+            skip_space(text, mut at)
+            if next_byte(text, at) != ':' { return .Some(path.clone()) }
+            at += 1
+            let member = shape_of(shape, name)
+            let place = "$path.$name"
+            // Whoever sends an option twice means one of the two, and nobody knows which.
+            if member != .Any {
+                let lower = std.text.ascii_lower_str(name)
+                if seen.contains(lower) { return .Some(place) }
+                seen.push(lower)
+            }
+            if check_value(text, mut at, member, place, depth + 1) is .Some(fault) { return .Some(fault) }
+            skip_space(text, mut at)
+            let next = next_byte(text, at)
+            at += 1
+            if next == '}' { break }
+            if next != ',' { return .Some(path.clone()) }
+        }
+    }
+    if shape == .Request && !seen.contains("html") { .Some(path.clone()) } else { .None }
+}
+
+priv fn check_array(text: [u8], mut at: u64, path: str, depth: u64) -> Option<str> {
+    if depth > MAX_DEPTH { return .Some(path.clone()) }
+    at += 1
+    skip_space(text, mut at)
+    if next_byte(text, at) == ']' { at += 1; return .None }
+    loop {
+        if check_value(text, mut at, .Any, path, depth + 1) is .Some(fault) { return .Some(fault) }
+        skip_space(text, mut at)
+        let next = next_byte(text, at)
+        at += 1
+        if next == ']' { return .None }
+        if next != ',' { return .Some(path.clone()) }
+    }
+}
+
+/// The name of a member, from its string with the quotes.
+priv fn name_of(quoted: [u8]) -> str {
+    let name = std.json.Cursor.new(quoted)
+    name.as_str() ?? ""
+}
+
+/// A string, from its first quote to behind its last.
+priv fn check_text(text: [u8], mut at: u64) -> bool {
+    at += 1
+    let from = at
+    let is_ascii = true
+    // Whether the escape before this one was the first half of a character.
+    let is_half = false
+    loop {
+        if at >= text.len() { return false }
+        let c = text[at]
+        if is_half && c != '\\' { return false }
+        if c == '"' { break }
+        if c < 32 { return false }
+        if c >= 128 { is_ascii = false }
+        at += 1
+        if c != '\\' { continue }
+        let escape = next_byte(text, at)
+        at += 1
+        if escape == 'u' {
+            let unit: u64 = 0
+            for _ in 0..4u64 {
+                let .Some(digit) = std.enc.hex_nibble(next_byte(text, at)) else { return false }
+                unit = unit * 16 + digit.to_u64()
+                at += 1
+            }
+            let is_low = unit >= 0xdc00 && unit < 0xe000
+            if is_low != is_half { return false }
+            is_half = unit >= 0xd800 && unit < 0xdc00
+        } else {
+            if is_half { return false }
+            if !(escape == '"' || escape == '\\' || escape == '/' || escape == 'b' || escape == 'f' || escape == 'n' || escape == 'r' || escape == 't') { return false }
+        }
+    }
+    at += 1
+    is_ascii || is_utf8(text[from..at - 1])
+}
+
+priv fn is_utf8(bytes: [u8]) -> bool {
+    try { let _ = std.text.from_utf8_slice(bytes)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// JSON's own numbers: no plus sign, and no zero in front.
+priv fn check_number(text: [u8], mut at: u64) -> bool {
+    if next_byte(text, at) == '-' { at += 1 }
+    if next_byte(text, at) == '0' { at += 1 } else if !take_digits(text, mut at) { return false }
+    if next_byte(text, at) == '.' {
+        at += 1
+        if !take_digits(text, mut at) { return false }
+    }
+    if next_byte(text, at) == 'e' || next_byte(text, at) == 'E' {
+        at += 1
+        if next_byte(text, at) == '+' || next_byte(text, at) == '-' { at += 1 }
+        if !take_digits(text, mut at) { return false }
+    }
+    // What follows a number ends it; 01 is not a zero and a one.
+    !std.text.is_ascii_alnum(next_byte(text, at))
+}
+
+priv fn take_digits(text: [u8], mut at: u64) -> bool {
+    let from = at
+    while std.text.is_ascii_digit(next_byte(text, at)) { at += 1 }
+    at > from
+}
+
+priv fn is_number_in_quotes(text: [u8]) -> bool {
+    if std.bytes.eq(text, "NaN") || std.bytes.eq(text, "Infinity") || std.bytes.eq(text, "-Infinity") { return true }
+    let at: u64 = 0
+    check_number(text, mut at) && at == text.len()
+}
+
+priv fn take_word(text: [u8], mut at: u64, word: str) -> bool {
+    if text.len() - at < word.len() || !std.bytes.eq(text[at..at + word.len()], word) { return false }
+    at += word.len()
+    true
+}
+
+test "a request has no fault" {
+    for good in [
+        "{\"html\":\"x\"}", " {\"html\":null , \"options\":null}\n", "{\"h\\u0074ml\":\"x\"}", "{\"html\":\"\\ud83d\\ude00é\"}",
+        "{\"html\":\"x\",\"x\":1,\"x\":[{},[],{\"a\":-1.5e-3}]}", "{\"html\":\"x\",\"options\":{\"scale\":\"1.5\",\"margins\":{\"top\":0}}}",
+    ] { assert find_fault(good) == .None }
+}
+
+test "a fault is named by its path" {
+    for (bad, path) in [
+        ("", "$"), ("null x", "$"), ("[]", "$"), ("{}", "$"), ("{\"html\":\"x\",}", "$"), ("{\"html\":\"x\"}{}", "$"), ("{\"html\":5}", "$.html"),
+        ("{\"html\":\"\\ud800\"}", "$.html"), ("{\"html\":\"\\udc00\\ud800\"}", "$.html"), ("{\"html\":\"\\u12\"}", "$.html"),
+        ("{\"html\":\"a\",\"Html\":\"b\"}", "$.Html"), ("{\"html\":\"x\",\"options\":{\"scale\":01}}", "$.options.scale"),
+        ("{\"html\":\"x\",\"options\":{\"scale\":\"large\"}}", "$.options.scale"), ("{\"html\":\"x\",\"options\":{\"margins\":{\"top\":true}}}", "$.options.margins.top"),
+        ("{\"html\":\"x", "$.html"),
+    ] { assert (find_fault(bad) ?? "") == path }
+}
