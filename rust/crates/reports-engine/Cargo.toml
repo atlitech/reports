@@ -31,7 +31,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tokio-websockets = { version = "0.13.4", default-features = false, features = ["client", "fastrand", "sha1_smol"] }
-tower-http = { version = "0.6.11", default-features = false, features = ["decompression-br", "decompression-deflate", "decompression-gzip"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["decompression-br", "decompression-deflate", "decompression-gzip"] }
 tower-service = "0.3"
 tracing.workspace = true
 url = "2.5"
