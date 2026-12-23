@@ -8,6 +8,7 @@ request that was sent although the conversion was refused.
 import pathlib
 import unittest
 
+from . import pdf
 from .case import DENIED, Case, deviates, either, only
 from .server import LABEL, RUN, Server, Target, docker, wait_for
 
@@ -219,6 +220,24 @@ class AllowListTests(NetworkCase):
                 colors = [color for color, _ in document.pages[0].fills]
                 either(rust=self.assertIn, dotnet=self.assertNotIn, because="What is missing from a PDF, nobody is told.")(BLUE, colors)
                 self.assertEqual(self.reached(), ["GET /late.svg"])
+
+    @only("rust", because="The .NET server refuses the document, although it got nothing it may not have.")
+    def test_an_asset_that_the_page_no_longer_wants_is_no_violation(self):
+        late, stay = f"{ASSETS}/late.svg", 'setTimeout(() => document.title = "stayed", 3500)'
+        documents = {
+            "another picture": f"<img id=i src={late}><script>setTimeout(() => i.src = '{ASSETS}/image.svg', 300); {stay}</script>",
+            "a picture removed": f"<img id=i src={late}><script>setTimeout(() => i.remove(), 300); {stay}</script>",
+            "a frame removed": f"<iframe id=f srcdoc='<img src={late}>'></iframe><script>setTimeout(() => f.remove(), 300); {stay}</script>",
+            "a request aborted": f"<script>const c = new AbortController; fetch('{late}', {{signal: c.signal}}).catch(() => 0);"
+                                 f" setTimeout(() => c.abort(), 300); {stay}</script>",
+        }
+        # The signal keeps the page until the asset has arrived and nobody takes it.
+        signals = {label: (f"<!DOCTYPE html><title>x</title><body>{html}<script>setTimeout(() => done(), 4000)</script>",
+                           {"waitForSignal": "done"}) for label, html in documents.items()}
+        for label, response in self.convert_all(signals).items():
+            with self.subTest(label):
+                self.assert_converted(response)
+                self.assertEqual(pdf.Pdf(response.body).title, "stayed")
 
     def test_scripts_may_read_what_is_fetched(self):
         html = (

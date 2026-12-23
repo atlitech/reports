@@ -66,6 +66,20 @@ struct Progress {
     held: Held,
 }
 
+impl Progress {
+    /// Ends the last stage and closes the page, which is not part of it. Whoever stopped the conversion does
+    /// not wait for that: the browser may have stopped answering.
+    async fn finish(&mut self, wait: bool) {
+        self.span = Span::none();
+        self.clock.enter("close");
+        if let Some(released) = self.held.release()
+            && wait
+        {
+            let _ = released.await;
+        }
+    }
+}
+
 /// A conversion's page, browser lease, and slot, given back in that order: a page still counts against
 /// the limit while the browser disposes of it.
 struct Held {
@@ -218,7 +232,8 @@ impl HtmlToPdf {
             worked = self.work(request, &sink, &conversion, &mut progress) => Ok(worked),
             stop = &mut stopped => Err(stop),
         };
-        if worked.is_err() && progress.held.page.is_none() {
+        let is_stopped = worked.is_err();
+        if is_stopped && progress.held.page.is_none() {
             // It waited too long for its turn, or the browser takes too long to open a page.
             self.browsers.check_soon();
         }
@@ -245,12 +260,7 @@ impl HtmlToPdf {
             }
         };
 
-        // The last stage ends here; closing the page is not part of it.
-        progress.span = Span::none();
-        progress.clock.enter("close");
-        if let Some(released) = progress.held.release() {
-            let _ = released.await;
-        }
+        progress.finish(!is_stopped).await;
         result
     }
 

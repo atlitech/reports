@@ -1,12 +1,14 @@
 """POST /convert: the success response, and how the request may travel."""
 
+import base64
 import random
 import re
+import struct
 import time
 
 from . import gate, pdf
 from .case import FAILED, LATE, UNAVAILABLE, Case, deviates, either, only
-from .server import Target, encode, json_headers
+from .server import Target, docker, encode, json_headers
 
 # Noise does not compress, so each canvas adds about 7.7 MB to the PDF.
 NOISE = """<!DOCTYPE html><title>noise</title><script>
@@ -353,6 +355,49 @@ class SlowLoadingTests(Case):
             dotnet=lambda: self.assert_converted(response),
             because="A PDF without its images is wrong, and nothing in the answer says so.",
         )()
+
+
+def noise_image(number, side=1000):
+    """An uncompressed picture of 3 MB as a URL. No two are the same, or the browser would load only one."""
+    pixels = bytes((number * 37 + n * n) % 256 for n in range(997)) * (side * side * 3 // 997 + 1)
+    header = b"BM" + struct.pack("<IIIIiiHHIIiiII", 54 + side * side * 3, 0, 54, 40, side, side, 1, 24, 0, 0, 0, 0, 0, 0)
+    return "data:image/bmp;base64," + base64.b64encode(header + pixels[: side * side * 3]).decode()
+
+
+@only("rust", because="The .NET server waits for the load event of no document, or for ever: NOTES.md.")
+class LoadEventTests(Case):
+    """Scripts can keep the load event from coming. Without networking, that must not keep the PDF from coming."""
+
+    env = {}
+    cost = 12
+
+    def test_a_load_event_that_never_comes(self):
+        documents = {
+            "a page that stops": "<p>shown</p><script>window.stop()</script>",
+            "a frame left open": "<p>shown</p><iframe id=f></iframe><script>const d = f.contentDocument; d.open(); d.write('<p>in')</script>",
+            "a frame that loads for ever": "<p>shown</p><iframe srcdoc='' onload='this.srcdoc = `<!--${Math.random()}-->`'></iframe>",
+            "a page left open": "<script>onload = () => { document.open(); document.write('<p>shown') }</script>",
+        }
+        started = time.monotonic()
+        for label, response in self.convert_all({k: ("<!DOCTYPE html>" + v, {}) for k, v in documents.items()}).items():
+            with self.subTest(label):
+                self.assert_converted(response)
+                self.assertIn("shown", pdf.Pdf(response.body).text)
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_page_that_only_takes_long_is_waited_for(self):
+        if not Target.in_docker():
+            self.skipTest("limits the processor")
+        server = self.serve({"ReportsServer__Limits__MaxRequestBodyBytes": 40_000_000})
+        self.assert_converted(server.convert("<p>x"))
+        docker("update", "--cpus", "0.2", server.name)
+        images = "".join(f'<img src="{noise_image(n)}">' for n in range(6))
+        started = time.monotonic()
+        document = server.pdf(
+            f"<!DOCTYPE html><title>incomplete</title>{images}<script>onload = () => document.title = 'complete '"
+            " + [...document.images].filter(image => image.naturalWidth == 1000).length</script>")
+        self.assertEqual(document.title, "complete 6")
+        self.assertGreater(time.monotonic() - started, 4, "too fast to show anything")
 
 
 class LargePdfTests(Case):

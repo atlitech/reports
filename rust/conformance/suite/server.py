@@ -90,10 +90,11 @@ Process = collections.namedtuple("Process", "pid parent state command")
 class Server:
     """One running server. Use it as a context manager, or call `stop()`."""
 
-    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, tmpfs=None, volume=None, regardless=None):
+    def __init__(self, env=None, *, ready=True, wait=True, mounts=(), network=None, hosts=None, memory=None, tmpfs=None, volume=None, stack=None, regardless=None):
         """`regardless` holds settings that a test is about, which run.py --env does not change.
 
-        `volume` names a Docker volume for the temporary directory, which other servers can share.
+        `volume` names a Docker volume for the temporary directory, which other servers can share. `stack` is
+        the most a thread's stack may take, in bytes.
         """
         self.name = f"{RUN}-{next(_numbers)}"
         self.env = {
@@ -109,7 +110,7 @@ class Server:
             _live.add(self)
         try:
             if Target.in_docker():
-                self._start_container(mounts, network, hosts or {}, memory, tmpfs, volume)
+                self._start_container(mounts, network, hosts or {}, memory, tmpfs, volume, stack)
             else:
                 self._start_process(mounts)
             if Target.fault is not None and wait:
@@ -123,7 +124,7 @@ class Server:
 
     # Starting
 
-    def _start_container(self, mounts, network, hosts, memory, tmpfs, volume):
+    def _start_container(self, mounts, network, hosts, memory, tmpfs, volume, stack):
         arguments = [
             "run", "--detach", "--name", self.name, "--label", f"{LABEL}={RUN}",
             "--publish", "127.0.0.1::8080", "--security-opt", f"seccomp={SECCOMP}",
@@ -138,6 +139,8 @@ class Server:
             arguments += ["--memory", memory, "--memory-swap", memory]
         if tmpfs:
             arguments += ["--tmpfs", tmpfs]
+        if stack:
+            arguments += ["--ulimit", f"stack={stack}:-1"]
         if volume:
             arguments += ["--mount", f"type=volume,source={volume},target=/tmp"]
         for source, target in mounts:
@@ -244,7 +247,7 @@ class Server:
             try:
                 return int(docker("wait", self.name, timeout=timeout))
             except subprocess.TimeoutExpired:
-                processes = docker("top", self.name, "-eo", "pid,ppid,stat,wchan:20,etime,args")
+                processes = docker("top", self.name, "-eo", "pid,ppid,stat,wchan:20,etime,args", check=False)
                 raise AssertionError(
                     f"still running after {timeout} s\n{processes[:4000]}\n{self.logs()[-4000:]}"
                 ) from None

@@ -83,6 +83,8 @@ pub(crate) struct PageSetup {
     /// The engine's world in the page's first document, which `Page.setDocumentContent` keeps.
     pub(crate) world: i32,
     pub(crate) loading: Loading,
+    /// Whether nothing can arrive from outside.
+    pub(crate) is_offline: bool,
     /// Where the browser keeps a PDF until it has been read.
     pub(crate) directory: Arc<Path>,
 }
@@ -154,6 +156,11 @@ impl IsolatedPage {
             reply?.wait().await?;
         }
         Ok(())
+    }
+
+    /// Whether nothing can be done with the page any more, because it crashed for example.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.session.reason().is_some()
     }
 
     /// The page's window, if a document that is static may have it minimized.
@@ -252,8 +259,10 @@ impl IsolatedPage {
         let (mut rounds, mut navigations) = (0, 0);
         loop {
             if loads {
-                self.setup.loading.finished(&self.session).await?;
+                self.loaded(life).await?;
             }
+            // What still loads after it was given up never arrives.
+            let loads = loads && !self.setup.loading.is_given_up();
             let script = if life == Life::None {
                 FONTS_SCRIPT.to_owned()
             } else {
@@ -277,6 +286,33 @@ impl IsolatedPage {
                 return Ok(());
             }
             frames = drawn;
+        }
+    }
+
+    /// Waits until the page has loaded, or until it is clear that it never will: see [`Loading`].
+    async fn loaded(&self, life: Life) -> Result<(), EngineError> {
+        let loading = &self.setup.loading;
+        // Only scripts can keep the load event from coming, and only with them the requests are known.
+        let may_give_up = self.setup.is_offline && life == Life::Scripts;
+        loop {
+            let silent = async {
+                if may_give_up {
+                    loading.silent().await
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let since = tokio::select! {
+                biased;
+                finished = loading.finished(&self.session) => return finished,
+                since = silent => since,
+            };
+            let question = evaluate(&self.session, "0", self.setup.world);
+            match self.session.send(question).await {
+                // The page may be another one by now. That is an answer, too.
+                Ok(_) | Err(EngineError::Protocol { .. }) => loading.give_up(since),
+                Err(error) => return Err(error),
+            }
         }
     }
 

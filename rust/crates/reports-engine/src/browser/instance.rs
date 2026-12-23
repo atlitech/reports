@@ -5,10 +5,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{FutureExt, future::Shared};
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::{
-    sync::oneshot,
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -26,12 +24,7 @@ use crate::{
     telemetry::category::BROWSER_INSTANCE,
 };
 
-/// A page being opened.
-struct Opening {
-    page: JoinHandle<Result<IsolatedPage, EngineError>>,
-    /// How that went, for those who do not want the page.
-    outcome: Shared<oneshot::Receiver<Result<(), EngineError>>>,
-}
+type PageTask = JoinHandle<Result<IsolatedPage, EngineError>>;
 
 /// One running browser and its connection, shared by many conversions.
 pub(crate) struct BrowserInstance {
@@ -41,12 +34,14 @@ pub(crate) struct BrowserInstance {
     connection: Connection,
     pages: PageFactory,
     prepared: Mutex<Prepared>,
+    /// Held while a check has the prepared page.
+    checking: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct Prepared {
     /// The next conversion's page, opened in advance.
-    page: Option<Opening>,
+    page: Option<PageTask>,
     closing: bool,
 }
 
@@ -105,6 +100,7 @@ impl BrowserInstance {
             process,
             connection,
             prepared: Mutex::default(),
+            checking: tokio::sync::Mutex::default(),
         })
     }
 
@@ -142,18 +138,35 @@ impl BrowserInstance {
     /// Dropping the future is safe: pages open in tasks of their own, and a page nobody takes
     /// disposes of itself.
     pub(super) async fn create_page(&self) -> Result<IsolatedPage, EngineError> {
-        let (page, was_prepared) = {
-            let mut prepared = self.lock_prepared();
-            let ready = prepared.page.take();
-            let was_prepared = ready.is_some();
-            (ready.unwrap_or_else(|| self.pages.open()), was_prepared)
-        };
-        match join(page).await {
-            // Preparing the page failed (a command timed out under load, say), but the browser is
-            // still there: open one now rather than failing the conversion.
-            Err(_) if was_prepared && self.is_alive() => join(self.pages.open()).await,
-            page => page,
+        // A check gives back the page it looks at.
+        drop(self.checking.lock().await);
+        self.take_page().await
+    }
+
+    async fn take_page(&self) -> Result<IsolatedPage, EngineError> {
+        let prepared = self.lock_prepared().page.take();
+        if let Some(prepared) = prepared {
+            match join(prepared).await {
+                // Its process can have died since.
+                Ok(page) if !page.has_ended() => return Ok(page),
+                Err(error) if !self.is_alive() => return Err(error),
+                // Preparing it failed (a command timed out under load, say), but the browser is still
+                // there: open one now rather than failing the conversion.
+                _ => {}
+            }
         }
+        join(self.pages.open()).await
+    }
+
+    /// Finds out whether the browser opens a page, and keeps it for the next conversion.
+    pub(super) async fn check(&self) -> Result<(), EngineError> {
+        let _checking = self.checking.lock().await;
+        let page = self.take_page().await?;
+        let mut prepared = self.lock_prepared();
+        if prepared.page.is_none() && !prepared.closing {
+            prepared.page = Some(tokio::spawn(std::future::ready(Ok(page))));
+        }
+        Ok(())
     }
 
     /// Opens the page for the next conversion, unless there is one. For when a conversion has ended: while
@@ -163,23 +176,6 @@ impl BrowserInstance {
         if prepared.page.is_none() && !prepared.closing && self.is_alive() {
             prepared.page = Some(self.pages.open());
         }
-    }
-
-    /// Finds out whether the browser opens the page for the next conversion.
-    pub(super) async fn check(&self) -> Result<(), EngineError> {
-        let outcome = {
-            let mut prepared = self.lock_prepared();
-            let page = prepared.page.get_or_insert_with(|| self.pages.open());
-            page.outcome.clone()
-        };
-        let outcome = outcome
-            .await
-            .unwrap_or_else(|error| Err(EngineError::Unexpected(error.to_string())));
-        if outcome.is_err() {
-            // The next check needs another page. Should there be one already, it is no loss.
-            self.lock_prepared().page = None;
-        }
-        outcome
     }
 
     /// Closes the connection, kills the process tree, and deletes the profile directory.
@@ -231,10 +227,8 @@ impl BrowserInstance {
     }
 }
 
-async fn join(opening: Opening) -> Result<IsolatedPage, EngineError> {
-    opening
-        .page
-        .await
+async fn join(page: PageTask) -> Result<IsolatedPage, EngineError> {
+    page.await
         .unwrap_or_else(|error| Err(EngineError::Unexpected(error.to_string())))
 }
 
@@ -250,17 +244,9 @@ struct PageFactory {
 impl PageFactory {
     /// Opens a page in a task, because abandoning the commands halfway could leave a browser context
     /// the engine does not know about. The command timeout bounds them.
-    fn open(&self) -> Opening {
+    fn open(&self) -> PageTask {
         let factory = self.clone();
-        let (report, outcome) = oneshot::channel();
-        Opening {
-            page: tokio::spawn(async move {
-                let page = factory.create().await;
-                let _ = report.send(page.as_ref().map(drop).map_err(Clone::clone));
-                page
-            }),
-            outcome: outcome.shared(),
-        }
+        tokio::spawn(async move { factory.create().await })
     }
 
     async fn create(self) -> Result<IsolatedPage, EngineError> {
@@ -352,6 +338,7 @@ impl PageFactory {
             world: create_world(session, session.target_id()).await?,
             window: self.window(session).await,
             loading,
+            is_offline: self.network.mode == NetworkMode::Disabled,
             directory: Arc::clone(&self.directory),
         })
     }

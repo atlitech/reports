@@ -14,9 +14,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use crate::options::MEBIBYTE;
 use command_fds::{CommandFdExt, FdMapping};
 #[cfg(target_os = "linux")]
-use rustix::process::{Resource, Rlimit, prlimit};
+use rustix::process::{Resource, Rlimit, getrlimit, prlimit, setrlimit};
 use rustix::{
     net::sockopt,
     process::{Pid, Signal, kill_process_group},
@@ -96,6 +98,8 @@ impl BrowserProcess {
         let failed = |error: io::Error| {
             EngineError::unavailable(describe_start_failure(&executable, &error))
         };
+        #[cfg(target_os = "linux")]
+        bound_stacks();
         let mut command = Command::new(&executable);
         let pipe = match options.transport {
             BrowserTransport::WebSocket => None,
@@ -446,7 +450,7 @@ fn kill_group(id: u32) -> io::Result<()> {
 /// browser, and not, through the kernel's out-of-memory killer, the whole container.
 ///
 /// It is their data limit, which counts private writable memory whether it is used or not: about 100 MiB
-/// more than a page really takes, most of it stacks, and 200 more than the main process does. Chromium
+/// more than a page really takes, and 250 more than the main process does, most of it stacks. Chromium
 /// lowers this limit itself, to gigabytes, and never raises it. It does not count shared memory.
 ///
 /// Applied once the browser takes commands, before any document: by then the process that Chromium forks
@@ -481,6 +485,33 @@ fn limit_memory(browser: u32, limits: MemoryLimits) {
             event_id = 206,
             "Found no process of browser {browser} to limit the memory of"
         );
+    }
+}
+
+/// Keeps the stacks of the browser's threads at the usual 8 MiB, where the machine allows more. They count
+/// in full against the memory limits, and the main process has about thirty: with 16 MiB, as on GitHub's
+/// machines, it used up most of its limit before the first document, and with 64 MiB no page ever opened.
+///
+/// A program looks at this limit once, when it starts, so it has to inherit it from this process. That
+/// does not mind: its own threads have a size of their own.
+#[cfg(target_os = "linux")]
+fn bound_stacks() {
+    const STACK_SIZE: u64 = 8 * MEBIBYTE;
+    let limit = getrlimit(Resource::Stack);
+    // None is no limit.
+    if limit.current.is_none_or(|size| size > STACK_SIZE) {
+        let limit = Rlimit {
+            current: Some(STACK_SIZE),
+            ..limit
+        };
+        if let Err(error) = setrlimit(Resource::Stack, limit) {
+            tracing::warn!(
+                target: BROWSER_PROCESS,
+                event_id = 205,
+                exception = %error,
+                "Could not limit the stacks of the browser"
+            );
+        }
     }
 }
 

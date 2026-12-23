@@ -121,12 +121,15 @@ class MemoryTests(Case):
                 self.assert_converted(server.convert("<p>x"))
 
     def test_a_large_pdf_fits_into_the_browser(self):
+        # 100 MB is what DIFFERENCES.md promises for 1 GiB: it needs 700 MiB, and 150 MB need nearly all.
         needs_docker(self)
-        server = self.serve({"ReportsEngine__Concurrency__MaxConcurrentConversions": 1}, memory="1g")
+        # Some machines allow twice the usual 8 MiB, which counts in full for each of the browser's threads.
+        server = self.serve(
+            {"ReportsEngine__Concurrency__MaxConcurrentConversions": 1}, memory="1g", stack=16 << 20)
         browser = server.browser().pid
-        response = server.convert(NOISE % 20)
+        response = server.convert(NOISE % 13)
         self.assert_converted(response)
-        self.assertGreater(len(response.body), 150e6)
+        self.assertGreater(len(response.body), 99e6)
         self.assertEqual((server.browser().pid, oom_kills(server)), (browser, 0))
 
 

@@ -254,6 +254,34 @@ async fn whatever_the_document_shows_is_waited_for_however_slow() {
     engine.shutdown().await;
 }
 
+/// Scripts can keep the load event from coming. Without networking the page is then as finished as it gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_event_that_never_comes_is_given_up_without_networking() {
+    need_chrome!();
+    let engine = TestEngine::new(|options, _| options.concurrency.max_concurrent_conversions = 4);
+    let picture = "<img src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2210%22 height=%222500%22/%3E'>";
+    let documents = [
+        format!("{picture}<script>window.stop()</script>"),
+        format!(
+            "{picture}<iframe id=f></iframe><script>const d = f.contentDocument; d.open(); d.write('<p>in')</script>"
+        ),
+        format!(
+            "{picture}<iframe id=f></iframe><script>onload = () => {{ const d = f.contentDocument; d.open(); d.write('<p>in') }}</script>"
+        ),
+        format!(
+            "{picture}<iframe srcdoc=x onload='this.srcdoc = Math.random()'></iframe><script>1</script>"
+        ),
+    ];
+    let started = std::time::Instant::now();
+    let pdfs = futures_util::future::join_all(documents.iter().map(|html| engine.pdf(html))).await;
+    for (html, pdf) in documents.iter().zip(pdfs) {
+        // `window.stop` also stops what the parser had not reached yet, but not the picture before it.
+        assert!(count_pages(&pdf) > 2, "{html}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(20));
+    engine.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_document_that_never_finishes_loading_is_a_timeout() {
     need_chrome!();
@@ -415,6 +443,26 @@ async fn what_never_ends_does_not_hold_up_the_print() {
     let still = "<style>p{margin-left:50px}</style><p>x";
     let (paused, still) = tokio::join!(engine.pdf(html), engine.pdf(still));
     assert_eq!(undated(&paused), undated(&still));
+    engine.shutdown().await;
+}
+
+/// After one animation has ended, Chromium computes every style anew for the state of the next. With 10,000 of
+/// them that took seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn animations_are_all_looked_at_before_one_is_ended() {
+    need_chrome!();
+    let engine = TestEngine::new(|_, _| {});
+    let script = include_str!("../settle.js");
+    let html = format!(
+        "<!DOCTYPE html><title>x</title><style>{HIDDEN}p{{animation:show 9s}}</style><p>a<p>b<p>c<script>\
+         let log = ''; const get = Object.getOwnPropertyDescriptor(Animation.prototype, 'playState').get;\
+         Object.defineProperty(Animation.prototype, 'playState', {{ get() {{ log += 'l'; return get.call(this) }} }});\
+         const finish = Animation.prototype.finish;\
+         Animation.prototype.finish = function () {{ log += 'e'; finish.call(this) }};\
+         ({script})(0, false).then(() => {{ document.title = log; done() }})</script>"
+    );
+    let pdf = engine.pdf_with(&html, signal("done")).await;
+    assert_eq!(title(&pdf).as_deref(), Some("llleee"));
     engine.shutdown().await;
 }
 
@@ -863,6 +911,14 @@ async fn the_main_process_has_a_limit_of_its_own_and_nothing_dumps_its_memory() 
         page: None,
         browser: Some(640 * 1024 * 1024),
     };
+    // As on GitHub's machines. The browser's threads would take twice the memory.
+    let stack = rustix::process::Resource::Stack;
+    let usual = rustix::process::getrlimit(stack);
+    let doubled = rustix::process::Rlimit {
+        current: Some(16 * 1024 * 1024),
+        ..usual
+    };
+    rustix::process::setrlimit(stack, doubled).unwrap();
     let process = BrowserProcess::launch(&options, limits, true, &CancellationToken::new())
         .await
         .unwrap();
@@ -875,6 +931,8 @@ async fn the_main_process_has_a_limit_of_its_own_and_nothing_dumps_its_memory() 
     let main = process.id().to_string();
     assert_eq!(limit_of(&main, "Max data size"), "671088640 671088640");
     assert_eq!(limit_of(&main, "Max core file size"), "1 1");
+    let stack = limit_of(&main, "Max stack size");
+    assert!(stack.starts_with("8388608 "), "{stack}");
     let others = processes_mentioning("--type=");
     assert!(others.len() >= 3, "{others:?}");
     for other in others {

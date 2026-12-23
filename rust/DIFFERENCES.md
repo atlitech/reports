@@ -15,7 +15,9 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   `The document did not finish loading`, after `Browser:CommandTimeout` (30 s), where .NET answers 200 without it. What
   fails to load, such as a 404, holds nothing up. [NOTES.md](conformance/NOTES.md#waiting-for-load-rust-differs) names
   what `Unrestricted` still misses. Timers and requests of scripts are not waited for: that is what the
-  signal is for.
+  signal is for. Under `Disabled` nothing can arrive late, so there a load event that never comes is given up: after
+  `window.stop()`, for a frame that a script writes into and never closes, or one that loads anew whenever it has loaded.
+  The PDF is printed once nothing has been under way for 2 s and the page has time to answer.
 - A renderer record lookup that hits its own 30 s limit is the documented 503. .NET appears to answer 500.
 
 ## Better on purpose
@@ -35,6 +37,8 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   the wait is for two of them. That is time, not CPU.
 - **C** A document that breaks the network policy is always told so, with a 422 and never a PDF that breaks off. .NET may
   print it first. The exception is a request that starts while Chrome prints.
+- **C** Under `AllowList`, a page may give up an approved asset that is still on its way, by removing the image for example.
+  .NET answers 422 when the asset arrives and nobody wants it any more.
 - **C** A PDF that does not fit into the browser's temporary directory is `500 RenderFailed` with a message that says how much
   room there is. When something else fills the directory, it is `503 BrowserUnavailable`, so that clients try another
   server. .NET answers 500 to both.
@@ -46,9 +50,10 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 - **C** Readiness asks whether the browser opens pages, not how conversions went. What fails before a document has its page
   is the browser's failure and makes the server unready at once; what fails later is the document's, also if it takes the
   browser along. The engine then starts another browser by itself, has it open a page, and is unready only if that fails
-  or takes more than 2 s. It tries again after 1 s, then up to every 10 s, so an unready pod recovers without a request. .NET
-  counts failed conversions: three bad documents make it unready, and a browser that runs but opens no page is
-  replaced by neither. `conversion_health` still shows the recent conversions, but is always healthy.
+  or takes more than 2 s. A browser that exits within 10 s, while no document uses it, is a failed launch as well. The engine
+  tries again after 1 s, then up to every 10 s, so an unready pod recovers without a request. .NET counts failed
+  conversions, so three bad documents make it unready, and it never replaces a browser that runs but opens no page.
+  `conversion_health` still shows the recent conversions, but is always healthy.
 - **C** On Linux, Chrome's processes have a memory limit, so that a document ends its page, or at worst the browser, before the
   kernel ends the pod. See [Memory](#memory).
 - **C** Documents send no multicast. With .NET, `new RTCPeerConnection()` joins a multicast group and announces a name for
@@ -75,7 +80,9 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
 
 `ReportsEngine:Browser:MaxProcessMemory` is the most memory that the process of one page may map, **in bytes**: at least
 268435456 (256 MiB), or 0 for no limits at all. The limits are Linux's data limit, which counts private memory whether it is
-used or not, so a page can use about 100 MiB less. On other systems nothing is limited.
+used or not, so a page can use about 100 MiB less. On other systems nothing is limited. The stacks of Chrome's threads count
+in full. They get 8 MiB each, whatever the container allows: with the 16 MiB of some machines, they took most of the
+main process's limit.
 
 | Limit | Default, from the container's limit (cgroup v2) | 512 MiB | 1 GiB | 2 GiB |
 | --- | --- | ---: | ---: | ---: |
@@ -87,8 +94,10 @@ Without a limit of the container there is none for Chrome either. The table is f
 - A page over its limit is a `500 RenderFailed` that names the limit. Blobs and the state of `history.pushState` are in the
   main process. A document that fills that ends the browser: a `503` for everybody in it, and a new browser. Without the
   limit, 200 blobs of 10 MB made the kernel kill processes in a pod of 1 GiB, which in Kubernetes can end the pod.
-- The main process also needs the size of a PDF up to three times over while it stores it. In 1 GiB it stores more than
-  a page can print there (150 MB, not 190), in 2 GiB at least 290 MB.
+- **How large a PDF can be.** In 1 GiB, 100 MB, for which the container needs 700 MiB. 150 MB need 950 MiB and work only if
+  nothing else takes much; 190 MB are too many for the page. 2 GiB are enough for 290 MB. Measured with pages full of
+  noise, the largest a document can make them. While it stores a PDF, the main process holds it twice, besides the
+  290 MiB it maps anyway, and once more in shared memory.
 - **Not covered:** shared memory, which no such limit counts. A `BroadcastChannel` with 200 arrays of 10 MB, or 300 frames with
   a canvas each, still make the kernel kill processes in 1 GiB. Nor do Chrome's GPU and network processes have a limit,
   and the limits together are more than the container has, because hardly any document needs both.

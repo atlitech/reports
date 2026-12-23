@@ -725,6 +725,40 @@ async fn a_page_that_does_not_open_in_a_conversions_time_is_the_browsers_failure
 }
 
 #[tokio::test]
+async fn a_browser_that_soon_dies_by_itself_is_a_failed_launch() {
+    let browser = FakeDevTools::start().await;
+    let dying = format!(
+        "echo 'DevTools listening on {}' >&2; sleep 0.2; exit 1",
+        browser.address()
+    );
+    let fake = FakeBrowser::new(&dying);
+    let engine = engine(&fake, |tuning| {
+        tuning.launch_retry_delay = TimeSpan::from_millis(200);
+        tuning.max_launch_retry_delay = TimeSpan::from_secs(60);
+    });
+    engine.start().await;
+    // It opens a page each time, but that is not enough.
+    opens_pages(&browser, 1).await;
+    assert!(is_ready(&engine).await);
+    let mut attempts = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(4) {
+        let status = engine.browsers().status();
+        if status.failure.is_some() && attempts.last() != Some(&status.failed_attempts) {
+            attempts.push(status.failed_attempts);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // After 0.2, 0.4, 0.8, and 1.6 seconds, and what each launch takes.
+    assert!(attempts.starts_with(&[1, 2, 3]), "{attempts:?}");
+    assert!(fake.profiles().len() <= 5, "{}", fake.profiles().len());
+
+    fake.replace(&dying.replace("sleep 0.2; exit 1", "exec sleep 600"));
+    becomes_ready(&engine, true).await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn documents_that_kill_the_browser_leave_the_engine_ready_if_another_one_works() {
     let (browser, script, engine) = quick(|_| {}).await;
     let kill = async |died: usize| {

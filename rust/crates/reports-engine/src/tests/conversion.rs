@@ -326,9 +326,12 @@ async fn silent<'a>(
     });
     let session = browser.received("Page.setDocumentContent").await.session;
     let emit = move |event: &str, parameters: serde_json::Value| {
-        browser.emit(&json!({
-            "method": format!("Page.{event}"), "params": parameters, "sessionId": session
-        }));
+        let method = if event.contains('.') {
+            event.to_owned()
+        } else {
+            format!("Page.{event}")
+        };
+        browser.emit(&json!({"method": method, "params": parameters, "sessionId": session}));
     };
     (conversion, emit)
 }
@@ -419,6 +422,180 @@ async fn a_document_that_does_not_finish_loading_is_a_timeout() {
     );
     assert_eq!(setup.engine.conversions(), ONE_FAILED);
     setup.browser.release("Page.setDocumentContent");
+    setup.assert_clean().await;
+}
+
+/// Without networking nothing can arrive late, so a load event that never comes is given up.
+#[tokio::test]
+async fn a_page_that_has_fallen_silent_is_printed_and_one_that_works_is_waited_for() {
+    let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;
+    let (conversion, emit) = silent(&setup, "<script>1</script>").await;
+    emit("documentOpened", json!({"frame": {"id": "page"}}));
+    let request = json!({"requestId": "1", "request": {"url": "data:,x"}, "frameId": "page"});
+    emit("Network.requestWillBeSent", request);
+    let frame = json!({"frameId": "a"});
+    for _ in 0..2 {
+        emit("frameStartedLoading", frame.clone());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        emit("frameStoppedLoading", frame.clone());
+    }
+    // An image that takes its time.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(setup.browser.count("Runtime.evaluate"), 0);
+
+    // Now everything has arrived, but the page is too busy to say so, and something happens meanwhile.
+    setup.browser.on("Runtime.evaluate", |_| Answer::Hold);
+    emit("Network.loadingFinished", json!({"requestId": "1"}));
+    let question = setup.browser.received("Runtime.evaluate").await;
+    let question = question.params["expression"].as_str().unwrap();
+    assert!(question.starts_with("0\n"), "{question}");
+    emit("frameStartedLoading", frame.clone());
+    emit("frameStoppedLoading", frame);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    setup.browser.release("Runtime.evaluate");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(setup.browser.count("Runtime.evaluate"), 1);
+    conversion.await.unwrap().unwrap();
+    setup.browser.release("Page.setDocumentContent");
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_frame_that_loads_for_ever_does_not_hold_up_the_print() {
+    let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;
+    let (conversion, emit) = silent(&setup, "<script>1</script>").await;
+    emit("documentOpened", json!({"frame": {"id": "page"}}));
+    let reload = async {
+        loop {
+            for event in ["frameStartedNavigating", "frameStartedLoading"] {
+                emit(event, json!({"frameId": "a"}));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    tokio::select! {
+        result = conversion => drop(result.unwrap().unwrap()),
+        () = reload => {}
+    }
+    setup.browser.release("Page.setDocumentContent");
+    setup.assert_clean().await;
+}
+
+/// What a static document loads is not known, and nothing can keep its load event from coming.
+#[tokio::test]
+async fn a_static_document_is_never_given_up() {
+    let setup = Setup::new(|options| {
+        options.network.mode = NetworkMode::Disabled;
+        options.browser.command_timeout = TimeSpan::from_secs(3);
+    })
+    .await;
+    let (conversion, emit) = silent(&setup, "<p>x</p>").await;
+    emit("documentOpened", json!({"frame": {"id": "page"}}));
+    assert_eq!(
+        conversion.await.unwrap().unwrap_err().message,
+        "Failed waiting for the page: The document did not finish loading within 3s."
+    );
+    setup.browser.release("Page.setDocumentContent");
+    setup.assert_clean().await;
+}
+
+/// A page that removes an image cancels its request, which the browser then no longer knows.
+#[tokio::test]
+async fn a_request_that_the_page_has_given_up_is_no_violation() {
+    for (message, denied) in [
+        ("Invalid InterceptionId.", false),
+        ("Invalid headers", true),
+    ] {
+        let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;
+        let (conversion, emit) = silent(&setup, "<script>1</script>").await;
+        setup.browser.on("Fetch.continueRequest", move |_| {
+            Answer::Error(-32602, message)
+        });
+        emit(
+            "Fetch.requestPaused",
+            json!({
+                "requestId": "1", "request": {"url": "data:,x", "method": "GET"}, "resourceType": "Image"
+            }),
+        );
+        setup.browser.received("Fetch.continueRequest").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        emit("documentOpened", json!({"frame": {"id": "page"}}));
+        emit("loadEventFired", json!({"timestamp": 1}));
+        let result = conversion.await.unwrap();
+        assert_eq!(
+            result.err().map(|error| error.kind),
+            denied.then_some(Kind::PolicyDenied)
+        );
+        setup.browser.release("Fetch.continueRequest");
+        setup.browser.release("Page.setDocumentContent");
+        setup.assert_clean().await;
+    }
+}
+
+/// The page is closed in the background, which holds the slot for as long as it takes.
+#[tokio::test]
+async fn a_conversion_that_runs_out_of_time_does_not_wait_for_a_browser_that_hangs() {
+    let setup = Setup::new(|options| {
+        options.conversion_timeout = TimeSpan::from_millis(300);
+        options.browser.command_timeout = TimeSpan::from_secs(4);
+    })
+    .await;
+    setup.engine.browsers().warm_up().await.unwrap();
+    for method in [
+        "Page.printToPDF",
+        "Target.disposeBrowserContext",
+        "Browser.getVersion",
+    ] {
+        setup.browser.on(method, |_| Answer::Hold);
+    }
+    let started = std::time::Instant::now();
+    let error = setup.convert(PdfOptions::default()).await.unwrap_err();
+    assert_eq!(error.kind, Kind::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(setup.engine.limiter().active(), 1);
+    for method in [
+        "Page.printToPDF",
+        "Browser.getVersion",
+        "Target.disposeBrowserContext",
+    ] {
+        setup.browser.release(method);
+    }
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
+async fn a_prepared_page_that_has_crashed_is_replaced() {
+    let setup = Setup::new(|_| {}).await;
+    setup.engine.browsers().warm_up().await.unwrap();
+    let prepared = setup.browser.received("Page.createIsolatedWorld").await;
+    eventually("it is ready", || {
+        setup.engine.browser().pending_commands() == 0
+    })
+    .await;
+    setup.browser.emit(&json!({
+        "method": "Inspector.targetCrashed", "params": {}, "sessionId": prepared.session
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(setup.convert(PdfOptions::default()).await.unwrap(), PDF);
+    setup.assert_clean().await;
+}
+
+/// The first request of a pod often comes while the browser is still being checked.
+#[tokio::test]
+async fn a_conversion_takes_the_page_that_a_check_opens() {
+    let setup = Setup::new(|_| {}).await;
+    setup.browser.on("Page.printToPDF", |_| Answer::Hold);
+    setup.engine.browsers().warm_up().await.unwrap();
+    setup.browser.received("Target.createBrowserContext").await;
+    let (conversion, _chunks) =
+        setup
+            .engine
+            .begin("<p>x</p>", PdfOptions::default(), CancellationToken::new());
+    let conversion = tokio::spawn(conversion);
+    setup.browser.received("Page.printToPDF").await;
+    assert_eq!(setup.browser.count("Target.createBrowserContext"), 1);
+    setup.browser.release("Page.printToPDF");
+    conversion.await.unwrap().unwrap();
     setup.assert_clean().await;
 }
 

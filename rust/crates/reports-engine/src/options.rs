@@ -447,9 +447,9 @@ impl NetworkOptions {
 /// - The pages share what the container has besides the reserve. In whole mebibytes: V8 takes an eighth of
 ///   the limit as the size of its code range, and every page crashes when that is not a multiple of the
 ///   memory page's size.
-/// - The main process holds each PDF while it stores it, up to three times over, and whatever documents
-///   leave with it: blobs, and the state of `history.pushState`. In 1 GiB, 512 MiB were too few for a PDF of
-///   150 MB, and with 768 the kernel still had to kill.
+/// - The main process holds each PDF twice while it stores it, besides one in shared memory, and whatever
+///   documents leave with it: blobs, and the state of `history.pushState`. It maps up to 290 MiB without any.
+///   In 1 GiB, 512 MiB were too few for a PDF of 150 MB, and with 768 the kernel still had to kill.
 fn memory_limits(
     configured: Option<i64>,
     container: impl FnOnce() -> Option<String>,

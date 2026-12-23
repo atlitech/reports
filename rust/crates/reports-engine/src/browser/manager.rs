@@ -26,6 +26,10 @@ use crate::{
     telemetry::{self, Metrics, TELEMETRY_NAME, category::BROWSER_MANAGER, engine_span},
 };
 
+/// How long a browser must live to count as one that works. One that dies earlier by itself is a failed
+/// launch, or a Chromium that cannot live in this container would be launched again without any pause.
+const LEAST_LIFETIME: Duration = Duration::from_secs(10);
+
 /// How long a check may take before the browser counts as failing. The engine is ready while the first page
 /// opens, which takes a few hundredths of a second, and not while that hangs.
 const CHECK_PATIENCE: Duration = Duration::from_secs(2);
@@ -74,8 +78,10 @@ struct State {
     /// Whether something happened since the last check that casts doubt on the browser.
     is_doubtful: bool,
     failure: Option<BrowserFailure>,
-    /// How many launches and checks have failed since a page opened.
+    /// How many launches and checks have failed since a browser worked for long enough.
     failed_attempts: u32,
+    /// Since when a browser has worked, whichever it was.
+    works_since: Option<Instant>,
     idle_since: Option<Instant>,
     idle_timer: Option<JoinHandle<()>>,
     shutdown: Option<Shared<BoxFuture<'static, ()>>>,
@@ -170,7 +176,7 @@ impl BrowserManager {
                 .failure
                 .clone()
                 .or_else(|| state.attempt_since.is_some_and(is_stuck).then(stuck)),
-            failed_attempts: state.failed_attempts,
+            failed_attempts: state.failures(),
             retrying: state.checking.is_some(),
         }
     }
@@ -475,7 +481,7 @@ impl BrowserManager {
         parent: Span,
     ) -> Result<(), EngineError> {
         // Taking the lock also waits until the caller has stored this launch.
-        let attempt = self.lock().failed_attempts + 1;
+        let attempt = self.lock().failures() + 1;
         // A child of the conversion whose page needed the browser; a trace of its own otherwise.
         let span = engine_span!(
             parent: parent.id(),
@@ -555,11 +561,14 @@ impl BrowserManager {
             let mut state = self.lock();
             let is_current = |entry: &Entry| entry.browser.generation() == generation;
             // An old browser says nothing about the one that new conversions go to.
-            if state.failure.is_none() || !state.current.as_ref().is_some_and(is_current) {
+            if !state.current.as_ref().is_some_and(is_current) {
                 return;
             }
-            state.failure = None;
-            std::mem::take(&mut state.failed_attempts)
+            state.works_since.get_or_insert_with(Instant::now);
+            if state.failure.take().is_none() {
+                return;
+            }
+            state.failed_attempts
         };
         tracing::info!(
             target: BROWSER_MANAGER,
@@ -576,6 +585,10 @@ impl BrowserManager {
     fn failed(self: &Arc<Self>, state: &mut State, kind: FailureKind, reason: String) {
         // What fails while the engine shuts down says nothing about the browser.
         if state.shutdown.is_none() {
+            let worked = state.works_since.take();
+            if worked.is_some_and(|since| since.elapsed() >= LEAST_LIFETIME) {
+                state.failed_attempts = 0;
+            }
             state.failed_attempts += 1;
             state.failure = Some(BrowserFailure { reason, kind });
             self.start_checking(state);
@@ -620,9 +633,9 @@ impl BrowserManager {
     }
 
     async fn check_until_it_works(self: &Arc<Self>) {
-        let mut delay = self.tuning.launch_retry_delay;
         while let Some(failed_attempts) = self.needs_check() {
             if failed_attempts > 0 {
+                let delay = self.retry_delay(failed_attempts);
                 tracing::info!(
                     target: BROWSER_MANAGER,
                     event_id = 309,
@@ -634,9 +647,6 @@ impl BrowserManager {
                 if self.needs_check().is_none() {
                     return;
                 }
-                delay = TimeSpan::from_ticks(
-                    (delay.ticks() * 2).min(self.tuning.max_launch_retry_delay.ticks()),
-                );
             }
             {
                 let mut state = self.lock();
@@ -648,12 +658,25 @@ impl BrowserManager {
         }
     }
 
+    /// The first delay, doubled by every failure after the first.
+    fn retry_delay(&self, failed_attempts: u32) -> TimeSpan {
+        let (first, longest) = (
+            self.tuning.launch_retry_delay.ticks(),
+            self.tuning.max_launch_retry_delay.ticks(),
+        );
+        let factor = 1_i64
+            .checked_shl(failed_attempts.saturating_sub(1))
+            .filter(|factor| *factor > 0)
+            .unwrap_or(i64::MAX);
+        TimeSpan::from_ticks(first.saturating_mul(factor).min(longest))
+    }
+
     /// The number of failed attempts so far, or `None` when there is nothing left to check. The task ends in
     /// the same lock that decides it, so whatever happens afterwards starts a new one.
     fn needs_check(&self) -> Option<u32> {
         let mut state = self.lock();
         if state.shutdown.is_none() && (state.is_doubtful || state.failure.is_some()) {
-            return Some(state.failed_attempts);
+            return Some(state.failures());
         }
         state.checking = None;
         None
@@ -691,9 +714,19 @@ impl BrowserManager {
             };
             // Otherwise the engine closed it.
             let Some(entry) = entry else { return };
-            // Whatever killed it, the next one has to work.
-            state.is_doubtful = true;
-            self.start_checking(&mut state);
+            let lifetime = entry.browser.started().elapsed();
+            if entry.in_flight == 0 && lifetime < LEAST_LIFETIME {
+                // It had nothing to do, so no document killed it.
+                let reason = format!(
+                    "It exited {:.1}s after it had started.",
+                    lifetime.as_secs_f64()
+                );
+                self.failed(&mut state, FailureKind::Launch, reason);
+            } else {
+                // Whatever killed it, the next one has to work.
+                state.is_doubtful = true;
+                self.start_checking(&mut state);
+            }
             // Conversions still running on it fail on their own as the connection closes. Kill
             // whatever is left of the process right away.
             self.close(Arc::clone(&entry.browser));
@@ -799,6 +832,11 @@ impl BrowserManager {
 }
 
 impl State {
+    /// How many attempts in a row have failed, if the last one did.
+    fn failures(&self) -> u32 {
+        self.failure.as_ref().map_or(0, |_| self.failed_attempts)
+    }
+
     fn in_flight(&self) -> usize {
         self.current
             .iter()

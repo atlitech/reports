@@ -127,10 +127,10 @@ DIFFERENT = {
 # What only one of them has.
 OWN = {
     "rust": {
-        "test_convert": ["LargePdfTests.test_in_a_full"], "test_health": ["FrozenBrowserTests", "BrowserChecksTests", "LeftoverProfileTests"],
+        "test_convert": ["LargePdfTests.test_in_a_full", "LoadEventTests.test_a_load_event"], "test_health": ["FrozenBrowserTests", "BrowserChecksTests", "LeftoverProfileTests"],
         "test_moving": ["MovingTests.test_what_ends", "MovingTests.test_a_page_that_breaks", "MovingTests.test_after_a_signal"],
         "test_neighbours": ["LargeMessageTests", "MemoryTests.test_a_memory_bomb", "MemoryTests.test_a_document_that_fills", "PortTests.test_with_the_pipe"],
-        "test_network": ["DisabledTests.test_a_peer_connection"], "test_signal": ["LongestWaitTests"],
+        "test_network": ["DisabledTests.test_a_peer_connection", "AllowListTests.test_an_asset"], "test_signal": ["LongestWaitTests"],
         "test_startup": ["ServerSettingsTests.test_settings_of_the_rust_engine"],
         "test_rollout": ["DrainTests", "ConnectionAgeTests"], "test_security": ["SilentIssuerTests"],
     },

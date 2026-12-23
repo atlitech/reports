@@ -5,7 +5,7 @@ import shutil
 import time
 
 from . import gate, http, pdf
-from .case import FAILED, REFUSAL_CLOSES, UNAVAILABLE, Case, either, only
+from .case import FAILED, LATE, REFUSAL_CLOSES, UNAVAILABLE, Case, either, only
 from .server import LABEL, RUN, Target, docker, wait_for
 from .test_convert import NOISE
 
@@ -241,6 +241,18 @@ class FrozenBrowserTests(Case):
         wait_for(lambda: len(profiles(server)) == 1, message="one profile directory")
 
 
+    def test_a_conversion_out_of_time_does_not_wait_for_the_browser(self):
+        server = self.serve({"ReportsEngine__ConversionTimeout": "00:00:02"})
+        self.assert_converted(server.convert("<p>x"))
+        time.sleep(0.5)
+        server.kill(server.browser().pid, "STOP")
+        started = time.monotonic()
+        response = server.convert("<p>x")
+        self.assertLess(time.monotonic() - started, 6)
+        detail = "The conversion did not finish within the conversion timeout of 2s."
+        self.assert_problem(response, 504, "Timeout", LATE, detail)
+
+
 class MissingBrowserTests(Case):
     def test_an_executable_that_does_not_exist(self):
         server = self.serve({"ReportsEngine__Browser__ExecutablePath": "/nowhere/chrome"}, ready=False)
@@ -344,6 +356,16 @@ class BrowserFailureTests(Case):
         self.assert_problem(connection.read_response(), 500, "RenderFailed", FAILED, detail)
         self.assertEqual(self.server.pdf("<title>after</title>").title, "after")
         self.assertEqual(self.server.browser().pid, browser.pid)
+
+    @only("rust", because="The .NET server gives the next document the dead page.")
+    def test_a_page_that_crashes_before_it_gets_a_document(self):
+        self.server.pdf("<p>x")
+        for _ in range(3):
+            time.sleep(0.5)
+            for page in self.server.renderers():
+                self.server.shell(f"kill -KILL {page.pid}", check=False)
+            time.sleep(0.3)
+            self.assert_converted(self.server.convert("<p>x"))
 
     def test_a_document_cannot_crash_its_page_by_navigation(self):
         document = self.server.pdf("<title>x</title><script>location = 'chrome://crash'</script>")

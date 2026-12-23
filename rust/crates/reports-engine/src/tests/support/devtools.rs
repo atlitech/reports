@@ -73,6 +73,8 @@ impl FakeDevTools {
         let serving = Arc::clone(&state);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                // Or Linux holds each answer back for 40 ms.
+                stream.set_nodelay(true).unwrap();
                 tokio::spawn(serve(stream, Arc::clone(&serving)));
             }
         });

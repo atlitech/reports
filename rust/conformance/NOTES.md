@@ -130,11 +130,14 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 - **Any caller can make the server unready.** Print options the browser rejects, signals that never
   come, endless scripts, and `window.close()` count as failed conversions. Three requests with
   `"scale": 9` turn `/health/ready` to `503`.
+- **A page that dies before it has a document fails the next one.** It is opened in advance, and nobody looks at it again.
 - **A browser that hangs is never replaced.** Stopped with SIGSTOP, it fails every conversion with a
   `504` for as long as it exists.
 - **A dialog blocks.** `alert(1)` fails the conversion after the command timeout of 30 seconds.
 - **A peer connection reaches the network.** `new RTCPeerConnection()` sends multicast (IGMP and mDNS), whatever the network
   policy.
+- **An asset that nobody wants any more is a violation.** When a page removes an image that the server still fetches, the
+  conversion ends with a `422`.
 - **A silent identity provider holds up everyone in turn.** Requests with a token ask it one after the
   other, 60 seconds each: the second waits 120.
 - **A PDF that does not fit** into `/tmp` is a failed read, `500`, and so is a full `/tmp`. Rust tells them apart: a full
@@ -160,7 +163,7 @@ The tests state what .NET does, or are `only` for Rust where that is no behaviou
 | That Kubernetes kills the whole container for one process | Docker leaves `memory.oom.group` off; the suite asserts that the kernel had to kill nothing |
 | Content that only the print reveals by an animation (`@media print { p { animation: … } }`), or that is skipped until then (`content-visibility: auto`) | Printed at its beginning by both servers, every time: Chromium starts these when it prints |
 | Closed shadow trees with animations | Out of reach for both servers |
-| A page that calls `window.stop()` while it loads | Rust answers `504` after the command timeout: Chromium then never reports the end of loading |
+| A page that calls `window.stop()` while it loads, under `AllowList` or `Unrestricted` | Rust answers `504` after the command timeout: Chromium then never reports the end of loading, and something may still arrive |
 | Names looked up for a document (`dns-prefetch`) | Needs a DNS server; checked by hand on 2026-12-23, nothing is asked |
 | Whether frames are drawn or images sent back for nothing | Not visible in the PDF; `bench/` measures it |
 | `499` | No client sees it. The suite checks that a client that leaves frees its slot |

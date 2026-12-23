@@ -184,10 +184,19 @@ async fn serve(
     }
 }
 
+/// Whether nothing is left to do for a request, given the browser's answer. It no longer knows one that the
+/// page has given up meanwhile, by removing an image for example. That one got nothing.
+fn is_over(answer: &Result<Bytes, EngineError>) -> bool {
+    match answer {
+        Err(EngineError::Protocol { message, .. }) => message.contains("Invalid InterceptionId"),
+        answer => answer.is_ok(),
+    }
+}
+
 /// Finishes a request; whatever goes wrong denies it. The URL is never logged: it may hold a secret.
 async fn finish(session: Session, broker: Arc<AssetBroker>, work: Work) {
     let finished = match work {
-        Work::Continued(reply) => reply.wait().await.is_ok(),
+        Work::Continued(reply) => is_over(&reply.wait().await),
         Work::Fetch {
             request_id,
             url,
@@ -208,7 +217,7 @@ async fn finish(session: Session, broker: Arc<AssetBroker>, work: Work) {
                     .int("responseCode", 200)
                     .base64("body", &asset.body)
                     .base64("binaryResponseHeaders", headers.as_bytes());
-                session.send(fulfill).await.is_ok()
+                is_over(&session.send(fulfill).await)
             }
         },
     };
