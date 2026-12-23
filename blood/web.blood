@@ -266,7 +266,8 @@ priv fn judge(mut s: Server, id: u64, head: http.RequestHead) -> bool needs { st
     let now = std.sys.Clock.now()
     s.clients[at].since = now
     s.clients[at].until = now + s.settings.callers.each.timeout
-    if !is_convert && path != "/health/details" { s.clients[at].caller = "-"; return true }
+    let is_document = head.method is .Get && document_of(path).is_some()
+    if !is_convert && !is_document && path != "/health/details" { s.clients[at].caller = "-"; return true }
     let trace = new_trace(header_text(s.clients[at].rx, head, "traceparent"))
     let has_body = head.chunked || head.content_length > 0
     // Whether something can be converted at all is said before who asks.
@@ -500,8 +501,41 @@ priv fn on_request(mut s: Server, id: u64, head: http.RequestHead, bytes: [u8], 
             }
             convert(mut s, id, caller, header_text(bytes, head, "content-type"), body, trace)
         },
-        _ => send_problem(mut s, id, plain_problem(404), new_trace(header_text(bytes, head, "traceparent"))),
+        _ => {
+            let .Some(name) = document_of(path) else {
+                send_problem(mut s, id, plain_problem(404), new_trace(header_text(bytes, head, "traceparent")))
+                return
+            }
+            if !(head.method is .Get) {
+                let refused = plain_problem(405)
+                refused.allow = "GET"
+                send_problem(mut s, id, refused, new_trace(header_text(bytes, head, "traceparent")))
+            } else if name == "v1" {
+                respond(mut s, id, 200, "application/json;charset=utf-8", "", openapi(header_text(bytes, head, "host"), s.settings.callers.open))
+            } else {
+                respond(mut s, id, 404, "text/plain;charset=utf-8", "", "No OpenAPI document with the name '$name' was found.")
+            }
+        },
     }
+}
+
+/// The name of the OpenAPI document at `path`, whether there is one or not.
+priv fn document_of(path: str) -> Option<str> {
+    let start = "/openapi/"
+    let end = ".json"
+    if !path.starts_with(start) || !path.ends_with(end) || path.len() <= start.len() + end.len() { return .None }
+    let name = path[start.len()..path.len() - end.len()].clone()
+    if name.contains("/") { .None } else { .Some(name) }
+}
+
+/// The OpenAPI document, for a server that is reached as `host`.
+pub fn openapi(host: str, is_open: bool) -> str {
+    let url = std.bytes.Bytes.new()
+    std.json.push_str(mut url, "http://$host")
+    let quoted = url.to_str() ?? "\"\""
+    let schemes = if is_open { "" } else { "\"securitySchemes\":{\"ReportsAuthentication\":{\"type\":\"apiKey\",\"description\":\"A scoped API credential in the form key-id.random-secret. Converting requires the reports.convert permission; deleting a tenant, reports.tenants.\",\"name\":\"X-Reports-Api-Key\",\"in\":\"header\"}}," }
+    let security = if is_open { "" } else { ",\"security\":[{\"ReportsAuthentication\":[]}]" }
+    OPENAPI.replace("{version}", VERSION).replace("{schemes}", schemes).replace("{security}", security).replace("{server}", quoted[1..quoted.len() - 1])
 }
 
 /// Who sent the credential, if that may do this. Otherwise the answer is on its way.
@@ -522,9 +556,11 @@ priv fn admit(mut s: Server, id: u64, credential: str, permission: str, trace: s
 }
 
 /// What the server knows about itself.
-priv fn details(mut s: Server, id: u64) needs { std.sys.Clock } {
+priv fn details(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Fs } {
     let is_ready = s.is_ready(std.sys.Clock.now())
     let browser = if s.stopping { "The reports engine is shutting down." }
+        else if s.is_asleep { if std.sys.Fs.exists(s.settings.chrome) ?? false { "Not running; the next conversion starts ${s.settings.chrome}." } else { is_missing(s.settings) } }
+        else if s.browser.works && s.failures > 0 { "The browser does not open a page (${s.failures} failed launch(es) in a row)." }
         else if s.browser.works { "Browser ${s.browsers} is running (process ${s.browser.pid})." }
         else if s.failures > 0 { "The browser failed to start (${s.failures} failed launch(es) in a row); retrying in the background. ${s.failure}" }
         else { "The browser is starting." }
@@ -629,8 +665,8 @@ priv fn convert(mut s: Server, id: u64, caller: str, content_type: str, body: [u
         return
     }
     // One that has just been lost comes back in a moment, and the conversion can wait for it.
-    if !s.browser.works && s.failures > 1 {
-        send_problem(mut s, id, problem(.BrowserUnavailable, "The browser is not running."), trace)
+    if !s.browser.works && s.failures > 0 {
+        send_problem(mut s, id, problem(.BrowserUnavailable, "Failed to open a browser page: ${s.failure}"), trace)
         return
     }
     let queued: u64 = 0
@@ -671,6 +707,21 @@ pub fn is_traceparent(text: str) -> bool {
         else if !(std.text.is_ascii_digit(bytes[i]) || (bytes[i] >= 'a' && bytes[i] <= 'f')) { return false }
     }
     text[3..35] != "00000000000000000000000000000000" && text[36..52] != "0000000000000000"
+}
+
+test "the OpenAPI document is JSON in every form" {
+    for is_open in [true, false] {
+        let text = openapi("a\"b:8080", is_open)
+        let root = std.json.Cursor.new(text)
+        assert root.field("info")?.field("version")?.as_str()? == VERSION
+        assert (root.opt_field("security")?).is_some() == !is_open
+        assert text.contains("http://a\\\"b:8080")
+        let whole = root.clone()
+        whole.skip_value()?
+        assert whole.at_end()
+    }
+    assert document_of("/openapi/v2.json") == .Some("v2")
+    for path in ["/openapi", "/openapi/v1", "/openapi/.json", "/openapi/a/b.json"] { assert document_of(path) == .None }
 }
 
 test "only JSON is taken" {

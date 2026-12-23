@@ -22,8 +22,12 @@ pub struct Server {
     /// What V8 calls the server's own scripts. Nobody can guess it: it is another one in each process.
     script_name: str
     stopping: bool = false
-    /// When the last Chrome that worked was lost.
+    /// When the last Chrome that worked was lost, or replaced.
     lost: u64 = 0
+    /// Chrome is not running, because nobody needs it. The next conversion starts it.
+    is_asleep: bool
+    /// When conversions that still run are cut off, once the server stops.
+    stop_by: u64 = 0
     /// How many turns there have been, and which was each waiting caller's last.
     turn: u64 = 0
     turns: Map<str, u64>
@@ -31,9 +35,14 @@ pub struct Server {
 
 /// Whether new conversions should come here. After a Chrome that a document took along the next one is there in a moment,
 /// which is no reason to send everybody away.
-pub fn Server.is_ready(s: Server, now: u64) -> bool {
-    !s.stopping && (s.browser.works || (s.failures == 0 && s.lost > 0 && now - s.lost < 2_000_000_000))
+pub fn Server.is_ready(s: Server, now: u64) -> bool needs { std.sys.Fs } {
+    if s.stopping { return false }
+    if s.is_asleep { return std.sys.Fs.exists(s.settings.chrome) ?? false }
+    // After one that opened no page, the next has to have opened one.
+    s.failures == 0 && (s.browser.works || (s.lost > 0 && now - s.lost < 2_000_000_000))
 }
+
+pub fn is_missing(settings: Settings) -> str { "The browser executable '${settings.chrome}' does not exist." }
 
 /// An ID that nothing else has. Those below 100 are for what there is one of.
 pub fn Server.take_id(mut s: Server) -> u64 {
@@ -89,7 +98,8 @@ priv fn run(move settings: Settings)
         std.sys.Poll.register(mut poll, metrics_door, std.sys.Token { raw: METRICS }, std.sys.Interest.of(.Readable))?
     }
     std.sys.Stdio.eprintln("Reports server $VERSION (Blood) on port ${settings.port}: ${settings.max_conversions} conversion(s) at once, ${settings.max_queue} may wait; a page may take ${settings.memory.page / 1_048_576} MiB, Chrome's main process ${settings.memory.main / 1_048_576} MiB (0 is no limit)")
-    let s = Server { settings: move settings, metrics: Metrics.new(), metrics_listener: metrics_door, listener: door, browser: Browser.none(), turns: Map.new(), script_name: "reports-${new_trace("")[3..35]}" }
+    delete_leftovers()
+    let s = Server { is_asleep: !settings.warm_up, settings: move settings, metrics: Metrics.new(), metrics_listener: metrics_door, listener: door, browser: Browser.none(), turns: Map.new(), script_name: "reports-${new_trace("")[3..35]}" }
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         keep_browser(mut s, mut poll)
@@ -97,7 +107,7 @@ priv fn run(move settings: Settings)
         let now = std.sys.Clock.now()
         let client = watch_clients(mut s, now)
         if client < std.u64.MAX { wait = .Some(std.num.min(wait ?? std.u64.MAX, client - now)) }
-        if s.browser.pid == 0 || !s.browser.works { wait = .Some(std.num.min(wait ?? 50_000_000, 50_000_000)) }
+        if chores(mut s, now) is .Some(at) { wait = .Some(std.num.min(wait ?? std.u64.MAX, if at > now { at - now } else { 0 })) }
         // In this order: a client that has taken its part of a PDF makes the server ask Chrome for the next.
         flush_clients(mut s, mut poll)
         flush_browser(mut s.browser, mut poll)
@@ -112,7 +122,7 @@ priv fn run(move settings: Settings)
             match event.token.raw {
                 LISTENER => accept_clients(mut s, mut poll, false),
                 METRICS => accept_clients(mut s, mut poll, true),
-                SIGNALS => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { stop(mut s, mut poll) },
+                SIGNALS => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { stop(mut s, mut poll, now) },
                 FROM_CHROME => read_browser(mut s, mut poll),
                 TO_CHROME => {},
                 client => if event.readable || event.hangup || event.error { read_client(mut s, client) },
@@ -124,10 +134,11 @@ priv fn run(move settings: Settings)
 }
 
 /// Takes no new clients, and ends once those with a conversion have it.
-priv fn stop(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+priv fn stop(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
     if s.stopping { return }
     std.sys.Stdio.eprintln("stopping")
     s.stopping = true
+    s.stop_by = now + s.settings.drain_time
     // Closed, so that new clients are refused at once and try another server.
     std.sys.Poll.deregister(mut poll, s.listener) ?? ()
     close_raw(s.listener)
@@ -135,20 +146,66 @@ priv fn stop(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.
     for i in 0..s.clients.len() { if !s.clients[i].busy { s.clients[i].closing = true } }
 }
 
-/// Starts Chrome when there is none, and replaces one that does not work.
+/// How long clients may take for what they are still sent after the last conversion was cut off.
+const LAST_WORDS: u64 = 2_000_000_000
+
+/// Cuts off what outlasts a stop, and says when to look after Chrome and that again.
+priv fn chores(mut s: Server, now: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Stdio } {
+    let next: u64 = std.u64.MAX
+    if s.stopping {
+        if now >= s.stop_by {
+            while !s.jobs.is_empty() { fail_job(mut s, 0, .Busy, "The server is shutting down.") }
+            if now >= s.stop_by + LAST_WORDS { for i in 0..s.clients.len() { s.clients[i].broken = true } }
+        }
+        next = if now < s.stop_by { s.stop_by } else { std.num.max(now + 50_000_000, s.stop_by + LAST_WORDS) }
+    }
+    if s.browser.pid == 0 {
+        if !s.stopping && !(s.is_asleep && s.jobs.is_empty()) { next = std.num.min(next, s.retry_at) }
+    } else if !s.browser.works {
+        next = std.num.min(next, now + 50_000_000)
+    } else if s.settings.idle_time > 0 && s.jobs.is_empty() && !s.stopping {
+        next = std.num.min(next, s.browser.used + s.settings.idle_time)
+    }
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+/// Starts Chrome when there is none, and replaces one that does not work or has served for long enough.
 priv fn keep_browser(mut s: Server, mut poll: std.sys.Poller)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, Limiter }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.ProcSys, Limiter }
 {
     let now = std.sys.Clock.now()
     if s.browser.pid != 0 {
         let is_late = !s.browser.works && now - s.browser.started > s.settings.command_timeout
-        if s.browser.broken || is_late { lose_browser(mut s, mut poll, "Chrome does not answer.") }
-        return
+        if !s.browser.works {
+            if end_of(s.browser.pid) is .Some(how) { lose_browser(mut s, mut poll, "The browser $how before it reported its DevTools endpoint."); return }
+        }
+        if s.browser.broken || is_late { lose_browser(mut s, mut poll, if s.browser.works { "The browser does not open a page." } else { "The browser did not answer in time." }); return }
+        if !s.browser.works { return }
+        if !s.stopping && s.settings.idle_time > 0 && s.jobs.is_empty() && now - s.browser.used >= s.settings.idle_time {
+            std.sys.Stdio.eprintln("Chrome ${s.browsers} had nothing to do and is closed")
+            s.is_asleep = true
+            end_browser(mut s, mut poll)
+            return
+        }
+        if s.stopping || !makes_way(s, now) || s.jobs.any({ job => job.page != 0 }) { return }
+        std.sys.Stdio.eprintln("Chrome ${s.browsers} is replaced after ${s.browser.served} conversion(s)")
+        s.lost = now
+        end_browser(mut s, mut poll)
     }
     if s.stopping || now < s.retry_at { return }
+    if s.is_asleep {
+        if s.jobs.is_empty() { return }
+        s.is_asleep = false
+    }
     s.browsers += 1
+    if !(std.sys.Fs.exists(s.settings.chrome) ?? false) {
+        let why = is_missing(s.settings)
+        std.sys.Stdio.eprintln(why)
+        wait_longer(mut s, why)
+        return
+    }
     try {
-        s.browser = start_browser(s.settings, s.browsers)?
+        s.browser = start_browser(s.settings, new_trace("")[3..19])?
         std.sys.Poll.register(mut poll, s.browser.output, std.sys.Token { raw: FROM_CHROME }, std.sys.Interest.of(.Readable))?
         s.metrics.count("atli_reports_browser_launches_total")
         std.sys.Stdio.eprintln("Chrome ${s.browsers} started, process ${s.browser.pid}")
@@ -161,13 +218,24 @@ priv fn keep_browser(mut s: Server, mut poll: std.sys.Poller)
     }
 }
 
-/// A second after the first failure, then up to ten.
-priv fn wait_longer(mut s: Server, why: str) needs { std.sys.Clock } {
+/// How a process has ended, if it has. It can still be waited for.
+priv fn end_of(pid: i32) -> Option<str> needs { std.sys.ProcSys } {
+    let ended = std.sys.wait_no_reap(std.sys.P_PID, pid, true) ?? return .None
+    let .Some(info) = ended else { return .None }
+    .Some(match info.exit { .Code(code) => "exited with code $code", .Signal(signal) => "was ended by signal $signal", _ => "ended" })
+}
+
+/// A second after the first failure, then up to ten. Who waits for a page learns why there is none.
+priv fn wait_longer(mut s: Server, why: str) needs { std.sys.Clock, std.sys.Stdio } {
     s.failures += 1
     s.failure = why.clone()
     s.metrics.count("atli_reports_browser_failures_total{reason=\"launch\"}")
     let seconds = std.num.min(1u64 << std.num.min(s.failures - 1, 4), 10)
     s.retry_at = std.sys.Clock.now() + seconds * 1_000_000_000
+    let i: u64 = 0
+    while i < s.jobs.len() {
+        if s.jobs[i].page == 0 { fail_job(mut s, i, .BrowserUnavailable, "Failed to open a browser page: $why") } else { i += 1 }
+    }
 }
 
 /// Chrome is gone, or has to go. Its conversions end, and another one starts.
@@ -177,13 +245,15 @@ priv fn lose_browser(mut s: Server, mut poll: std.sys.Poller, why: str)
     std.sys.Stdio.eprintln(why)
     // After one that worked, the next one starts at once.
     s.metrics.count("atli_reports_browser_crashes_total")
-    if s.browser.works { s.lost = std.sys.Clock.now() } else { wait_longer(mut s, why) }
+    let has_worked = s.browser.works && s.browser.opens
+    if has_worked { s.lost = std.sys.Clock.now() }
     end_browser(mut s, mut poll)
     let i: u64 = 0
     while i < s.jobs.len() {
         // Those that had not begun wait for the next one.
         if s.jobs[i].page == 0 { i += 1 } else { fail_job(mut s, i, .BrowserUnavailable, "${stage_of(s.jobs[i].step)}: The DevTools connection was closed.") }
     }
+    if !has_worked { wait_longer(mut s, why) }
 }
 
 priv fn end_browser(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys } {
@@ -194,8 +264,15 @@ priv fn end_browser(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Fs,
         std.sys.Poll.deregister(mut poll, fd) ?? ()
         close_raw(fd)
     }
-    let _ = std.sys.wait_no_reap(std.sys.P_PID, s.browser.pid, true) ?? .None
+    // It has been killed, so this takes no time. Nobody else would, and it would stay as a zombie.
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let is_over = try { let _ = std.sys.ProcSys.wait(s.browser.pid, mut status, 0)?; true } catch { std.os.Errno { code } => code != std.os.EINTR }
+        if is_over { break }
+    }
     std.sys.Fs.remove_tree(s.browser.directory) ?? ()
+    // Only now, so that nobody takes the directory for a leftover while it is deleted.
+    if s.browser.lock >= 0 { close_raw(s.browser.lock) }
     s.browser = Browser.none()
     s.pages = []
 }
@@ -235,7 +312,7 @@ priv fn flush_browser(mut browser: Browser, mut poll: std.sys.Poller) needs { st
 
 /// Reads what Chrome has written, and handles every whole message.
 priv fn read_browser(mut s: Server, mut poll: std.sys.Poller)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.ProcSys }
+    needs { Limiter, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.ProcSys }
 {
     if s.browser.pid == 0 { return }
     let fd = std.os.from_raw(s.browser.output)
@@ -244,7 +321,7 @@ priv fn read_browser(mut s: Server, mut poll: std.sys.Poller)
             std.sys.IoError { kind, .. } => break !(kind is .WouldBlock),
         }
         // No writer yet, or none any more.
-        if n == 0 { break s.browser.works || std.sys.Clock.now() - s.browser.started > 5_000_000_000 }
+        if n == 0 { break s.browser.works }
         if n < 65_536 { break false }
     }
     let _ = std.os.into_raw(move fd)

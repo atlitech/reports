@@ -51,8 +51,15 @@ pub struct Page {
     closing: bool = false
     /// When opening it began.
     since: u64
-    /// When Chrome last said something about it.
+    /// When Chrome last said that something loads or has loaded, frames that go on again and again excepted.
     heard: u64 = 0
+    /// What `heard` was when the page was asked whether it is still busy.
+    asked: u64 = 0
+    /// The frames that load, by ID, and how often each has gone on to another document.
+    busy: Vec<str> = []
+    moves: Map<str, u64>
+    /// The requests under way, `data:` URLs included.
+    requests: Map<str, bool>
 }
 
 /// How an animation may start another before that counts as one that repeats.
@@ -60,6 +67,8 @@ const MAX_ROUNDS: u64 = 10
 /// How often a document may be replaced by another while the server looks at it.
 const MAX_NAVIGATIONS: u64 = 3
 const SILENCE: u64 = 2_000_000_000
+/// How often a frame may go on to another document. One that does so whenever it has loaded never ends.
+const MAX_MOVES: u64 = 10
 const CRASHED: str = "The page crashed or was closed while it was rendering."
 
 /// What a conversion was doing, as the other servers say it.
@@ -95,7 +104,7 @@ pub fn schedule(mut s: Server) needs { std.sys.Clock } {
     }
     // Whose turn was when matters only while somebody waits.
     if !s.jobs.any({ job => job.step == .Queued }) { s.turns.clear() }
-    if !s.browser.works { return }
+    if !s.browser.works || makes_way(s, std.sys.Clock.now()) { return }
     let without: u64 = 0
     for i in 0..s.jobs.len() {
         if s.jobs[i].step != .Waiting { continue }
@@ -117,6 +126,19 @@ pub fn schedule(mut s: Server) needs { std.sys.Clock } {
         open_page(mut s)
         opening += 1
     }
+}
+
+/// Whether Chrome has served for long enough that another one should take over.
+pub fn is_old(s: Server, now: u64, times: u64) -> bool {
+    let most = s.settings.most_conversions * times
+    let longest = s.settings.longest_life * times
+    (most > 0 && s.browser.served >= most) || (longest > 0 && now - s.browser.started >= longest)
+}
+
+/// Whether Chrome gets no more documents. An old one is replaced as soon as it has none. If that moment does not come, those
+/// who wait make it come once Chrome is twice as old.
+pub fn makes_way(s: Server, now: u64) -> bool {
+    is_old(s, now, 2) || (is_old(s, now, 1) && !s.jobs.any({ job => job.page != 0 }))
 }
 
 /// Whose turn it is: of the callers who wait the one with the least under way, then the one whose last turn is the longest
@@ -164,7 +186,7 @@ priv fn is_taken(jobs: Vec<Job>, page: u64) -> bool { jobs.any { job => job.page
 
 pub fn open_page(mut s: Server) needs { std.sys.Clock } {
     let id = s.take_id()
-    s.pages.push(Page { id, since: std.sys.Clock.now() })
+    s.pages.push(Page { id, since: std.sys.Clock.now(), moves: Map.new(), requests: Map.new() })
     begin_command(mut s.browser, "Target.createBrowserContext", "", id, .Context)
     if s.settings.offline {
         // Nobody listens there. It catches what the page's own interception does not see.
@@ -200,6 +222,7 @@ priv fn begin(mut s: Server, i: u64, at: u64) needs { std.sys.Clock } {
     let session = s.pages[at].session.clone()
     let target = s.pages[at].target.clone()
     s.jobs[i].page = page
+    s.browser.served += 1
     s.pages[at].heard = std.sys.Clock.now()
     s.jobs[i].step = .Loading
     if !s.jobs[i].document.signal.is_empty() {
@@ -296,12 +319,13 @@ pub fn end_job(mut s: Server, i: u64, status: u16, outcome: str) needs { std.sys
     let now = std.sys.Clock.now()
     s.metrics.converted(outcome, now - job.started, now)
     std.sys.Stdio.eprintln("conversion caller=${job.caller} status=$status ms=${(now - job.started) / 1_000_000} trace=${job.trace}")
+    s.browser.used = now
     discard_page(mut s, job.page)
     schedule(mut s)
 }
 
 /// Handles one message from Chrome.
-pub fn on_message(mut s: Server, message: [u8]) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad } {
+pub fn on_message(mut s: Server, message: [u8]) needs { std.sys.Clock, std.sys.Stdio, Limiter } fails { std.json.Bad } {
     let root = std.json.Cursor.new(message)
     if root.opt_u64("id")? is .Some(id) {
         let .Some(sent) = s.browser.commands.remove(id) else { return }
@@ -326,7 +350,6 @@ pub fn on_message(mut s: Server, message: [u8]) needs { std.sys.Clock, std.sys.S
     let session = root.opt_str("sessionId")? ?? return
     let .Some(at) = s.pages.find_index { page => page.session == session } else { return }
     let page = s.pages[at].id
-    s.pages[at].heard = std.sys.Clock.now()
     let parameters = root.field("params")?
     on_event(mut s, page, session, method, parameters)?
 }
@@ -354,11 +377,12 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
         if method == "Inspector.targetCrashed" { discard_page(mut s, page); schedule(mut s) }
         return
     }
+    if method.starts_with("Page.") || method.starts_with("Network.") {
+        let .Some(at) = page_at(s, page) else { return }
+        if follow(mut s.pages[at], method, parameters, std.sys.Clock.now())? { s.jobs[i].loaded = true }
+        if s.jobs[i].step == .Loading && s.jobs[i].document.signal.is_empty() && has_loaded(s, i) { settle(mut s, i); return }
+    }
     match method {
-        "Page.loadEventFired" => {
-            s.jobs[i].loaded = true
-            if s.jobs[i].step == .Loading && s.jobs[i].document.signal.is_empty() { settle(mut s, i) }
-        },
         "Runtime.bindingCalled" => {
             if parameters.str_or("name", "")? == BINDING && s.jobs[i].step == .Loading && !s.jobs[i].signaled {
                 s.jobs[i].signaled = true
@@ -376,18 +400,77 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
     }
 }
 
+/// Whether everything has loaded, or never will.
+priv fn has_loaded(s: Server, i: u64) -> bool {
+    if s.jobs[i].is_given_up { return true }
+    let .Some(at) = page_at(s, s.jobs[i].page) else { return false }
+    s.jobs[i].loaded && s.pages[at].busy.is_empty()
+}
+
+/// Keeps account of what the page loads, and says whether the document itself has loaded.
+priv fn follow(mut page: Page, method: str, parameters: std.json.Cursor, now: u64) -> bool fails { std.json.Bad } {
+    match method {
+        "Page.documentOpened" => page.heard = now,
+        "Page.loadEventFired" => return true,
+        "Page.frameStartedNavigating" | "Page.frameStartedLoading" | "Page.frameStoppedLoading" | "Page.frameAttached" | "Page.frameDetached" => {
+            let frame = parameters.str_or("frameId", "")?
+            let moves = page.moves.get_cloned(frame) ?? 0
+            if moves <= MAX_MOVES { page.heard = now }
+            let busy = page.busy.find_index { each => each == frame }
+            match method {
+                "Page.frameStartedNavigating" => { page.moves.insert(frame, moves + 1) },
+                "Page.frameStartedLoading" => if busy.is_none() { page.busy.push(frame) },
+                "Page.frameAttached" => {},
+                _ => {
+                    if busy is .Some(at) { let _ = page.busy.swap_remove(at) ?? "" }
+                    // A download ends without the event.
+                    return method == "Page.frameStoppedLoading" && frame == page.target
+                },
+            }
+        },
+        "Network.requestWillBeSent" => {
+            let moves = page.moves.get_cloned(parameters.str_or("frameId", "")?) ?? 0
+            if moves <= MAX_MOVES { page.requests.insert(parameters.str_or("requestId", "")?, true); page.heard = now }
+        },
+        "Network.loadingFinished" | "Network.loadingFailed" => {
+            if page.requests.remove(parameters.str_or("requestId", "")?) is .Some(_) { page.heard = now }
+        },
+        _ => {},
+    }
+    false
+}
+
+/// The page has answered. If nothing has happened since it was asked, nothing ever will.
+priv fn give_up(mut s: Server, page: u64) {
+    let .Some(at) = page_at(s, page) else { return }
+    let .Some(i) = s.job_at(page) else { return }
+    let is_silent = s.pages[at].asked == s.pages[at].heard && s.pages[at].requests.is_empty()
+    s.pages[at].asked = 0
+    if !is_silent || s.jobs[i].step != .Loading { return }
+    s.jobs[i].is_given_up = true
+    settle(mut s, i)
+}
+
+/// A page can take a document, and so Chrome works.
+priv fn page_is_ready(mut s: Server, at: u64) needs { std.sys.Clock } {
+    s.pages[at].ready = true
+    s.browser.opens = true
+    s.failures = 0
+    schedule(mut s)
+}
+
 /// Chrome has refused a command.
-priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Clock, std.sys.Stdio, Limiter } {
     if sent.purpose == .Ignored { return }
     if sent.purpose == .Disposed { forget_page(mut s, sent.page); return }
     // What was still asked of a page that is being thrown away says nothing about Chrome.
     if page_at(s, sent.page) is .Some(at) { if s.pages[at].closing { return } }
     // The page may have gone on to another document. That is an answer, too.
     if sent.purpose == .Cleared { if s.job_at(sent.page) is .Some(i) { read_more(mut s, i) }; return }
+    if sent.purpose == .Asked { give_up(mut s, sent.page); return }
     if sent.purpose == .Window {
         // Without its window a document only takes a little longer.
-        if page_at(s, sent.page) is .Some(at) { s.pages[at].ready = true }
-        schedule(mut s)
+        if page_at(s, sent.page) is .Some(at) { page_is_ready(mut s, at) }
         return
     }
     match s.job_at(sent.page) {
@@ -398,6 +481,12 @@ priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Cl
                 if page_at(s, sent.page) is .Some(at) { make_world(mut s, at) }
                 return
             }
+            if sent.purpose == .Read && !s.jobs[i].sent_any {
+                // Chrome keeps the PDF in a file, and only reading tells that it could not write it.
+                let (kind, why) = not_stored()
+                fail_job(mut s, i, kind, "PDF generation failed: $why")
+                return
+            }
             let what = match sent.purpose { .Printed => "Page.printToPDF failed: ", .Content => "Page.setDocumentContent failed: ", _ => "" }
             fail_job(mut s, i, .RenderFailed, "PDF generation failed: $what$reason")
         },
@@ -406,11 +495,10 @@ priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Cl
     }
 }
 
-priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad } {
+priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio, Limiter } fails { std.json.Bad } {
     if sent.purpose == .Version {
         s.browser.works = true
         s.browser.answered = true
-        s.failures = 0
         schedule(mut s)
         return
     }
@@ -455,19 +543,21 @@ priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs {
             s.pages[at].world = result.field("executionContextId")?.as_i64()?
             if s.job_at(id) is .Some(i) { settle(mut s, i); return }
             if s.settings.offline { command(mut s.browser, "Browser.getWindowForTarget", s.pages[at].session, id, .Window) }
-            else { s.pages[at].ready = true; schedule(mut s) }
+            else { page_is_ready(mut s, at) }
         },
         .Window => {
             s.pages[at].window = result.i64_or("windowId", -1)?
-            s.pages[at].ready = true
-            schedule(mut s)
+            page_is_ready(mut s, at)
         },
         .Settled => {
             let .Some(i) = s.job_at(id) else { return }
             // A script that fails says so in its answer: the document it looked at is gone.
             if result.opt_field("exceptionDetails")? is .Some(_) { on_refusal(mut s, sent, "The document could not be looked at."); return }
             let ended = match result.opt_field("result")? { .Some(value) => value.bool_or("value", false)?, .None => false }
-            if ended && s.jobs[i].rounds < MAX_ROUNDS { settle(mut s, i) } else { print(mut s, i) }
+            if ended && s.jobs[i].rounds < MAX_ROUNDS { settle(mut s, i) }
+            // Meanwhile a script may have added a frame.
+            else if s.jobs[i].document.signal.is_empty() && !has_loaded(s, i) { s.jobs[i].step = .Loading }
+            else { print(mut s, i) }
         },
         .Printed => {
             let .Some(i) = s.job_at(id) else { return }
@@ -479,6 +569,7 @@ priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs {
             raw_parameter(mut s.browser.outbox, "contextId", "${s.pages[at].world}")
             finish_command(mut s.browser)
         },
+        .Asked => give_up(mut s, id),
         .Cleared => { if s.job_at(id) is .Some(i) { read_more(mut s, i) } },
         .Read => on_chunk(mut s, id, result)?,
         _ => {},
@@ -530,13 +621,18 @@ pub fn on_time(mut s: Server) -> Option<u64> needs { std.sys.Clock, std.sys.Stdi
     let i: u64 = 0
     while i < s.jobs.len() {
         // Only a script can keep a page from loading that has all it needs. Once nothing has happened for a while, it
-        // never will: the page is printed as it is.
+        // never will: the page is printed as it is. It may just be busy, so it is asked something first.
         let silent = if s.settings.offline && s.jobs[i].step == .Loading && s.jobs[i].document.signal.is_empty() && s.jobs[i].document.life == .Scripts {
-            match page_at(s, s.jobs[i].page) { .Some(at) => s.pages[at].heard + SILENCE, .None => std.u64.MAX }
+            match page_at(s, s.jobs[i].page) { .Some(at) => if s.pages[at].asked == 0 && s.pages[at].requests.is_empty() { s.pages[at].heard + SILENCE } else { std.u64.MAX }, .None => std.u64.MAX }
         } else { std.u64.MAX }
         if now >= silent {
-            s.jobs[i].is_given_up = true
-            settle(mut s, i)
+            if page_at(s, s.jobs[i].page) is .Some(at) {
+                s.pages[at].asked = s.pages[at].heard
+                begin_command(mut s.browser, "Runtime.evaluate", s.pages[at].session, s.pages[at].id, .Asked)
+                text_parameter(mut s.browser.outbox, "expression", "0\n//# sourceURL=${s.script_name}")
+                raw_parameter(mut s.browser.outbox, "contextId", "${s.pages[at].world}")
+                finish_command(mut s.browser)
+            }
             continue
         }
         next = std.num.min(next, silent)

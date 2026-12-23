@@ -34,10 +34,29 @@ pub fn container_memory() -> Option<u64> needs { std.sys.Fs } {
 @derive(Copy)
 pub struct ResourceLimit { soft: u64, hard: u64 }
 
-/// The one call to C: nothing in the standard library limits another process.
+/// C's `struct statvfs` on 64-bit Linux, and room to spare.
+@repr(C)
+@derive(Copy)
+pub struct Space { block: u64, fragment: u64, blocks: u64, free: u64, available: u64, rest: [u64; 11] }
+
+/// The calls to C: nothing in the standard library limits another process, or says how full a disk is.
 pub shareable extern service Limiter {
     @target(os: "linux")
     fn prlimit(pid: i32, resource: i32, limit: ResourceLimit, mut old: ResourceLimit) -> i32 = "prlimit";
+    @target(os: "linux")
+    fn statvfs(path: std.ffi.CStr, mut space: Space) -> i32 = "statvfs";
+}
+
+/// Why Chrome could not store a PDF in `/tmp`. It has deleted what it had written, so what is free now is what this
+/// PDF had. If that is most of the directory, no other server has room for it either, and another try would be in vain.
+pub fn not_stored() -> (Kind, str) needs { Limiter } {
+    let space = Space { block: 0, fragment: 0, blocks: 0, free: 0, available: 0, rest: [0; 11] }
+    if std.os.target() is .Linux { let _ = Limiter.statvfs(c"/tmp", mut space) }
+    if space.blocks > 0 && space.available >= space.blocks / 2 {
+        (.RenderFailed, "The PDF is too large: the browser's temporary directory has room for ${space.available * space.fragment / MEBIBYTE} MiB.")
+    } else {
+        (.BrowserUnavailable, "The browser could not store the PDF. Its temporary directory is full.")
+    }
 }
 
 const DATA: i32 = 2

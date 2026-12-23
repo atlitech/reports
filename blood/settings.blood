@@ -10,6 +10,15 @@ pub struct Settings {
     queue_timeout: u64
     conversion_timeout: u64
     command_timeout: u64
+    /// Whether Chrome starts with the server, and not with the first conversion.
+    warm_up: bool
+    /// After how many conversions, and after what time, another Chrome takes over; 0 is never.
+    most_conversions: u64
+    longest_life: u64
+    /// How long Chrome may have nothing to do before it is closed; 0 is for ever.
+    idle_time: u64
+    /// How long conversions may go on once the server has been told to stop.
+    drain_time: u64
     /// Bytes in one body, whoever sends it.
     max_body: u64
     /// The longest a document may wait for its signal, or 0.
@@ -45,6 +54,11 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Bad
         queue_timeout: time_setting("ReportsEngine__Concurrency__QueueTimeout", 30_000)?
         conversion_timeout: time_setting("ReportsEngine__ConversionTimeout", 60_000)?
         command_timeout: time_setting("ReportsEngine__Browser__CommandTimeout", 30_000)?
+        warm_up: !text_setting("ReportsEngine__Browser__WarmUpOnStartup", "true").eq_ignore_ascii_case("false")
+        most_conversions: number_setting("ReportsEngine__Browser__MaxConversionsPerProcess", 1000)?
+        longest_life: endless_setting("ReportsEngine__Browser__MaxProcessLifetime", 3_600_000)?
+        idle_time: endless_setting("ReportsEngine__Browser__IdleTimeout", 0)?
+        drain_time: std.num.min(time_setting("ReportsEngine__Browser__ShutdownTimeout", 70_000)?, time_setting("HostOptions__ShutdownTimeout", 80_000)?)
         max_body: number_setting("Kestrel__Limits__MaxRequestBodySize", 30_000_000)?
         max_signal_wait: time_setting("ReportsEngine__MaxSignalWait", 0)?
         offline: network == "Disabled"
@@ -82,6 +96,11 @@ pub fn time_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fa
     let value = text_setting(name, "")
     if value.is_empty() { return fallback_ms * 1_000_000 }
     parse_time(value) ?? fail BadSetting { name: name.clone(), value: value.clone() }
+}
+
+/// The same, with .NET's way to say for ever, which is 0 here.
+priv fn endless_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+    if text_setting(name, "") == "-00:00:00.001" { 0 } else { time_setting(name, fallback_ms)? }
 }
 
 /// .NET's `c` format without days, in nanoseconds: `00:00:10` or `00:00:00.250`.

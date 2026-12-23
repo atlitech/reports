@@ -17,6 +17,7 @@ pub enum Purpose {
     Signal
     Content
     Settled
+    Asked
     Disposed
     Printed
     Cleared
@@ -46,6 +47,13 @@ pub struct Browser {
     /// It has to be replaced.
     broken: bool = false
     started: u64 = 0
+    /// The descriptor that keeps the directory locked, or -1.
+    lock: i32 = -1
+    /// It has opened a page.
+    opens: bool = false
+    /// How many documents it was given, and when it last had one.
+    served: u64 = 0
+    used: u64 = 0
 }
 
 pub fn Browser.none() -> Browser {
@@ -119,14 +127,42 @@ priv fn chrome_arguments(settings: Settings, directory: str) -> Vec<str> {
     arguments
 }
 
+/// What the names of Chrome's directories begin with, those of the Rust server included. Nothing else may be called so: what
+/// is, and is not locked, gets deleted.
+const PROFILE: str = "reports-engine-profile-"
+/// It is made a moment before it is locked.
+const LEFTOVER_AGE: i64 = 10_000_000_000
+
+/// Deletes the directories of servers that were killed. The locks of the others are seen from every container that shares `/tmp`.
+pub fn delete_leftovers() needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for entry in std.sys.Fs.list("/tmp") ?? [] {
+        if !entry.name.starts_with(PROFILE) || !(entry.kind is .Dir) { continue }
+        let path = "/tmp/${entry.name}"
+        let found = std.sys.Fs.stat(path) ?? { continue }
+        if std.sys.Clock.wall().ns - found.modified.ns < LEFTOVER_AGE { continue }
+        let lock = std.sys.Fs.open(path, .Read) ?? { continue }
+        let is_ours = try { std.os.flock(lock, .ExclusiveNonBlocking)?; true } catch { std.os.Errno { .. } => false }
+        if is_ours {
+            std.sys.Fs.remove_tree(path) ?? ()
+            std.sys.Stdio.eprintln("Deleted $path, which an earlier server left behind")
+        }
+        std.sys.Fs.close_quiet(move lock)
+    }
+}
+
 /// Starts Chrome. The shell bounds the stacks of its threads, which count in full against its memory, puts the two pipes where Chrome looks for them, as descriptors 3 and 4, and then
 /// becomes Chrome. No word of a request gets near it.
-pub fn start_browser(settings: Settings, number: u64) -> Browser
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, Limiter }
+pub fn start_browser(settings: Settings, name: str) -> Browser
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, Limiter }
     fails { std.sys.IoError, std.sys.Nonzero }
 {
-    let directory = "/tmp/reports-${std.sys.Process.pid()}-$number"
+    // Containers may share the directory, and in each the server may have the same process number.
+    let directory = "/tmp/$PROFILE$name"
     std.sys.Fs.make_dir_all(directory)?
+    let lock = std.sys.Fs.open(directory, .Read)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    // Where nobody can lock, nobody takes it for a leftover either.
+    std.os.flock(lock, .ExclusiveNonBlocking) catch { std.os.Errno { .. } => () }
     let make = std.sys.command("mkfifo")
     for argument in ["-m", "600", "$directory/in", "$directory/out"] { std.sys.arg(mut make, argument) }
     let _ = std.sys.Process.run(make)?
@@ -161,9 +197,11 @@ pub fn start_browser(settings: Settings, number: u64) -> Browser
     let browser = Browser.none()
     browser.pid = pid
     browser.directory = move directory
+    browser.lock = std.os.into_raw(move lock)
     browser.input = std.os.into_raw(move input)
     browser.output = std.os.into_raw(move output)
     browser.started = std.sys.Clock.now()
+    browser.used = browser.started
     command(mut browser, "Browser.getVersion", "", 0, .Version)
     browser
 }
