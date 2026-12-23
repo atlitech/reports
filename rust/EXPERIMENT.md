@@ -1,7 +1,7 @@
 # Experiment: the Reports server in Rust
 
-Written on 2026-12-22, before any Rust number existed. Results go in a separate file; changes to
-this protocol after the first measurement are listed under [Amendments](#amendments).
+Written on 2026-12-22, before any Rust number existed. Results are in
+[benchmarks/results](../benchmarks/results/2026-12-22-rust-vs-dotnet.md); changes to this protocol after the first measurement are listed under [Amendments](#amendments).
 
 ## Question
 
