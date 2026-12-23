@@ -1,0 +1,162 @@
+/// Chrome, and the messages to and from it. Each is JSON that ends with a zero byte.
+namespace reports
+
+/// What a command was sent for, so that its answer finds its way back.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    Ignored
+    Version
+    Context
+    Target
+    Attached
+    PageEnabled
+    NetworkEnabled
+    Intercepting
+    World
+    Window
+    Signal
+    Content
+    Settled
+    Printed
+    Read
+}
+
+@derive(Copy)
+pub struct Command { page: u64, purpose: Purpose }
+
+/// The running Chrome. Its pipes are named, because the standard library gives a child no others than the usual three.
+pub struct Browser {
+    pid: i32 = 0
+    directory: str = ""
+    /// The descriptors of the pipes, or -1.
+    input: i32 = -1
+    output: i32 = -1
+    outbox: std.bytes.Bytes
+    sent: u64 = 0
+    inbox: std.bytes.Bytes
+    scanned: u64 = 0
+    next_command: u64 = 1
+    commands: Map<u64, Command>
+    /// It has answered.
+    works: bool = false
+    started: u64 = 0
+}
+
+pub fn Browser.none() -> Browser {
+    Browser { outbox: std.bytes.Bytes.new(), inbox: std.bytes.Bytes.new(), commands: Map.new() }
+}
+
+/// The start of a command, up to its parameters. `finish_command` ends it.
+pub fn begin_command(mut browser: Browser, method: str, session: str, page: u64, purpose: Purpose) {
+    let id = browser.next_command
+    browser.next_command = id + 1
+    browser.commands.insert(id, Command { page, purpose })
+    browser.outbox.push_str("{\"id\":")
+    browser.outbox.push_u64(id)
+    if !session.is_empty() {
+        browser.outbox.push_str(",\"sessionId\":\"")
+        browser.outbox.push_str(session)
+        browser.outbox.push_str("\"")
+    }
+    browser.outbox.push_str(",\"method\":\"")
+    browser.outbox.push_str(method)
+    browser.outbox.push_str("\",\"params\":{")
+}
+
+pub fn finish_command(mut browser: Browser) { browser.outbox.push_bytes(b"}}\0") }
+
+pub fn text_parameter(mut out: std.bytes.Bytes, name: str, value: str) {
+    parameter_name(mut out, name)
+    std.json.push_str(mut out, value)
+}
+
+/// `value` is JSON already.
+pub fn raw_parameter(mut out: std.bytes.Bytes, name: str, value: str) {
+    parameter_name(mut out, name)
+    out.push_str(value)
+}
+
+priv fn parameter_name(mut out: std.bytes.Bytes, name: str) {
+    let last = out.len() - 1
+    if out.view_of()[last] != '{' { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+/// A command without parameters.
+pub fn command(mut browser: Browser, method: str, session: str, page: u64, purpose: Purpose) {
+    begin_command(mut browser, method, session, page, purpose)
+    finish_command(mut browser)
+}
+
+priv fn chrome_arguments(settings: Settings, directory: str) -> Vec<str> {
+    let arguments: Vec<str> = [
+        "--headless", "--remote-debugging-pipe", "--user-data-dir=$directory/profile", "--no-first-run",
+        "--no-default-browser-check", "--disable-gpu", "--enable-unsafe-swiftshader", "--hide-scrollbars", "--mute-audio",
+        "--blink-settings=lazyLoadEnabled=false,acceleratedCompositingEnabled=false", "--disable-background-networking",
+        "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding", "--disable-breakpad", "--disable-crash-reporter",
+        "--disable-client-side-phishing-detection", "--disable-component-update", "--disable-default-apps",
+        "--disable-extensions", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
+        "--disable-prompt-on-repost", "--disable-sync", "--metrics-recording-only", "--password-store=basic",
+        "--use-mock-keychain", "--disable-dev-shm-usage",
+    ]
+    if !settings.sandbox { arguments.push("--no-sandbox") }
+    if settings.offline {
+        for switch in [
+            "--disable-features=WebRtcHideLocalIpsWithMdns", "--disable-quic", "--dns-prefetch-disable",
+            "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ] { arguments.push(switch.clone()) }
+    }
+    arguments
+}
+
+/// Starts Chrome. The shell only puts the two pipes where Chrome looks for them, as descriptors 3 and 4, and then
+/// becomes Chrome. No word of a request gets near it.
+pub fn start_browser(settings: Settings, number: u64) -> Browser
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let directory = "/tmp/reports-${std.sys.Process.pid()}-$number"
+    std.sys.Fs.make_dir_all(directory)?
+    let make = std.sys.command("mkfifo")
+    for argument in ["-m", "600", "$directory/in", "$directory/out"] { std.sys.arg(mut make, argument) }
+    let _ = std.sys.Process.run(make)?
+    // Opening a pipe for reading and writing waits for nobody.
+    let input = std.sys.Fs.open("$directory/in", .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move input)
+    std.sys.Net.set_nonblocking(input, true)?
+    // This one only for reading: once Chrome is gone, it ends.
+    let output = std.sys.Fs.open("$directory/out", .ReadNonBlock)?
+    errdefer std.sys.Fs.close_quiet(move output)
+    let chrome = std.sys.command("/bin/sh")
+    for argument in ["-c", "exec \"$$0\" \"$$@\" 3<$directory/in 4>$directory/out", settings.chrome.clone()] { std.sys.arg(mut chrome, argument) }
+    for argument in chrome_arguments(settings, directory) { std.sys.arg(mut chrome, argument) }
+    // Documents run in there, and the server's environment may hold secrets.
+    let environment: Vec<str> = []
+    for name in ["PATH", "LANG", "LANGUAGE", "LC_ALL", "TZ", "TMPDIR", "FONTCONFIG_PATH", "FONTCONFIG_FILE"] {
+        if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") }
+    }
+    chrome.env = .Some(move environment)
+    let child = std.sys.spawn_io(chrome, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true })?
+    // From here on the server watches it by its number and by the end of its pipe.
+    let detached = std.sys.IoChild.detach(move child)
+    let pid = match move detached {
+        .Ok(pid) => pid.to_i32(),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: still, error } = move refused
+            std.sys.IoChild.abort(move still)
+            fail error
+        },
+    }
+    let browser = Browser.none()
+    browser.pid = pid
+    browser.directory = move directory
+    browser.input = std.os.into_raw(move input)
+    browser.output = std.os.into_raw(move output)
+    browser.started = std.sys.Clock.now()
+    command(mut browser, "Browser.getVersion", "", 0, .Version)
+    browser
+}

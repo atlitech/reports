@@ -1,0 +1,87 @@
+/// What can happen in a document by itself, found out before Chrome sees it. The rules are those of the Rust server
+/// (rust/crates/reports-engine/src/document.rs).
+namespace reports
+
+/// From the least to the most.
+@derive(Copy, Eq, Ord, Show)
+pub enum Life {
+    /// Nothing can run a script, and nothing moves.
+    Still
+    /// Style sheets may animate it.
+    Styles
+    /// Anything.
+    Scripts
+}
+
+/// What starts an element that runs a script, may load one, or holds a document of its own, and those whose picture
+/// depends on when it is taken.
+const ELEMENTS: [str; 14] = [
+    "script", "iframe", "frame", "fencedframe", "portal", "object", "embed", "applet", "link", "animate", "set", "marquee",
+    "video", "audio",
+]
+
+/// Goes by the text alone, and says too much when in doubt.
+pub fn life_of(text: [u8]) -> Life {
+    let end = text.len()
+    let at = std.bytes.find_byte3(text, 0, end, '<', '=', 0)
+    while at < end {
+        let c = text[at]
+        // The parser drops a zero or replaces it, depending on where it is.
+        if c == 0 { return .Scripts }
+        if c == '=' && ends_with_handler(text, at) { return .Scripts }
+        if c == '<' { for name in ELEMENTS { if has(text, at + 1, name) { return .Scripts } } }
+        at = std.bytes.find_byte3(text, at + 1, end, '<', '=', 0)
+    }
+    at = std.bytes.find_byte2(text, 0, end, 'v', 'V')
+    while at < end {
+        if has_around(text, at, "javascript:", 2) || has_around(text, at, "http-equiv", 9) { return .Scripts }
+        at = std.bytes.find_byte2(text, at + 1, end, 'v', 'V')
+    }
+    let life: Life = .Still
+    at = std.bytes.find_byte2(text, 0, end, 'f', 'F')
+    while at < end {
+        if has_around(text, at, "autofocus", 4) { return .Scripts }
+        if has_around(text, at, "keyframes", 3) || has_around(text, at, "font-display", 0) { life = .Styles }
+        at = std.bytes.find_byte2(text, at + 1, end, 'f', 'F')
+    }
+    life
+}
+
+/// Whether `word`, in any letter case, is at `at`.
+priv fn has(text: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= text.len() && std.bytes.eq_ignore_ascii_case(text, at, at + word.len(), word)
+}
+
+/// The same for a word whose letter `letter` is at `found`.
+priv fn has_around(text: [u8], found: u64, word: str, letter: u64) -> bool { found >= letter && has(text, found - letter, word) }
+
+/// Whether what precedes the `=` at `at` looks like the name of an event handler, `on…`.
+priv fn ends_with_handler(text: [u8], at: u64) -> bool {
+    let end = at
+    while end > 0 && is_space(text[end - 1]) { end -= 1 }
+    let start = end
+    while start > 0 && std.text.is_ascii_alpha(text[start - 1]) { start -= 1 }
+    end - start >= 2 && has(text, start, "on")
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+test "ordinary documents are still" {
+    for html in [
+        "", "<p>x</p>", "a < script, <\nscript> and < iframe are text", "position = 1, button=2, <section id=on>",
+        "<style>@page { size: A4 } td::before { content: 'a=b' }</style><img alt=\"\" src=\"data:image/png;base64,iVBORw0KGgo=\">",
+        "<svg viewBox='0 0 1 1'><path d='M0 0'/></svg><form><input value=on><button>b</button></form>",
+    ] { assert life_of(html) == .Still }
+}
+
+test "whatever could run a script is not" {
+    for html in [
+        "<script>1</script>", "<SCRIPT src=x>", "<!-- <script> -->", "<iframe srcdoc=x>", "<frameset><frame src=x>", "<object data=x>",
+        "<link rel=modulepreload>", "<body onload=1>", "<img src=x ONERROR = 1>", "<img src='x'onerror=1>", "<img src=x onerror\n\t\r=\n1>",
+        "<a href='javascript:1'>", "<a href=JavaScript:1>", "<META HTTP-EQUIV = 'refresh'>", "<svg><set/></svg>", "<scr\0ipt>",
+        "<input autofocus>", "<video controls>",
+    ] { assert life_of(html) == .Scripts }
+    for html in ["<style>@keyframes a {}</style>", "<style>@-webkit-KeyFrames a {}</style>", "<style>@font-face { font-display: optional }</style>"] {
+        assert life_of(html) == .Styles
+    }
+}

@@ -1,0 +1,103 @@
+/// What the server is told by its environment. The names are those of the other servers.
+namespace reports
+
+pub struct Settings {
+    chrome: str
+    port: u16
+    sandbox: bool
+    max_conversions: u64
+    max_queue: u64
+    queue_timeout: u64
+    conversion_timeout: u64
+    command_timeout: u64
+    max_body: u64
+    offline: bool
+}
+
+/// A setting that cannot work.
+pub struct BadSetting { name: str, value: str }
+
+pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
+    // Without authentication everybody who reaches the port may convert, so somebody has to have said so.
+    let mode = text_setting("ReportsServer__Authentication__Mode", "")
+    if mode != "None" { fail BadSetting { name: "ReportsServer__Authentication__Mode (only None works here)", value: mode } }
+    let network = text_setting("ReportsEngine__Network__Mode", "Disabled")
+    if network != "Disabled" && network != "Unrestricted" { fail BadSetting { name: "ReportsEngine__Network__Mode", value: network } }
+    let port = number_setting("ASPNETCORE_HTTP_PORTS", 8080)?
+    if port > 65535 { fail BadSetting { name: "ASPNETCORE_HTTP_PORTS", value: "$port" } }
+    let conversions = number_setting("ReportsEngine__Concurrency__MaxConcurrentConversions", processors())?
+    if conversions == 0 { fail BadSetting { name: "ReportsEngine__Concurrency__MaxConcurrentConversions", value: "0" } }
+    Settings {
+        chrome: text_setting("ReportsEngine__Browser__ExecutablePath", "/opt/chrome-headless-shell/chrome-headless-shell")
+        port: port.to_u16()
+        sandbox: text_setting("ReportsEngine__Browser__NoSandbox", "false").eq_ignore_ascii_case("true") == false
+        max_conversions: conversions
+        max_queue: number_setting("ReportsEngine__Concurrency__MaxQueueLength", 100)?
+        queue_timeout: time_setting("ReportsEngine__Concurrency__QueueTimeout", 30_000)?
+        conversion_timeout: time_setting("ReportsEngine__ConversionTimeout", 60_000)?
+        command_timeout: time_setting("ReportsEngine__Browser__CommandTimeout", 30_000)?
+        max_body: number_setting("ReportsServer__Limits__MaxRequestBodyBytes", 10_485_760)?
+        offline: network == "Disabled"
+    }
+}
+
+/// How many whole processors the container may use, from 1 to 8.
+priv fn processors() -> u64 needs { std.sys.Fs } {
+    let limit = (std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? "").trim().split(" ")
+    if limit.len() == 2 {
+        let quota = std.num.parse_u64(limit[0]) ?? 0
+        let period = std.num.parse_u64(limit[1]) ?? 0
+        if quota > 0 && period > 0 { return std.num.clamp(quota / period, 1, 8) }
+    }
+    let listed: u64 = 0
+    for line in (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").lines() { if line.starts_with("processor") { listed += 1 } }
+    std.num.clamp(listed, 1, 8)
+}
+
+priv fn text_setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.trim().is_empty() { fallback.clone() } else { value.trim() }
+}
+
+priv fn number_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+    let value = text_setting(name, "$fallback")
+    try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow {} => fail BadSetting { name: name.clone(), value: value.clone() } }
+}
+
+/// Nanoseconds, from `hours:minutes:seconds`.
+priv fn time_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+    let value = text_setting(name, "")
+    if value.is_empty() { return fallback_ms * 1_000_000 }
+    parse_time(value) ?? fail BadSetting { name: name.clone(), value: value.clone() }
+}
+
+/// .NET's `c` format without days, in nanoseconds: `00:00:10` or `00:00:00.250`.
+pub fn parse_time(text: str) -> Option<u64> {
+    let parts = text.split(":")
+    if parts.len() != 3 { return .None }
+    let seconds = parts[2].split(".")
+    if seconds.len() > 2 { return .None }
+    let hours = small(parts[0], 23)?
+    let minutes = small(parts[1], 59)?
+    let whole = small(seconds[0], 59)?
+    let fraction: u64 = 0
+    if seconds.len() == 2 {
+        if seconds[1].is_empty() || seconds[1].len() > 7 { return .None }
+        fraction = small(seconds[1], 9_999_999)?
+        for _ in seconds[1].len()..9 { fraction *= 10 }
+    }
+    .Some(((hours * 60 + minutes) * 60 + whole) * 1_000_000_000 + fraction)
+}
+
+priv fn small(text: str, most: u64) -> Option<u64> {
+    let value = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    if value > most { .None } else { .Some(value) }
+}
+
+test "times are read as .NET writes them" {
+    assert parse_time("00:00:10") == .Some(10_000_000_000)
+    assert parse_time("01:02:03") == .Some(3_723_000_000_000)
+    assert parse_time("00:00:00.250") == .Some(250_000_000)
+    assert parse_time("00:00:00.0000001") == .Some(100)
+    for bad in ["", "10", "00:10", "00:00:60", "24:00:00", "a:b:c", "00:00:01.", "-00:00:01"] { assert parse_time(bad) == .None }
+}
