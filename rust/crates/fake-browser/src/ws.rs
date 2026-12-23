@@ -14,7 +14,7 @@ pub const PING: u8 = 9;
 pub const PONG: u8 = 10;
 
 /// The bytes kept from the end of a message whose head was cut.
-const TAIL: u64 = 512;
+pub(crate) const TAIL: u64 = 512;
 const MAX_HANDSHAKE: usize = 16 * 1024;
 
 /// Reads an HTTP message head, up to and including its blank line. `None` when the peer closed the

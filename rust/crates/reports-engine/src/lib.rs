@@ -41,6 +41,7 @@ mod tests;
 
 pub use engine::Engine;
 pub use options::{
-    BrowserKind, BrowserOptions, ConcurrencyOptions, EngineOptions, NetworkMode, NetworkOptions,
+    BrowserKind, BrowserOptions, BrowserTransport, ConcurrencyOptions, EngineOptions, NetworkMode,
+    NetworkOptions,
 };
 pub use telemetry::TELEMETRY_NAME;

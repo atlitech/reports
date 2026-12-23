@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt, io,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicI32, Ordering},
@@ -14,7 +15,7 @@ use futures_util::{
 use reports_core::TimeSpan;
 use serde::Deserialize;
 use tokio::{
-    net::TcpStream,
+    net::{TcpStream, UnixStream, unix::OwnedWriteHalf},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::Instant,
@@ -25,6 +26,7 @@ use tokio_websockets::{ClientBuilder, Config, Limits, WebSocketStream};
 use super::{
     Message, Session,
     json::{Malformed, members, string_contents},
+    pipe::{self, PipeReader},
 };
 use crate::{error::EngineError, telemetry::category::CONNECTION};
 
@@ -33,7 +35,7 @@ const MAX_MESSAGE_SIZE: usize = 512 * 1024 * 1024;
 
 const CLOSED: EngineError = EngineError::ConnectionClosed("The DevTools connection was closed.");
 
-/// A WebSocket connection to a browser's `DevTools` endpoint, shared by the browser itself and any
+/// A connection to a browser's `DevTools`, over a WebSocket or a pipe, shared by the browser itself and any
 /// number of page sessions attached in flat mode.
 ///
 /// Two tasks own the socket. The writer takes finished messages from a queue, so messages never
@@ -87,6 +89,63 @@ struct Outgoing {
 
 type Socket = WebSocketStream<TcpStream>;
 
+enum Writer {
+    WebSocket(SplitSink<Socket, tokio_websockets::Message>),
+    Pipe(OwnedWriteHalf),
+}
+
+impl Writer {
+    async fn send(&mut self, json: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::WebSocket(sink) => sink
+                .send(tokio_websockets::Message::text(json))
+                .await
+                .map_err(io::Error::other),
+            Self::Pipe(stream) => pipe::write(stream, json).await,
+        }
+    }
+}
+
+enum Reader {
+    WebSocket(SplitStream<Socket>),
+    Pipe(PipeReader),
+}
+
+/// Why there are no more messages.
+enum Ended {
+    /// The browser said goodbye.
+    Closed,
+    Lost(String),
+}
+
+impl Reader {
+    async fn next(&mut self) -> Result<Bytes, Ended> {
+        match self {
+            Self::WebSocket(stream) => loop {
+                match stream.next().await {
+                    Some(Ok(message)) if message.is_text() || message.is_binary() => {
+                        return Ok(Bytes::from(message.into_payload()));
+                    }
+                    Some(Ok(message)) if message.is_close() => return Err(Ended::Closed),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(Ended::Lost(error.to_string())),
+                    None => {
+                        return Err(Ended::Lost(
+                            "The browser closed the connection without a close handshake."
+                                .to_owned(),
+                        ));
+                    }
+                }
+            },
+            Self::Pipe(reader) => match reader.next().await {
+                Ok(Some(message)) => Ok(message),
+                Ok(None) => Err(Ended::Lost("The browser closed its pipe.".to_owned())),
+                Err(error) => Err(Ended::Lost(error.to_string())),
+            },
+        }
+    }
+}
+
 impl Connection {
     /// Connects to `endpoint`, a `ws://` URL on the loopback interface.
     pub(crate) async fn connect(
@@ -114,10 +173,27 @@ impl Connection {
             .connect_on(stream)
             .await
             .map_err(|error| failed(error.to_string()))?;
-        Ok(Self::start(socket, endpoint.to_owned(), command_timeout))
+        let (sink, stream) = socket.split();
+        Ok(Self::start(
+            Reader::WebSocket(stream),
+            Writer::WebSocket(sink),
+            endpoint.to_owned(),
+            command_timeout,
+        ))
     }
 
-    fn start(socket: Socket, endpoint: String, command_timeout: TimeSpan) -> Self {
+    /// Talks to the browser that has the other end of `stream` as its debugging pipe.
+    pub(crate) fn over_pipe(stream: UnixStream, command_timeout: TimeSpan) -> Self {
+        let (reader, writer) = stream.into_split();
+        Self::start(
+            Reader::Pipe(PipeReader::new(reader, MAX_MESSAGE_SIZE)),
+            Writer::Pipe(writer),
+            "the browser's pipe".to_owned(),
+            command_timeout,
+        )
+    }
+
+    fn start(reader: Reader, writer: Writer, endpoint: String, command_timeout: TimeSpan) -> Self {
         let (outgoing, queue) = mpsc::unbounded_channel();
         let connection = Self(Arc::new(Shared {
             endpoint,
@@ -127,9 +203,8 @@ impl Connection {
             closed: CancellationToken::new(),
             state: Mutex::default(),
         }));
-        let (sink, stream) = socket.split();
-        spawn_detached(connection.clone().write(sink, queue));
-        spawn_detached(connection.clone().read(stream));
+        spawn_detached(connection.clone().write(writer, queue));
+        spawn_detached(connection.clone().read(reader));
         connection
     }
 
@@ -282,11 +357,7 @@ impl Connection {
         }
     }
 
-    async fn write(
-        self,
-        mut sink: SplitSink<Socket, tokio_websockets::Message>,
-        mut queue: mpsc::UnboundedReceiver<Outgoing>,
-    ) {
+    async fn write(self, mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Outgoing>) {
         let closed = self.0.closed.clone();
         let write = async {
             while let Some(Outgoing { id, json, awaited }) = queue.recv().await {
@@ -294,12 +365,12 @@ impl Connection {
                     // The sender gave up before its turn came.
                     continue;
                 }
-                sink.send(tokio_websockets::Message::text(json)).await?;
+                writer.send(json).await?;
                 if let Some(command) = self.0.lock().pending.get_mut(&id) {
                     command.sent = Some(Instant::now());
                 }
             }
-            Ok::<_, tokio_websockets::Error>(())
+            Ok::<_, io::Error>(())
         };
         // Only closing the connection stops a message halfway.
         tokio::select! {
@@ -313,13 +384,12 @@ impl Connection {
         }
     }
 
-    async fn read(self, mut stream: SplitStream<Socket>) {
+    async fn read(self, mut reader: Reader) {
         let closed = self.0.closed.clone();
         let read = async {
             loop {
-                match stream.next().await {
-                    Some(Ok(message)) if message.is_text() || message.is_binary() => {
-                        let message = Bytes::from(message.into_payload());
+                match reader.next().await {
+                    Ok(message) => {
                         if let Err(error) = self.dispatch(&message) {
                             // One malformed message must not take the connection down.
                             tracing::warn!(
@@ -331,16 +401,10 @@ impl Connection {
                             );
                         }
                     }
-                    Some(Ok(message)) if message.is_close() => {
+                    Err(Ended::Closed) => {
                         return "The browser closed the DevTools connection.";
                     }
-                    Some(Ok(_)) => {}
-                    ended => {
-                        let error = match ended {
-                            Some(Err(error)) => error.to_string(),
-                            _ => "The browser closed the connection without a close handshake."
-                                .to_owned(),
-                        };
+                    Err(Ended::Lost(error)) => {
                         tracing::warn!(
                             target: CONNECTION,
                             event_id = 100,
@@ -426,6 +490,12 @@ impl Connection {
                 self.terminate_session(&detached.session_id, &EngineError::TargetCrashed);
             }
         }
+    }
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Connection({})", self.0.endpoint)
     }
 }
 

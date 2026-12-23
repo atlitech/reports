@@ -7,10 +7,14 @@ use reports_core::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Engine, EngineOptions, browser::BrowserInstance, options::Tuning, telemetry::Metrics};
+use crate::{
+    BrowserTransport, Engine, EngineOptions, browser::BrowserInstance, options::Tuning,
+    telemetry::Metrics,
+};
 
 /// An engine with options that suit tests. The browser runs without its sandbox, because the HTML is
-/// trusted and CI machines deny it user namespaces; set `REPORTS_TEST_SANDBOX` to run it with one.
+/// trusted and CI machines deny it user namespaces; set `REPORTS_TEST_SANDBOX` to run it with one. Set
+/// `REPORTS_TEST_PIPE` to talk to Chrome over a pipe.
 pub(crate) struct TestEngine(Arc<Engine>);
 
 impl Deref for TestEngine {
@@ -33,6 +37,9 @@ impl TestEngine {
         let mut options = EngineOptions::default();
         options.browser.no_sandbox = std::env::var_os("REPORTS_TEST_SANDBOX").is_none();
         options.browser.disable_dev_shm_usage = true;
+        if std::env::var_os("REPORTS_TEST_PIPE").is_some() {
+            options.browser.transport = BrowserTransport::Pipe;
+        }
         options.browser.startup_timeout = TimeSpan::from_secs(60);
         let mut tuning = Tuning::default();
         configure(&mut options, &mut tuning);

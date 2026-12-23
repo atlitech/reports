@@ -52,6 +52,8 @@ internal sealed class BenchmarkRun(RunOptions options)
       ["atli-b"] = options.AtliImage,
       ["atli-jit"] = options.AtliJitImage,
       ["rust"] = options.RustImage,
+      ["rust-b"] = options.RustImage,
+      ["rust-pipe"] = options.RustImage,
     };
     images = images
       .Where(i => targets.Any(t => t.Name == i.Key))

@@ -55,6 +55,9 @@ IMAGES = {
     "atli-jit": f"{PREFIX}:atli-jit",
     "rust": "rustexp-server:rust",
 }
+# Variants that only run when they are named: one image under a second name, and with a setting.
+EXTRA_IMAGES = {"rust-b": IMAGES["rust"], "rust-pipe": IMAGES["rust"]}
+SETTINGS = {"rust-pipe": {"ReportsEngine__Browser__Transport": "Pipe"}}
 # Suites A to C keep at most eight of this machine's ten CPUs busy; suite D fills eight.
 BUSY_LOAD = 12
 LIMITS = ["--cpus", "2", "--memory", "2g", "--memory-swap", "2g"]
@@ -474,6 +477,7 @@ def chosen_images(options):
     images.update(pair.split("=", 1) for pair in options.image)
     if options.variants:
         names = options.variants.split(",")
+        images = EXTRA_IMAGES | images
         if unknown := set(names) - set(images):
             sys.exit(f"Unknown variants {unknown}. Known: {', '.join(images)}")
         images = {name: images[name] for name in names}
@@ -489,7 +493,7 @@ def ensure_network():
 
 def e2e(options):
     images = chosen_images(options)
-    if unknown := set(images) - set(IMAGES):
+    if unknown := set(images) - set(IMAGES | EXTRA_IMAGES):
         sys.exit(f"The load driver has no target {unknown}.")
     repeats = 1 if options.quick else options.repeats
     # Two conversions run at once on two CPUs, so four clients would queue as sixteen do.
@@ -519,7 +523,7 @@ def e2e_run(store, images, cell, variant, repeat, fixture, level, warmup, durati
          "--fixtures", fixture, "--concurrency", level, "--warmup", str(warmup),
          "--duration", str(duration), "--timeout", "60", "--cpus", "2", "--memory", "2g",
          "--atli-image", images.get("atli", IMAGES["atli"]), "--atli-jit-image", images.get("atli-jit", IMAGES["atli-jit"]),
-         "--rust-image", images.get("rust", IMAGES["rust"]), "--atli-port", "18444",
+         "--rust-image", images[variant] if variant.startswith("rust") else IMAGES["rust"], "--atli-port", "18444",
          "--project-name", f"{PREFIX}-e2e", "--out", raw, "--name", name],
         cwd=REPOSITORY, timeout=900,
     )
@@ -568,7 +572,7 @@ def overhead(options):
             store.measure(
                 cell, variant, repeat,
                 lambda: overhead_run(
-                    images[variant], cell, plan,
+                    images[variant], SETTINGS.get(variant, {}), cell, plan,
                     1 if options.quick else WARMUP["overhead"].get(variant, OTHERS_WARMUP), duration, settle,
                 ),
                 lambda data: f"{data['measured']['per_second']:8.0f}/s "
@@ -596,7 +600,7 @@ def stub_settings(pdf_bytes, html):
     }
 
 
-def overhead_run(image, cell, plan, warmup, duration, settle):
+def overhead_run(image, extra, cell, plan, warmup, duration, settle):
     html, pdf, level = re.fullmatch(r"html(.+)-pdf(.+)-c(\d+)", cell).groups()
     fixture, pdf_bytes, level = HTML[html], PDF[pdf], int(level)
     settle = settle if level > 1 else 0
@@ -608,7 +612,7 @@ def overhead_run(image, cell, plan, warmup, duration, settle):
             image, "--network", NETWORK, "--memory", "2g", "--memory-swap", "2g",
             "--cpuset-cpus", f"{plan['server'][0]}-{plan['stub'][-1]}",
             "--volume", f"{WORK / 'bin'}:/bench:ro",
-            *settings(OVERHEAD_SETTINGS | stub_settings(pdf_bytes, (FIXTURES / f"{fixture}.html").read_text())),
+            *settings(OVERHEAD_SETTINGS | extra | stub_settings(pdf_bytes, (FIXTURES / f"{fixture}.html").read_text())),
             entrypoint=["--entrypoint", entrypoint], command=command,
         )
         record = generate_load(
@@ -673,18 +677,18 @@ def footprint(options):
         # One start of each that is not recorded, so that every recorded one finds its files cached.
         for variant in images:
             if not all(store.path(cell, variant, repeat).exists() for cell in launches for repeat in range(starts)):
-                startup_run(images[variant], STARTS["startup"])
+                startup_run(images[variant], SETTINGS.get(variant, {}))
         for cell, repeat, order in blocks(launches, [*images, "control"], starts):
             for variant in order:
                 if variant == "control" and cell == "startup":
                     continue
                 image, command = (TOOLS, CONTROL_START) if variant == "control" else (images[variant], ())
-                store.measure(cell, variant, repeat, lambda: startup_run(image, STARTS[cell], command),
+                store.measure(cell, variant, repeat, lambda: startup_run(image, STARTS[cell] | SETTINGS.get(variant, {}), command),
                               lambda data: f"live {data['run_to_live_s']:.3f} s, ready {data.get('run_to_ready_s', 0):.3f} s")
     if "memory" in parts:
         for cell, repeat, order in blocks(["memory"], list(images), repeats):
             for variant in order:
-                store.measure(cell, variant, repeat, lambda: memory_run(images[variant], load, settle),
+                store.measure(cell, variant, repeat, lambda: memory_run(images[variant], SETTINGS.get(variant, {}), load, settle),
                               lambda data: f"idle {data['idle']['server']['memory']['pss'] / 1e6:.1f} MB")
     store.finish()
 
@@ -695,7 +699,7 @@ def startup_run(image, extra, command=()):
     The probe lends the server its network namespace, so it polls loopback: a refused connection
     answers at once, where one to an address that does not exist yet would wait for ARP.
     """
-    paths = ["/health/live"] + (["/health/ready"] if not extra else [])
+    paths = ["/health/live"] + (["/health/ready"] if "ReportsEngine__Browser__WarmUpOnStartup" not in extra else [])
     remove(f"{PREFIX}-server", f"{PREFIX}-probe")
     probe = subprocess.Popen(
         ["docker", "run", "--rm", "--name", f"{PREFIX}-probe", "--network", NETWORK, TOOLS,
@@ -738,11 +742,11 @@ def container_memory():
     return int(current) - int(inactive)
 
 
-def memory_run(image, load, settle):
+def memory_run(image, extra, load, settle):
     remove(f"{PREFIX}-server", f"{PREFIX}-load")
     url, body = f"http://{PREFIX}-server:8080/convert", request_body("assets")
     try:
-        start_server(image, "--network", NETWORK, *LIMITS)
+        start_server(image, "--network", NETWORK, *LIMITS, *settings(extra))
         idle = generate_load(url, body, 1, "--settle", settle)
         idle_container = container_memory()
         loaded = generate_load(url, body, 4, "--duration", load, "--settle", settle)
@@ -956,9 +960,12 @@ def build_row(record):
 
 def images(options):
     """Builds everything the suites run, and checks that the servers differ only where they should."""
+    wanted = set(chosen_images(options).values())
     dockerfile = REPOSITORY / "src/Atli.Reports.Server/Dockerfile"
-    docker("build", "--file", without_audit(dockerfile) if options.no_audit else dockerfile, "--tag", IMAGES["atli"], REPOSITORY, timeout=1800)
-    docker("build", "--file", BENCH / "Dockerfile.jit", "--tag", IMAGES["atli-jit"], REPOSITORY, timeout=1800)
+    if IMAGES["atli"] in wanted:
+        docker("build", "--file", without_audit(dockerfile) if options.no_audit else dockerfile, "--tag", IMAGES["atli"], REPOSITORY, timeout=1800)
+    if IMAGES["atli-jit"] in wanted:
+        docker("build", "--file", BENCH / "Dockerfile.jit", "--tag", IMAGES["atli-jit"], REPOSITORY, timeout=1800)
     docker("build", "--file", RUST / "Dockerfile", "--tag", IMAGES["rust"], REPOSITORY, timeout=1800)
     docker("build", "--file", BENCH / "Dockerfile.tools", "--tag", TOOLS, RUST, timeout=1800)
     prepare(options)
@@ -991,12 +998,13 @@ def prepare(options):
     execute(["dotnet", "build", REPOSITORY / "benchmarks/Atli.Reports.Benchmarks.Load", "--configuration", "Release",
              "--nologo", "--verbosity", "quiet", "-p:NuGetAudit=false", "--output", DRIVER.parent], cwd=REPOSITORY)
     layers = {name: inspect("image", image, ".RootFS.Layers") for name, image in chosen_images(options).items()}
+    first = next(iter(layers))
     for name, own in layers.items():
-        common = sum(one == other for one, other in zip(own, layers["atli"]))
-        print(f"{name:<10} {len(own)} layers, the first {common} shared with atli")
+        common = sum(one == other for one, other in zip(own, layers[first]))
+        print(f"{name:<10} {len(own)} layers, the first {common} shared with {first}")
         # Ubuntu and .NET's dependencies, the browser's packages, the browser, and its library check.
         if common < 7:
-            sys.exit(f"{name} does not share the browser and its packages with atli; the suites would compare those too.")
+            sys.exit(f"{name} does not share the browser and its packages with {first}; the suites would compare those too.")
 
 
 def validate(options):
@@ -1137,12 +1145,14 @@ REPORTS = {
 
 
 def report(options):
+    results.CONTROL = tuple(options.control.split(","))
     base = WORK / options.name
     lines, rows = [f"# Measurements: {options.name}", ""], []
     lines += [
-        "Each entry is the median and the full range. Below it is the ratio to `atli`, or why there is none:"
+        "Each entry is the median and the full range. Below it"
+        f" is the ratio to `{results.CONTROL[0]}`, or why there is none:"
         " by the protocol, a difference counts when an exact rank test gives p ≤ 0.01 and it exceeds the noise"
-        " floor (`atli` against itself).", "",
+        f" floor (`{results.CONTROL[0]}` against itself).", "",
     ]
     for suite, (title, extract, metrics) in REPORTS.items():
         directory = base / suite
@@ -1174,7 +1184,7 @@ def report(options):
         sys.exit(f"No results in {base}")
     (base / "report.md").write_text("\n".join(lines))
     with (base / "report.csv").open("w", newline="") as file:
-        fields = ["suite", "cell", "metric", "unit", "variant", "n", "median", "min", "max", "share_below_atli", "ratio_to_atli", "noise_floor", "verdict"]
+        fields = ["suite", "cell", "metric", "unit", "variant", "n", "median", "min", "max", "share_below_baseline", "ratio_to_baseline", "noise_floor", "verdict"]
         writer = csv.DictWriter(file, fields)
         writer.writeheader()
         writer.writerows(rows)
@@ -1247,6 +1257,8 @@ def main():
                         help="add a variant or replace its image, for example rust-mimalloc=rustexp-server:mimalloc")
     parser.add_argument("--cells", help="comma-separated parts of cell names, for example c16,html8K-pdf16K-c1")
     parser.add_argument("--fresh", action="store_true", help="discard this suite's earlier results of the same name")
+    parser.add_argument("--control", default="atli,atli-b", metavar="NAME,SAME",
+                        help="with report: the variant to compare with, and the one that is the same under another name")
     parser.add_argument("--no-audit", action="store_true",
                         help="with images: build .NET although a package has a known vulnerability")
     options = parser.parse_args()

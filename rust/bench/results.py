@@ -199,8 +199,8 @@ def tabulate(suite, metrics, rows, variants, min_repeats=MIN_REPEATS):
                             "unit": unit,
                             "variant": name,
                             **one,
-                            "share_below_atli": "" if lower is None else round(lower, 3),
-                            "ratio_to_atli": "" if ratio is None else round(ratio, 4),
+                            "share_below_baseline": "" if lower is None else round(lower, 3),
+                            "ratio_to_baseline": "" if ratio is None else round(ratio, 4),
                             "noise_floor": "" if floor is None else round(floor, 4),
                             "verdict": verdict,
                         }
@@ -210,7 +210,7 @@ def tabulate(suite, metrics, rows, variants, min_repeats=MIN_REPEATS):
         lines.append("")
     if judged:
         lines += [
-            f"The two names of `atli` differ by the rank test alone in {false_alarms} of {judged}"
+            f"The two names of `{CONTROL[0]}` differ by the rank test alone in {false_alarms} of {judged}"
             " comparisons. The noise floor, which is made of the same two, is there to catch what the ranks let through.",
             "",
         ]

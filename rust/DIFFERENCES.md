@@ -43,6 +43,7 @@ server's behaviour; the tests it fails on the Rust server are the ones marked **
   one for every page, also with networking disabled; it could do the same.
 - The browser is killed as a process group instead of by walking the process tree, and is also killed if
   the runtime ends without a shutdown.
+- `Browser:Transport=Pipe` is a setting .NET does not have. The default, `WebSocket`, works as .NET does.
 - Signal waits longer than 49.7 days work.
 - Operating system error text inside otherwise identical messages can differ.
 - DevTools envelopes are scanned for their routing fields, not fully validated.

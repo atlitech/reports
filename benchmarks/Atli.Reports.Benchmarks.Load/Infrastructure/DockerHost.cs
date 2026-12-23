@@ -48,6 +48,10 @@ internal sealed class DockerHost(
     "atli-jit",
     "--profile",
     "rust",
+    "--profile",
+    "rust-b",
+    "--profile",
+    "rust-pipe",
   ];
 
   public string ProjectName => projectName;

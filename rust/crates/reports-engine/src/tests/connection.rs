@@ -8,7 +8,11 @@ use std::{
 use futures_util::future::join_all;
 use reports_core::TimeSpan;
 use serde_json::json;
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    net::UnixStream,
+    time::timeout,
+};
 
 use super::support::{Answer, Collector, FakeDevTools, LONG, eventually};
 use crate::{devtools::Connection, error::EngineError};
@@ -273,4 +277,54 @@ async fn closing_stops_both_directions_even_halfway_through_a_message() {
     connection.close();
     let error = timeout(LONG, big).await.unwrap().unwrap().unwrap_err();
     assert_eq!(error.to_string(), "The DevTools connection was closed.");
+}
+
+/// Reads one zero-terminated message from the browser's end of a pipe.
+async fn read_piped(pipe: &mut BufReader<UnixStream>) -> serde_json::Value {
+    let mut message = Vec::new();
+    pipe.read_until(0, &mut message).await.unwrap();
+    assert_eq!(message.pop(), Some(0));
+    serde_json::from_slice(&message).unwrap()
+}
+
+#[tokio::test]
+async fn a_pipe_carries_messages_however_they_are_cut() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let connection = Connection::over_pipe(ours, TimeSpan::from_secs(30));
+    let mut browser = BufReader::new(theirs);
+
+    let html = format!("<p>{}</p>\0\u{1}\"", "é".repeat(1024 * 1024));
+    let first = connection.send(connection.message("A").string("html", &html));
+    let second = connection.send(connection.message("B"));
+    let received = async {
+        let first = read_piped(&mut browser).await;
+        assert_eq!(first["params"]["html"], html);
+        let second = read_piped(&mut browser).await;
+        assert_eq!(second["method"], "B");
+        // Both replies and an event in between, in pieces that end anywhere.
+        let large = "x".repeat(3 * 1024 * 1024);
+        let replies = format!(
+            "{{\"id\":{},\"result\":{{\"n\":2}}}}\0{{\"method\":\"Some.event\",\"params\":{{}}}}\0{{\"id\":{},\"result\":{{\"data\":\"{large}\"}}}}\0",
+            second["id"], first["id"]
+        );
+        let (start, rest) = replies.as_bytes().split_at(9);
+        browser.write_all(start).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for piece in rest.chunks(700_001) {
+            browser.write_all(piece).await.unwrap();
+        }
+        browser
+    };
+    let (first, second, browser) = tokio::join!(first, second, received);
+    assert_eq!(second.unwrap(), "{\"n\":2}");
+    assert_eq!(
+        first.unwrap().len(),
+        3 * 1024 * 1024 + "{\"data\":\"\"}".len()
+    );
+
+    // The end of the pipe fails what is still waiting.
+    let waiting = connection.send(connection.message("C"));
+    let (waiting, ()) = tokio::join!(waiting, async { drop(browser) });
+    assert!(matches!(waiting, Err(EngineError::ConnectionClosed(_))));
+    assert!(!connection.is_open());
 }
