@@ -19,7 +19,7 @@
 # Stage 1: build (NativeAOT). The -aot SDK image carries the native toolchain NativeAOT links with
 # (clang, zlib). The build and runtime stages share Ubuntu 26.04, so the binary runs against the
 # glibc it was linked with.
-FROM mcr.microsoft.com/dotnet/sdk:11.0-resolute-aot@sha256:b9ddcead074e2fc9338c3427f8f0e212e2cd4783ea26c8853ea412221518d1af AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0-resolute-aot@sha256:547160aa4fcc8db1102b1e06d5765411a8b17ebc889db25da513428ad74b3bb7 AS build
 WORKDIR /src
 # Restore from the project files alone, so a source change reuses the restored packages (the
 # NativeAOT compiler among them). The compiler and runtime packs are per architecture, so restore
@@ -46,7 +46,7 @@ RUN rm -f /app/*.dbg /app/*.pdb /app/*.xml && chmod -R u=rwX,go=rX /app
 # Stage 2: download chrome-headless-shell, Chromium's dedicated headless build. Compared with the full
 # browser it starts faster, prints faster, and creates the per-conversion browser contexts the engine
 # isolates documents with several times faster.
-FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9 AS browser
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:df0ffe61a018c67f82a4e12b9cf7197aa163ec5395e6ed8ecd9d4d6ac3dc3257 AS browser
 ARG TARGETARCH
 # The pinned chrome-headless-shell version: the single source of truth for the image's browser.
 # .github/scripts/chrome-headless-shell.sh reads and rewrites this line, so keep it a plain
@@ -74,7 +74,7 @@ RUN set -eux; \
     rm /tmp/chrome-headless-shell.zip
 
 # Stage 3: runtime. No .NET runtime is needed: the server is a native binary.
-FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:df0ffe61a018c67f82a4e12b9cf7197aa163ec5395e6ed8ecd9d4d6ac3dc3257
 # tini runs as PID 1: it forwards SIGTERM to the server (whose shutdown closes the browser cleanly)
 # and reaps the browser's exited child processes, so none linger as zombies.
 # The lib* packages are the browser's shared libraries that the base image lacks: the NEEDED entries
