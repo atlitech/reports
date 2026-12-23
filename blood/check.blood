@@ -140,18 +140,18 @@ priv fn name_of(quoted: [u8]) -> str {
 priv fn check_text(text: [u8], mut at: u64) -> bool {
     at += 1
     let from = at
-    let is_ascii = true
     // Whether the escape before this one was the first half of a character.
     let is_half = false
     loop {
-        if at >= text.len() { return false }
+        // From one quote, backslash or control character to the next: an image may have megabytes between them.
+        let next = std.json.find_escape(text, at)
+        if next >= text.len() || (is_half && next > at) { return false }
+        at = next
         let c = text[at]
         if is_half && c != '\\' { return false }
         if c == '"' { break }
-        if c < 32 { return false }
-        if c >= 128 { is_ascii = false }
+        if c != '\\' { return false }
         at += 1
-        if c != '\\' { continue }
         let escape = next_byte(text, at)
         at += 1
         if escape == 'u' {
@@ -170,11 +170,7 @@ priv fn check_text(text: [u8], mut at: u64) -> bool {
         }
     }
     at += 1
-    is_ascii || is_utf8(text[from..at - 1])
-}
-
-priv fn is_utf8(bytes: [u8]) -> bool {
-    try { let _ = std.text.from_utf8_slice(bytes)?; true } catch { std.Malformed { .. } => false }
+    std.bytes.is_valid_utf8_range(text, from, at - 1)
 }
 
 /// JSON's own numbers: no plus sign, and no zero in front.
