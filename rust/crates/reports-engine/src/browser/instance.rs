@@ -169,8 +169,8 @@ impl BrowserInstance {
         Ok(())
     }
 
-    /// Opens the page for the next conversion, unless there is one. For when a conversion has ended: while
-    /// one renders, the two would compete for the processor.
+    /// Opens the page for the next conversion, unless there is one. For when a conversion has ended or only
+    /// waits: while one renders, the two would compete for the processor.
     pub(super) fn prepare(&self) {
         let mut prepared = self.lock_prepared();
         if prepared.page.is_none() && !prepared.closing && self.is_alive() {

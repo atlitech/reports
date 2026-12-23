@@ -414,6 +414,19 @@ impl BrowserManager {
         self.released.notify_waiters();
     }
 
+    /// Prepares the next page while a conversion still has its own.
+    fn prepare(&self, generation: u32) {
+        let state = self.lock();
+        if state.shutdown.is_none()
+            && let Some(entry) = &state.current
+            && entry.browser.generation() == generation
+            && let Some(runtime) = self.runtime.get()
+        {
+            let _runtime = runtime.enter();
+            entry.browser.prepare();
+        }
+    }
+
     fn schedule_idle_close(self: &Arc<Self>, state: &mut State) {
         let Some(idle_timeout) = self.options.browser.idle_timeout.limit() else {
             return;
@@ -867,6 +880,13 @@ pub(crate) struct BrowserLease {
     browser: Arc<BrowserInstance>,
     /// The end of a conversion is the time to open the next one's page.
     is_conversions: bool,
+}
+
+impl BrowserLease {
+    /// Opens the next conversion's page now, not when this lease ends. Worth it while this one's page only waits.
+    pub(crate) fn prepare_next(&self) {
+        self.manager.prepare(self.browser.generation());
+    }
 }
 
 impl Drop for BrowserLease {

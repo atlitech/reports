@@ -1378,6 +1378,33 @@ async fn the_next_page_is_prepared_when_a_conversion_ends() {
 }
 
 #[tokio::test]
+async fn the_next_page_is_prepared_while_a_scripted_one_waits() {
+    let setup = Setup::new(|_| {}).await;
+    setup.engine.browsers().warm_up().await.unwrap();
+    eventually("a page is prepared", || setup.browser.contexts() == 1).await;
+    setup.browser.on("Runtime.callFunctionOn", |_| Answer::Hold);
+    setup.browser.on("Runtime.evaluate", |_| Answer::Hold);
+    let (conversion, _chunks) = setup.engine.begin(
+        "<script>1</script>",
+        PdfOptions::default(),
+        CancellationToken::new(),
+    );
+    let conversion = tokio::spawn(conversion);
+    setup.browser.received("Page.setDocumentContent").await;
+    eventually("the next one is", || setup.browser.contexts() == 2).await;
+    assert!(!conversion.is_finished());
+    assert_eq!(setup.browser.count("Page.printToPDF"), 0);
+
+    setup.browser.release("Runtime.callFunctionOn");
+    setup.browser.release("Runtime.evaluate");
+    conversion.await.unwrap().unwrap();
+    eventually("its own page is gone", || setup.browser.contexts() == 1).await;
+    // The end of the conversion opened no third.
+    assert_eq!(setup.browser.count("Target.createBrowserContext"), 2);
+    setup.assert_clean().await;
+}
+
+#[tokio::test]
 async fn a_dialog_is_dismissed() {
     let setup = Setup::new(|_| {}).await;
     setup.browser.on("Runtime.evaluate", |_| Answer::Hold);

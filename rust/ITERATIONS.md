@@ -106,3 +106,40 @@ and accounting. They are round 3.
 | One caller's endless waits hold the only slot | A limit for waiting on signals that is shorter than the queue's patience |
 | `javascript:` URLs are invisible to the tripwire; WebRTC sends multicast | Close both |
 
+
+### After round 3 (2026-12-23)
+
+Measured against the state before round 1 on GitHub's ARM64 runners (run 51365532793): PDFs per second +16%, CPU per PDF
+-14%, 95th percentile latency -26%, container memory -24%, first PDF of a new pod -12%, start to ready unchanged. Scripted
+documents paid for waiting until they are finished: +11% median latency, +2.5% CPU.
+
+### Round 4 (2026-12-23)
+
+Two reviewers read rounds 2 and 3. Nine problems, all fixed:
+
+| Problem | Decision |
+| --- | --- |
+| An asset that the page itself gave up was a policy violation | Nothing was served, so it is over |
+| An iframe that is written to and never closed was a 504 after 30 s | With networking off, a load that nothing moves is given up after 2 s |
+| Chrome's memory limit meant less on hosts with large thread stacks; there a big PDF ended the browser | The same 8 MiB stacks everywhere |
+| `ConversionTimeout` answered 40 s late with a hung browser | Answer first, clean up after |
+| A browser that keeps dying was relaunched without a pause while the pod stayed ready | It counts as a failed launch |
+| Half a request head, a silent name server, or a silent collector held up the exit | Each has a bound, and the grace period covers their sum |
+| A dead prepared page failed the next document; ending animations was quadratic | Replaced; looked at first and ended after |
+
+Measuring got faster, so that ideas can be tried at once: `bench/quick.ts` lets two running servers take turns under load
+and sees a change of 2% in CPU per PDF in about a minute for each document. The scripts moved from Python to Bun.
+
+### Round 5 (2026-12-23)
+
+A second performance study, about scripted documents. Three small changes from it:
+
+| Change | Why |
+| --- | --- |
+| Blink's compositing is off | Nobody sees the frames. A chart costs 14 to 18% less CPU, and WebGL canvases are printed, which were empty |
+| The next page is opened while a scripted one waits for its frames | The wait of about 30 ms is needed, but the processor is idle: 40% more charts per second at 1 CPU |
+| One allocation arena and a smaller log queue | 10 MB less in each idle pod |
+
+What the study tried in vain is worth knowing: minimizing after settling, a faster frame rate, a tiny window, sending the
+enable commands together, answering before disposal, and a warm-up conversion gained nothing or made it worse. Most of what
+is left is Chrome creating a page, the price of isolation.

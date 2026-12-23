@@ -143,7 +143,10 @@ RUN set -eu; \
       fi; \
     done; \
     exit "$status"
+# One allocation arena is enough for a server with little to allocate; glibc keeps up to 2 MB in each. Chrome does not
+# get this variable.
 ENV ASPNETCORE_HTTP_PORTS=8080 \
+    MALLOC_ARENA_MAX=1 \
     ReportsEngine__Browser__ExecutablePath=/opt/chrome-headless-shell/chrome-headless-shell
 WORKDIR /app
 COPY --from=build /app .

@@ -278,7 +278,7 @@ impl HtmlToPdf {
             .open_page()
             .instrument(progress.span.clone())
             .await?;
-        let page = &progress.held.page.insert(page).0;
+        let (page, lease) = &*progress.held.page.insert(page);
         let signal = options
             .wait_for_signal
             .as_deref()
@@ -317,6 +317,10 @@ impl HtmlToPdf {
             "atli.reports.page.wait",
             atli.reports.page.wait_for = if signal.is_some() { "signal" } else { "load" },
         );
+        if life == Life::Scripts {
+            // It waits for frames, which takes time and hardly any CPU: enough of it to open a page in.
+            lease.prepare_next();
+        }
         wait(page, signal, life)
             .instrument(progress.span.clone())
             .await?;

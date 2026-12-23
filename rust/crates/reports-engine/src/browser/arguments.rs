@@ -23,7 +23,11 @@ pub(super) fn build(
         "--hide-scrollbars",
         "--mute-audio",
         // Nobody scrolls. Like this, a page has loaded once its lazy images and frames have.
-        "--blink-settings=lazyLoadEnabled=false",
+        // And nobody looks: without compositing, frames still run callbacks, observers, and transitions, but
+        // nothing is painted into layers. That saves a scripted document about a sixth of its CPU time, and
+        // WebGL canvases are in the PDF, which are empty otherwise. Chrome ignores a setting it does not know,
+        // so the conformance suite prints such a canvas.
+        "--blink-settings=lazyLoadEnabled=false,acceleratedCompositingEnabled=false",
         "--disable-background-networking",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",

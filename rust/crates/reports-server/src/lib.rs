@@ -70,6 +70,8 @@ async fn run_until_stopped(arguments: Vec<String>) -> Result<(), StartupError> {
     // Every line is kept: a full queue holds the writer up, as in .NET.
     let (console, _flush) = NonBlockingBuilder::default()
         .lossy(false)
+        // The queue's room is allocated at the start: 4 MB with the default of 128,000 lines.
+        .buffered_lines_limit(8192)
         .finish(std::io::stdout());
     let exporters = telemetry::Exporters::from_config(&config)?;
     install_subscriber(&config, console, exporters.as_ref())?;
