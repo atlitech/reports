@@ -220,7 +220,7 @@ async fn without_warm_up_the_server_is_ready_before_the_browser_starts() {
     server.terminate().await;
 }
 
-/// Needs an installed Chrome, as the engine's own tests do.
+/// Skipped without an installed Chrome, as the engine's own tests are.
 #[tokio::test]
 async fn converts_with_the_real_engine_and_logs_as_dotnet_does() {
     let server = Process::start(&[
@@ -228,7 +228,13 @@ async fn converts_with_the_real_engine_and_logs_as_dotnet_does() {
         "--ReportsEngine:Browser:NoSandbox=true",
     ])
     .await;
-    assert_eq!(server.get("/health/ready").await.0, 200);
+    let (_, details) = server.get("/health/details").await;
+    let browser = details["checks"]["browser"]["description"].to_string();
+    if browser.contains("No Chrome executable was found") {
+        eprintln!("Skipped: no Chrome or Chromium is installed.");
+        return;
+    }
+    assert_eq!(server.get("/health/ready").await.0, 200, "{browser}");
     let response = server
         .convert(r#"{"html":"<!DOCTYPE html><h1>Served</h1>"}"#)
         .await;

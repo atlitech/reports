@@ -21,7 +21,8 @@ permissions:
 
 concurrency:
   group: rust-benchmark-${{ github.ref }}
-  cancel-in-progress: true
+  # Measuring takes most of an hour, and a finished run still counts when the next commit is up.
+  cancel-in-progress: false
 
 jobs:
   test:
