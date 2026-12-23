@@ -5,15 +5,8 @@ name: Rust benchmark
 # cell is measured on a single one with all variants interleaved, and nothing is compared across runners.
 # It reports; it does not gate anything.
 
+# The experiment is finished; start it by hand to repeat it. rust-performance.yml compares versions.
 on:
-  push:
-    branches: [ "t3/rust-performance-benchmark" ]
-    paths:
-      - "rust/**"
-      - "!rust/**.md"
-      - "benchmarks/Atli.Reports.Benchmarks.Load/**"
-      - "benchmarks/load/**"
-      - ".github/workflows/rust-benchmark.yml"
   workflow_dispatch:
 
 permissions:
@@ -110,17 +103,11 @@ jobs:
         name: Load the images
         run: zstd -dc images.tar.zst | docker load && rm images.tar.zst
       - name: .NET passes everything
-        run: python3 rust/conformance/run.py --image rustexp-bench:atli
+        run: python3 rust/conformance/run.py --image rustexp-bench:atli --server dotnet
       # The four tests that pin where .NET contradicts its documentation (rust/DIFFERENCES.md).
-      - name: Rust fails only the known differences
+      - name: Rust passes everything
         if: success() || failure()
-        run: |
-          python3 rust/conformance/run.py --image rustexp-server:rust | tee conformance.log || true
-          if grep -E '^(FAIL|ERROR)' conformance.log | grep -v 'NOTES.md'; then
-            echo "::error::The Rust server fails tests that are not known differences."
-            exit 1
-          fi
-          grep -q '^256 tests, 252 passed' conformance.log
+        run: python3 rust/conformance/run.py --image rustexp-server:rust --server rust
 
   measure:
     name: ${{ matrix.suite }} ${{ matrix.part }} (${{ matrix.machine.arch }})
