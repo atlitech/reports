@@ -8,7 +8,7 @@ on:
   push:
     branches: [ "main" ]
     paths:
-      - "src/Atli.Reports.Server/Dockerfile"
+      - "rust/Dockerfile"
       - "src/Atli.Reports.Provisioner/Dockerfile"
   workflow_dispatch:
     inputs:
@@ -34,7 +34,7 @@ jobs:
       contents: read
       packages: read
     outputs:
-      refresh: ${{ steps.plan.outputs.refresh }}
+      refresh: ${{ steps.ref.outputs.refresh }}
       version: ${{ steps.plan.outputs.version }}
       tags: ${{ steps.plan.outputs.tags }}
       only-move-from: ${{ steps.plan.outputs.only-move-from }}
@@ -57,13 +57,13 @@ jobs:
       - name: Read approved base-image pins
         id: bases
         run: |
-          echo "pins=$(python3 .github/scripts/image-inputs.py capture src/Atli.Reports.Server/Dockerfile)" >> "$GITHUB_OUTPUT"
-          echo "sha=$(python3 .github/scripts/image-inputs.py fingerprint src/Atli.Reports.Server/Dockerfile)" >> "$GITHUB_OUTPUT"
+          echo "pins=$(python3 .github/scripts/image-inputs.py capture rust/Dockerfile)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(python3 .github/scripts/image-inputs.py fingerprint rust/Dockerfile)" >> "$GITHUB_OUTPUT"
 
       - name: Read the pinned chrome-headless-shell version
         id: chrome
         run: |
-          version="$(.github/scripts/chrome-headless-shell.sh pinned)"
+          version="$(.github/scripts/chrome-headless-shell.sh pinned rust/Dockerfile)"
           echo "main pins chrome-headless-shell $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -107,6 +107,13 @@ jobs:
             exit 1
           fi
           echo "Release $VERSION is commit $sha"
+          # Up to 0.26.2 the image was the .NET server, whose build main no longer has the pins for.
+          rust="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$sha" --jq '.tree[] | select(.path == "rust") | .path')"
+          if [ "$rust" != rust ]; then
+            echo "::notice::Release $VERSION is not the Rust server, so its image stays as it is."
+            exit 0
+          fi
+          echo "refresh=true" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   publish:

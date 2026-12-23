@@ -157,6 +157,21 @@ internal sealed record CellResult
   public double? CpuSecondsPerDoc { get; init; }
 
   /// <summary>
+  /// Container CPU time over the measured phase, in seconds.
+  /// </summary>
+  public double? CpuSeconds { get; init; }
+
+  /// <summary>
+  /// The share of <see cref="CpuSeconds"/> the server process used itself; the browser used the rest.
+  /// </summary>
+  public double? ServerCpuSeconds { get; init; }
+
+  /// <summary>
+  /// The server process's highest resident memory (<c>VmHWM</c>), without its browser.
+  /// </summary>
+  public long? ServerPeakRssBytes { get; init; }
+
+  /// <summary>
   /// The highest <c>docker stats</c> CPU reading during the measured phase, in percent of one core.
   /// </summary>
   public double? CpuPercentPeakSampled { get; init; }

@@ -1,0 +1,51 @@
+# Needs metrics-server.
+#
+# A conversion is almost all CPU, so how busy the pods are says how many are needed. The target is a share of the
+# CPU request: at 60%, pods are idle often enough that a burst waits briefly while new ones start.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: reports
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: reports
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+    # CPU says too little when documents wait for a signal or for approved assets: they hold a pod's only slot
+    # without using it. Then scale on the conversions that pods run and queue; ../README.md has the rule that
+    # makes this metric from the Prometheus ones. The target is a share of a pod's slots: 700m of one, 1400m of
+    # two. Keep the CPU metric beside it: the one that asks for more pods counts.
+    # - type: Pods
+    #   pods:
+    #     metric:
+    #       name: reports_conversions
+    #     target:
+    #       type: AverageValue
+    #       averageValue: 700m
+  behavior:
+    scaleUp:
+      # Pods are ready in about two seconds, so there is no reason to wait.
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60

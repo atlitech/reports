@@ -9,6 +9,9 @@
 # kind runs pods without an AppArmor profile, so on a host that restricts unprivileged user
 # namespaces through AppArmor (Ubuntu 23.10+, kernel.apparmor_restrict_unprivileged_userns=1)
 # Chromium cannot create its sandbox in them; set the sysctl to 0 for the test.
+#
+# Environment: MANIFESTS (default deploy/kubernetes) is the directory, relative to the repository, with the
+# reports.yaml and hpa.yaml to validate; the Rust server's are in rust/deploy/kubernetes.
 set -euo pipefail
 umask 077
 
@@ -18,6 +21,7 @@ kind_bin="${KIND_BIN:-kind}"
 # hostUsers: false pods (kubernetes-sigs/kind#4178).
 node_image="kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed"
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
+manifests="$repo/${MANIFESTS:-deploy/kubernetes}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/atli-kubernetes-validation.XXXXXX")"
 cluster="atli-reports-security-$(date +%s)-$$"
 cluster_owned=false
@@ -77,14 +81,14 @@ done
 kube create namespace reports-validation
 
 # Validate the unmodified examples against the real API, including the optional HPA schema.
-kube apply --dry-run=server -f "$repo/deploy/kubernetes/reports.yaml" \
-  -f "$repo/deploy/kubernetes/hpa.yaml"
+kube apply --dry-run=server -f "$manifests/reports.yaml" \
+  -f "$manifests/hpa.yaml"
 bash "$repo/scripts/create-reports-api-key.sh" "$work/credentials" kubernetes-validation
 kube create secret generic reports-auth --from-env-file="$work/credentials/server.env"
 
 # Only the image is adapted for this local test; the checked-in resource/security/probe settings
 # are applied as written. Do not install the HPA without metrics-server.
-kube apply --dry-run=client -f "$repo/deploy/kubernetes/reports.yaml" -o json > "$work/manifest.json"
+kube apply --dry-run=client -f "$manifests/reports.yaml" -o json > "$work/manifest.json"
 python3 - "$work/manifest.json" "$image" <<'PY'
 import json
 import sys
@@ -191,5 +195,5 @@ kube rollout restart deployment/reports
 kube rollout status deployment/reports --timeout=180s
 start_forward
 convert
-echo "Kubernetes validation passed: schema, two ready replicas, probes, auth, PDF, Chromium's sandbox, the pod's user namespace, the seccomp probe, network policy error, and rollout."
+echo "Kubernetes validation passed: schema, ready replicas, probes, auth, PDF, Chromium's sandbox, the pod's user namespace, the seccomp probe, network policy error, and rollout."
 echo "NetworkPolicy enforcement and HPA scaling were not validated by this kind test."

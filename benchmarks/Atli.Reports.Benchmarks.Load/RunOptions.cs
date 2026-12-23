@@ -29,6 +29,8 @@ internal sealed record RunOptions
   public string AtliImage { get; init; } = "atli-reports-server:bench";
   public string GotenbergImage { get; init; } =
     "gotenberg/gotenberg:9.11.1-chromium@sha256:1e9d71eb14af0c6911dba2d1ba5e3032108535b09d07c4f8cd90477f34a91125";
+  public string AtliJitImage { get; init; } = "rustexp-bench:atli-jit";
+  public string RustImage { get; init; } = "rustexp-server:rust";
   public int AtliPort { get; init; } = 18080;
   public int GotenbergPort { get; init; } = 13000;
   public string? ComposeFile { get; init; }
@@ -70,6 +72,8 @@ internal sealed record RunOptions
         "--memory" => options with { Memory = Value() },
         "--atli-image" => options with { AtliImage = Value() },
         "--gotenberg-image" => options with { GotenbergImage = Value() },
+        "--atli-jit-image" => options with { AtliJitImage = Value() },
+        "--rust-image" => options with { RustImage = Value() },
         "--atli-port" => options with
         {
           AtliPort = int.Parse(Value(), CultureInfo.InvariantCulture),

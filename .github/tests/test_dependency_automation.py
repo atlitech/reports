@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import os
@@ -51,6 +52,49 @@ class ImageInputs(unittest.TestCase):
     def test_fingerprint_is_independent_of_key_order(self):
         pins = images.capture(self.source)
         self.assertEqual(images.fingerprint(pins), images.fingerprint(dict(reversed(list(pins.items())))))
+
+
+class ChromePin(unittest.TestCase):
+    """chrome-headless-shell.sh pin, on copies of both Dockerfiles, with downloads that hold their own URL."""
+
+    def pin(self, version, curl='printf %s "${@: -1}"'):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = [root / name for name in ('src/Atli.Reports.Server/Dockerfile', 'rust/Dockerfile')]
+            for file in files:
+                file.parent.mkdir(parents=True)
+                file.write_text((ROOT / file.relative_to(root)).read_text())
+            script = root / '.github/scripts/chrome-headless-shell.sh'
+            script.parent.mkdir(parents=True)
+            script.write_text((ROOT / '.github/scripts/chrome-headless-shell.sh').read_text())
+            fake = root / 'bin/curl'
+            fake.parent.mkdir()
+            fake.write_text('#!/usr/bin/env bash\n' + curl + '\n')
+            fake.chmod(0o755)
+            env = {**os.environ, 'PATH': f'{fake.parent}{os.pathsep}{os.environ["PATH"]}'}
+            result = subprocess.run(['bash', str(script), 'pin', version], env=env, capture_output=True, text=True)
+            return result.returncode, [file.read_text() for file in files]
+
+    def test_both_images_move_and_the_checksums_follow(self):
+        code, (dotnet, rust) = self.pin('999.0.1.2')
+        self.assertEqual(code, 0)
+        for source in (dotnet, rust):
+            self.assertIn('\nARG CHROME_VERSION=999.0.1.2\n', source)
+        for name, platform in (('AMD64', 'linux64'), ('ARM64', 'linux-arm64')):
+            url = ('https://storage.googleapis.com/chrome-for-testing-public/999.0.1.2/'
+                   f'{platform}/chrome-headless-shell-{platform}.zip')
+            self.assertIn(f'\nARG CHROME_SHA256_{name}={hashlib.sha256(url.encode()).hexdigest()}\n', rust)
+
+    def test_a_failed_download_changes_nothing(self):
+        code, sources = self.pin('999.0.1.2', curl='exit 22')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(sources, [(ROOT / name).read_text() for name in
+                                   ('src/Atli.Reports.Server/Dockerfile', 'rust/Dockerfile')])
+
+    def test_both_images_have_the_same_chrome(self):
+        pins = {images.re.search(r'^ARG CHROME_VERSION=(.*)$', (ROOT / name).read_text(), images.re.M)[1]
+                for name in ('src/Atli.Reports.Server/Dockerfile', 'rust/Dockerfile')}
+        self.assertEqual(len(pins), 1)
 
 
 class CustomUpdates(unittest.TestCase):

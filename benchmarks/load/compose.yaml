@@ -30,18 +30,18 @@ services:
     build:
       context: ../..
       dockerfile: src/Atli.Reports.Server/Dockerfile
-    ports:
+    ports: &atli-ports
       - "127.0.0.1:${ATLI_PORT:-18080}:8080"
     # Chromium's sandbox needs this profile: Docker's default plus user namespaces
     # (deploy/seccomp/README.md). Without it the browser cannot start.
-    security_opt:
+    security_opt: &atli-security
       - seccomp=../../deploy/seccomp/chromium.json
     # Optional, git-ignored: put ReportsEngine__* tuning here instead of editing this file. The
     # results record every ReportsEngine__* variable the container ran with.
-    env_file:
+    env_file: &atli-env-file
       - path: ./atli.env
         required: false
-    environment:
+    environment: &atli-environment
       ASPNETCORE_ENVIRONMENT: Production
       # This loopback-only benchmark uses controlled, self-contained fixtures. Explicitly opt out
       # of caller authentication/quotas so concurrency measures engine capacity, not admission.
@@ -54,6 +54,41 @@ services:
       # benchmark. Examples:
       # ReportsEngine__Browser__CommandTimeout: "00:00:30"
       # ReportsEngine__Browser__ExtraArguments__0: "--disable-pdf-tagging"
+
+  # The variants of rust/EXPERIMENT.md: the atli service with another image, which must exist. atli-b
+  # is the same image under a second name: the difference between the two is the measurement's noise.
+  atli-b: &variant
+    <<: *limits
+    profiles: [atli-b]
+    image: ${ATLI_IMAGE:-atli-reports-server:bench}
+    ports: *atli-ports
+    security_opt: *atli-security
+    env_file: *atli-env-file
+    environment: *atli-environment
+
+  atli-jit:
+    <<: *variant
+    profiles: [atli-jit]
+    image: ${ATLI_JIT_IMAGE:-rustexp-bench:atli-jit}
+
+  rust:
+    <<: *variant
+    profiles: [rust]
+    image: ${RUST_IMAGE:-rustexp-server:rust}
+
+  # The control of comparisons between two settings of the Rust server.
+  rust-b:
+    <<: *variant
+    profiles: [rust-b]
+    image: ${RUST_IMAGE:-rustexp-server:rust}
+
+  rust-pipe:
+    <<: *variant
+    profiles: [rust-pipe]
+    image: ${RUST_IMAGE:-rustexp-server:rust}
+    environment:
+      <<: *atli-environment
+      ReportsEngine__Browser__Transport: Pipe
 
   gotenberg:
     <<: *limits

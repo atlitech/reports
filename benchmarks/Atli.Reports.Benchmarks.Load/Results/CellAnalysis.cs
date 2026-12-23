@@ -97,6 +97,13 @@ internal static class CellAnalysis
         && CpuSeconds(observations.CgroupAtStart, observations.CgroupAtEnd) is { } cpuSeconds
           ? Math.Round(cpuSeconds / succeeded.Count, 3)
           : null,
+      CpuSeconds = CpuSeconds(observations.CgroupAtStart, observations.CgroupAtEnd),
+      ServerCpuSeconds =
+        (
+          observations.CgroupAtEnd.Counters.ServerCpuTicks
+          - observations.CgroupAtStart.Counters.ServerCpuTicks
+        ) / 100d,
+      ServerPeakRssBytes = observations.CgroupAtEnd.Counters.ServerPeakRssKilobytes * 1024,
       CpuPercentPeakSampled = phaseStats.Count > 0 ? phaseStats.Max(s => s.CpuPercent) : null,
       MemoryPeakSampledBytes =
         observations.Stats.Count > 0 ? observations.Stats.Max(s => s.MemoryBytes) : null,

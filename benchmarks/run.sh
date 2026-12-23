@@ -18,7 +18,8 @@ Modes (load comparison; every option below overrides the mode's value):
   --full                  Concurrency 1,4,16,64; 5 s warm-up; 30 s measured. About 25 min.
 
 Selection:
-  --targets LIST          atli,gotenberg (default both)
+  --targets LIST          atli,gotenberg (default both). Also the variants of rust/EXPERIMENT.md,
+                          whose images must exist: atli-b, atli-jit, rust
   --fixtures LIST         invoice,long-table,chart,assets (default all)
   --concurrency LIST      Closed-loop worker counts, e.g. 1,4,16,64
   --warmup SECONDS        Warm-up per cell (at most 4 workers, drained before measuring)
@@ -46,6 +47,8 @@ Output and build:
 Environment:
   ATLI_IMAGE              Atli image tag (default atli-reports-server:bench, built from
                           src/Atli.Reports.Server/Dockerfile)
+  ATLI_JIT_IMAGE          Image of the atli-jit target (default rustexp-bench:atli-jit)
+  RUST_IMAGE              Image of the rust target (default rustexp-server:rust)
   GOTENBERG_IMAGE         Gotenberg image (default: the pinned Chromium image digest)
   GOTENBERG_ARGS          Extra Gotenberg flags, e.g. "--chromium-restart-after=0"
   benchmarks/load/atli.env  Optional ReportsEngine__* settings for the Atli container
@@ -174,7 +177,7 @@ echo "Atli.Reports benchmarks: mode=$mode suite=$suite name=$name"
 echo "Host load average: $(host_load)"
 
 if [ "$suite" != micro ]; then
-  if has_target atli; then
+  if has_target atli || has_target atli-b; then
     if [ "$build" = 1 ]; then
       echo "Building $atli_image from src/Atli.Reports.Server/Dockerfile..."
       compose build atli
@@ -205,6 +208,8 @@ if [ "$suite" != micro ]; then
     --memory "$memory"
     --atli-image "$atli_image"
     --gotenberg-image "$gotenberg_image"
+    --atli-jit-image "${ATLI_JIT_IMAGE:-rustexp-bench:atli-jit}"
+    --rust-image "${RUST_IMAGE:-rustexp-server:rust}"
     --compose-file "$compose_file"
     --project-name "$project_name"
     --out "$out"

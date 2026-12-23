@@ -1,0 +1,30 @@
+[package]
+name = "reports-gateway"
+description = "Gateway mode: relays each conversion to the caller's tenant's own renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+fastrand = "2"
+http.workspace = true
+reports-core.workspace = true
+reports-hosting.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url = "2.5"
+
+[dev-dependencies]
+reports-hosting = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+
+[lints]
+workspace = true

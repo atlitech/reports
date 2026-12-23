@@ -42,13 +42,18 @@ internal sealed class BenchmarkRun(RunOptions options)
 
     var targets = options
       .Targets.Select(t =>
-        BenchmarkTarget.Create(t, t == "atli" ? options.AtliPort : options.GotenbergPort)
+        BenchmarkTarget.Create(t, t == "gotenberg" ? options.GotenbergPort : options.AtliPort)
       )
       .ToList();
     Dictionary<string, string> images = new()
     {
       ["atli"] = options.AtliImage,
       ["gotenberg"] = options.GotenbergImage,
+      ["atli-b"] = options.AtliImage,
+      ["atli-jit"] = options.AtliJitImage,
+      ["rust"] = options.RustImage,
+      ["rust-b"] = options.RustImage,
+      ["rust-pipe"] = options.RustImage,
     };
     images = images
       .Where(i => targets.Any(t => t.Name == i.Key))
@@ -58,6 +63,8 @@ internal sealed class BenchmarkRun(RunOptions options)
     {
       ["ATLI_IMAGE"] = options.AtliImage,
       ["GOTENBERG_IMAGE"] = options.GotenbergImage,
+      ["ATLI_JIT_IMAGE"] = options.AtliJitImage,
+      ["RUST_IMAGE"] = options.RustImage,
       ["BENCH_CPUS"] = options.Cpus,
       ["BENCH_MEMORY"] = options.Memory,
       ["ATLI_PORT"] = options.AtliPort.ToString(Invariant),

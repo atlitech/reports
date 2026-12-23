@@ -1,0 +1,532 @@
+{
+  "openapi": "3.1.2",
+  "info": {
+    "title": "Atli Reports Server",
+    "description": "Converts HTML to PDF in a headless browser. Errors are RFC 9457 problem details with a `kind` member.",
+    "version": "{version}"
+  },
+  "servers": [
+    {
+      "url": "{server}"
+    }
+  ],
+  "paths": {
+    "/tenants/{tenantId}": {
+      "delete": {
+        "tags": [
+          "Tenants"
+        ],
+        "summary": "Deletes a tenant's renderer.",
+        "description": "Deletes the renderer of a tenant under one of the caller's tenant prefixes, with its record and\nmemory snapshot; the tenant's next conversion creates a new one. Succeeds when the tenant has no\nrenderer. Other gateway replicas may still route the tenant's conversions to the deleted\nrenderer for as long as they cache its record, and such a conversion creates a new renderer, so\nstop converting for a tenant before deleting it.",
+        "operationId": "DeleteTenant",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "description": "The tenant: a tenant ID under one of the caller's tenant prefixes.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The tenant has no renderer any more."
+          },
+          "400": {
+            "description": "`InvalidRequest`: the tenant ID is not one.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`Unauthorized`: credentials are missing or invalid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`Forbidden`: the caller lacks the tenants permission, or the tenant is not under one of its\ntenant prefixes. Listed tenants are managed by the operator.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`InvalidRequest`: the operator disabled the tenant's renderer, which stays until the\noperator enables or deletes it.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`Busy`: the caller already has as many deletions in flight as the gateway admits\n(`Retry-After: 1`).\n`BrowserUnavailable`: the provisioning service refused or failed, could not be reached, or\ndid not answer in time, so the renderer may not have been deleted (`Retry-After: 5`).\nRetrying is safe.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/convert": {
+      "post": {
+        "tags": [
+          "Conversion"
+        ],
+        "summary": "Converts HTML to a PDF.",
+        "description": "The PDF streams into the response as the browser produces it. A failure before its first byte\nis problem details with a `kind` member, the name of the error kind; a failure after it\naborts the connection, so the client sees a broken response, never a truncated `200`.",
+        "operationId": "Convert",
+        "parameters": [
+          {
+            "name": "X-Reports-Tenant",
+            "in": "header",
+            "description": "The product tenant to convert for: one the caller lists, or one under one of its tenant prefixes. A caller with one listed tenant and no prefix may omit it.",
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConvertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The PDF, as an attachment named `output.pdf`.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stream"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`InvalidRequest`: the body is not a conversion request, the HTML is blank, or an option is\ninvalid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`Unauthorized`: credentials are missing or invalid.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`Forbidden`: the caller lacks conversion permission.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`InvalidRequest`: the body is larger than the server accepts.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`InvalidRequest`: the body is not sent as `application/json`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`SignalTimeout`: the document never called its signal function.\n    `PolicyDenied`: the document attempted access prohibited by the rendering policy.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`Busy`: this caller has reached its in-flight limit.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying: 1 for per-caller capacity exhaustion.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`RenderFailed`: the browser could not render or print the document, or the server failed\nunexpectedly.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`Busy`: the queue is full, or the wait for a turn timed out (`Retry-After: 1`).\n`BrowserUnavailable`: the browser is restarting or missing, or the server is shutting down\n(`Retry-After: 5`).",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying: 1 for `Busy`, 5 for `BrowserUnavailable`.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`Timeout`: a browser command, the page load, or the conversion as a whole took too long.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ConvertRequest": {
+        "required": [
+          "html"
+        ],
+        "type": "object",
+        "properties": {
+          "html": {
+            "type": "string",
+            "description": "The HTML document. Must not be blank."
+          },
+          "options": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "description": "How to print the document. Omitted, the PDF is a portrait US Letter page with 0.4 inch margins.",
+                "$ref": "#/components/schemas/PdfOptionsRequest"
+              }
+            ]
+          }
+        },
+        "description": "A document to convert to PDF, and how to print it."
+      },
+      "MarginsRequest": {
+        "type": "object",
+        "properties": {
+          "top": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "The top margin. Defaults to 0.4.",
+            "format": "double"
+          },
+          "bottom": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "The bottom margin. Defaults to 0.4.",
+            "format": "double"
+          },
+          "left": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "The left margin. Defaults to 0.4.",
+            "format": "double"
+          },
+          "right": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "The right margin. Defaults to 0.4.",
+            "format": "double"
+          }
+        },
+        "description": "Page margins, in inches."
+      },
+      "PdfOptionsRequest": {
+        "type": "object",
+        "properties": {
+          "orientation": {
+            "enum": [
+              "portrait",
+              "landscape",
+              null
+            ],
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "The page orientation, `portrait` (the default) or `landscape`; case-insensitive."
+          },
+          "paperSize": {
+            "enum": [
+              "letter",
+              "legal",
+              "a4",
+              "a3",
+              null
+            ],
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "The paper size, `letter` (the default), `legal`, `a4`, or `a3`;\ncase-insensitive. For another size, set `paperWidth` and `paperHeight` instead."
+          },
+          "paperWidth": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "A custom paper width, in inches; greater than zero. Set together with `paperHeight`; the\npair overrides `paperSize`.",
+            "format": "double"
+          },
+          "paperHeight": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "A custom paper height, in inches; greater than zero. Set together with `paperWidth`; the\npair overrides `paperSize`.",
+            "format": "double"
+          },
+          "margins": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "description": "The page margins. Each one defaults to 0.4 inches.",
+                "$ref": "#/components/schemas/MarginsRequest"
+              }
+            ]
+          },
+          "printBackground": {
+            "type": [
+              "null",
+              "boolean"
+            ],
+            "description": "Whether to print background colors and images. Defaults to `true`."
+          },
+          "scale": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "The rendering scale, from 0.1 to 2. Defaults to 1.",
+            "format": "double"
+          },
+          "headerTemplate": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "HTML for the header printed on every page, when `displayHeaderFooter` is `true`.\nElements with the classes `date`, `title`, `url`, `pageNumber`, and\n`totalPages` receive the corresponding values."
+          },
+          "footerTemplate": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "HTML for the footer printed on every page, in the same format as `headerTemplate`."
+          },
+          "displayHeaderFooter": {
+            "type": [
+              "null",
+              "boolean"
+            ],
+            "description": "Whether to print `headerTemplate` and `footerTemplate`. Defaults to `false`."
+          },
+          "pageRanges": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "The pages to print, for example `1-5, 8, 11-13`. Omitted prints every page."
+          },
+          "preferCSSPageSize": {
+            "type": [
+              "null",
+              "boolean"
+            ],
+            "description": "Whether a CSS `@page` size declared by the document takes precedence over the paper size.\nDefaults to `false`."
+          },
+          "generateTaggedPdf": {
+            "type": [
+              "null",
+              "boolean"
+            ],
+            "description": "Whether the browser writes a tagged (accessible) PDF. Defaults to true when omitted or null."
+          },
+          "waitForSignal": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "description": "The name of a function the page calls once it has rendered, for example `pdfReady`: the\npage calls `window.pdfReady()`, and the PDF is printed at that moment. Omitted prints once\nthe document has loaded."
+          },
+          "waitTimeoutSeconds": {
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ],
+            "description": "How many seconds to wait for the signal, at most 4294967 (about 49 days). Defaults to 30.\n`-0.001` waits until the request is canceled.",
+            "format": "double"
+          }
+        },
+        "description": "Page and rendering options. Lengths are in inches. Every option may be omitted."
+      },
+      "ProblemDetails": {
+        "required": [
+          "kind"
+        ],
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "title": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "null",
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "detail": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "instance": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "RenderFailed",
+              "InvalidRequest",
+              "BrowserUnavailable",
+              "Busy",
+              "Timeout",
+              "SignalTimeout",
+              "Canceled",
+              "Unauthorized",
+              "Forbidden",
+              "PolicyDenied"
+            ],
+            "type": "string",
+            "description": "The kind of error (a `ConversionErrorKind`), which tells whether retrying can help."
+          }
+        }
+      },
+      "Stream": {
+        "type": "string",
+        "format": "binary"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Conversion"
+    },
+    {
+      "name": "Tenants"
+    }
+  ]
+}

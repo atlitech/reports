@@ -17,7 +17,9 @@
 #   .github/scripts/smoke-test-server-image.sh atli-reports-server
 #
 # Environment: READY_TIMEOUT_SECONDS (default 90) bounds the wait for /health/ready;
-# SECCOMP_PROFILE (default deploy/seccomp/chromium.json in this checkout) is the profile to run with.
+# SECCOMP_PROFILE (default deploy/seccomp/chromium.json in this checkout) is the profile to run with;
+# SERVER_PROCESS (default Atli.Reports.Server) is the server's executable. smoke-test-rust-image.sh
+# runs these checks for the Rust server, and more.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -29,6 +31,7 @@ image="$1"
 ready_timeout_seconds="${READY_TIMEOUT_SECONDS:-90}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 seccomp_profile="${SECCOMP_PROFILE:-$repo/deploy/seccomp/chromium.json}"
+server_process="${SERVER_PROCESS:-Atli.Reports.Server}"
 probe="$repo/.github/scripts/seccomp-probe.pl"
 container="reports-server-smoke-$$-$RANDOM"
 unprofiled_container="$container-default-seccomp"
@@ -186,7 +189,7 @@ while IFS=$'\t' read -r _ name _ pid _ ppid _ ruid euid suid fsuid _; do
     pid1_name="$name"
   fi
   # comm is truncated to 15 characters.
-  if [ "$ppid" = 1 ] && [ "$name" = "Atli.Reports.Se" ]; then
+  if [ "$ppid" = 1 ] && [ "$name" = "${server_process:0:15}" ]; then
     server_found=true
   fi
   for uid in "$ruid" "$euid" "$suid" "$fsuid"; do
@@ -200,7 +203,7 @@ if [ "$pid1_name" != tini ]; then
   fail "PID 1 is '$pid1_name', not tini."
 fi
 if [ "$server_found" != true ]; then
-  fail "No Atli.Reports.Server process is a child of tini."
+  fail "No $server_process process is a child of tini."
 fi
 if [ "$root_found" = true ]; then
   fail "A process in the container runs as root."
