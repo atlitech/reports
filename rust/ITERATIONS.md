@@ -173,3 +173,7 @@ known to cause it.
 
 For the owner to decide: publishing the image, whether `Atli.Reports.Client` should retry `429` too, and whether a server
 that cannot reach the identity provider should answer `503` instead of `401`. The recommendation is yes for all three.
+
+On GitHub (ARM64) against round 5: no difference that users would notice, in either direction. The trace in each audit line
+costs the server four or five allocations and up to 0.9% more instructions for each PDF, out of the 2.5 ms of its own
+that a PDF takes.
