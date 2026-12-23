@@ -222,6 +222,10 @@ impl BrowserInstance {
         }
     }
 
+    pub(crate) fn disconnect(&self) {
+        self.connection.close();
+    }
+
     pub(crate) fn pending_commands(&self) -> usize {
         self.connection.pending()
     }

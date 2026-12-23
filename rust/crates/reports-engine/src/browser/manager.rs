@@ -91,6 +91,8 @@ struct Entry {
     browser: Arc<BrowserInstance>,
     conversions_started: i32,
     in_flight: usize,
+    /// Whether it was dead when a conversion returned it, which may be before `terminated` runs.
+    died_in_use: bool,
 }
 
 type Launch = Shared<BoxFuture<'static, Result<(), EngineError>>>;
@@ -391,6 +393,7 @@ impl BrowserManager {
         let is = |entry: &Entry| entry.browser.generation() == generation;
         if let Some(entry) = state.current.as_mut().filter(|entry| is(entry)) {
             entry.in_flight -= 1;
+            entry.died_in_use |= is_conversions && !entry.browser.is_alive();
             let (browser, is_idle) = (Arc::clone(&entry.browser), entry.in_flight == 0);
             if is_conversions
                 && state.shutdown.is_none()
@@ -562,6 +565,7 @@ impl BrowserManager {
                 browser,
                 conversions_started: 0,
                 in_flight: 0,
+                died_in_use: false,
             });
         }
         self.metrics.browser_launched();
@@ -728,7 +732,8 @@ impl BrowserManager {
             // Otherwise the engine closed it.
             let Some(entry) = entry else { return };
             let lifetime = entry.browser.started().elapsed();
-            if entry.in_flight == 0 && lifetime < LEAST_LIFETIME {
+            let was_in_use = entry.in_flight > 0 || entry.died_in_use;
+            if !was_in_use && lifetime < LEAST_LIFETIME {
                 // It had nothing to do, so no document killed it.
                 let reason = format!(
                     "It exited {:.1}s after it had started.",

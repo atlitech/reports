@@ -759,6 +759,22 @@ async fn a_browser_that_soon_dies_by_itself_is_a_failed_launch() {
 }
 
 #[tokio::test]
+async fn a_conversion_that_ends_before_its_dead_browser_is_noticed_leaves_the_engine_ready() {
+    let (_browser, _script, engine) = quick(|_| {}).await;
+    let (page, lease) = engine.browsers().open_page().await.unwrap();
+    // Nothing else runs until the lease is gone, so the conversion is the first to know.
+    engine.browsers().current().unwrap().disconnect();
+    drop((page, lease));
+    eventually("another browser works", || {
+        assert!(engine.browsers().status().failure.is_none());
+        engine.browsers().launches() == 2 && !engine.browsers().status().retrying
+    })
+    .await;
+    assert!(is_ready(&engine).await);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn documents_that_kill_the_browser_leave_the_engine_ready_if_another_one_works() {
     let (browser, script, engine) = quick(|_| {}).await;
     let kill = async |died: usize| {

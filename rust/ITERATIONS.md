@@ -137,9 +137,18 @@ A second performance study, about scripted documents. Three small changes from i
 | Change | Why |
 | --- | --- |
 | Blink's compositing is off | Nobody sees the frames. A chart costs 14 to 18% less CPU, and WebGL canvases are printed, which were empty |
-| The next page is opened while a scripted one waits for its frames | The wait of about 30 ms is needed, but the processor is idle: 40% more charts per second at 1 CPU |
+| The next page is opened while a scripted one waits for its frames | The wait of about 30 ms is needed, but the processor is idle: 20% more charts per second at 1 CPU, together with the change above |
 | One allocation arena and a smaller log queue | 10 MB less in each idle pod |
 
 What the study tried in vain is worth knowing: minimizing after settling, a faster frame rate, a tiny window, sending the
 enable commands together, answering before disposal, and a warm-up conversion gained nothing or made it worse. Most of what
 is left is Chrome creating a page, the price of isolation.
+
+On GitHub (ARM64) against round 3: 4.4% more PDFs per second over all documents, 3.6% less CPU for each, 7.6% less memory,
+and nothing worse. Charts gained most: 20% more per second and 17% less median latency at 1 CPU. The quick tool had shown 42%
+on a busy Mac, so it says which change is better, not by how much. The server itself allocates 27% more for a chart, which
+costs less than it gains.
+
+Two tests failed there over WebSocket, and showed a race that was there before: when a document killed a browser younger than
+ten seconds, its conversion could end before the engine noticed the death. The engine then took it for a browser that dies by
+itself, and the pod was unready until the next one worked. A conversion that returns a dead browser now says so.
