@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "fake-browser"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "base64 0.23.1",
  "command-fds",
@@ -1442,7 +1442,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "overhead-load"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1737,7 +1737,7 @@ checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "reports-core"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "reports-engine"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "reports-gateway"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1804,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "reports-hosting"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "async-trait",
  "azure_core",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "reports-server"
-version = "0.26.2"
+version = "0.27.0-preview.1"
 dependencies = [
  "aws-lc-rs",
  "axum",

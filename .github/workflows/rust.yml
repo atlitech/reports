@@ -2,7 +2,7 @@ name: Rust server
 
 # What must pass before a change to the Rust server is merged. After the image is built, everything that
 # needs it runs side by side; .github/scripts/smoke-test-rust-image.sh and rust/conformance/README.md say
-# what is checked. Nothing is pushed: rust/deploy/README.md lists what publishing needs.
+# what is checked. Nothing is pushed: release.yml publishes the image.
 #
 # Every night, only the advisories: a dependency can become vulnerable without a change here.
 
@@ -24,8 +24,7 @@ on:
       - ".github/workflows/rust.yml"
       - "src/Atli.Reports.Client/**"
   push:
-    # The second is where the Rust server is developed until it is merged.
-    branches: [ "main", "t3/rust-next" ]
+    branches: [ "main" ]
     paths: *paths
   schedule:
     - cron: "7 5 * * *"

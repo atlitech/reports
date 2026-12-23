@@ -1,6 +1,6 @@
 name: Publish the server image
 
-# Builds ghcr.io/atlitech/reports-server from a commit of this repository and publishes it, for
+# Builds ghcr.io/atlitech/reports-server, the Rust server, from a commit of this repository and publishes it, for
 # release.yml (a new release) and server-image-refresh.yml (the newest release rebuilt with a newer
 # pinned chrome-headless-shell).
 #
@@ -55,7 +55,7 @@ on:
 env:
   IMAGE: ghcr.io/atlitech/reports-server
   IMAGE_TITLE: Atli Reports Server
-  IMAGE_DESCRIPTION: HTML to PDF over HTTP. A NativeAOT server over chrome-headless-shell.
+  IMAGE_DESCRIPTION: HTML to PDF over HTTP. A Rust server over chrome-headless-shell.
   IMAGE_LICENSES: Apache-2.0
 
 jobs:
@@ -100,15 +100,36 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .publish-tools
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            /.github/scripts/
+            /rust/Dockerfile
+          sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      # A refresh builds an older release with the browser that main pins, so the checksums come from there too.
+      - name: Read the browser's checksums
+        id: chrome
+        env:
+          CHROME_VERSION: ${{ inputs.chrome-version }}
+        run: |
+          dockerfile=.publish-tools/rust/Dockerfile
+          pinned="$(.publish-tools/.github/scripts/chrome-headless-shell.sh pinned "$dockerfile")"
+          if [ "$pinned" != "$CHROME_VERSION" ]; then
+            echo "::error::$GITHUB_SHA pins chrome-headless-shell $pinned, so it has no checksums for $CHROME_VERSION."
+            exit 1
+          fi
+          {
+            echo "arguments<<END"
+            grep -E '^ARG CHROME_(VERSION|SHA256_AMD64|SHA256_ARM64)=' "$dockerfile" | sed 's/^ARG //'
+            echo END
+          } >> "$GITHUB_OUTPUT"
 
       - name: Apply approved base-image pins
         id: bases
         env:
           BASE_IMAGES: ${{ inputs.base-images }}
         run: |
-          fingerprint="$(python3 .publish-tools/.github/scripts/image-inputs.py apply src/Atli.Reports.Server/Dockerfile --pins "$BASE_IMAGES")"
+          fingerprint="$(python3 .publish-tools/.github/scripts/image-inputs.py apply rust/Dockerfile --pins "$BASE_IMAGES")"
           echo "sha=$fingerprint" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -130,9 +151,9 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: src/Atli.Reports.Server/Dockerfile
+          file: rust/Dockerfile
           platforms: linux/${{ matrix.arch }}
-          build-args: CHROME_VERSION=${{ inputs.chrome-version }}
+          build-args: ${{ steps.chrome.outputs.arguments }}
           labels: |
             org.opencontainers.image.title=${{ env.IMAGE_TITLE }}
             org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
@@ -170,9 +191,9 @@ jobs:
       - name: Smoke test the pushed image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: .github/scripts/smoke-test-server-image.sh "$IMAGE@$DIGEST"
+        run: .github/scripts/smoke-test-rust-image.sh "$IMAGE@$DIGEST"
 
-      - name: Verify JWT authentication in the NativeAOT image
+      - name: Verify JWT authentication
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: python3 .github/scripts/smoke-test-server-jwt.py "$IMAGE@$DIGEST"

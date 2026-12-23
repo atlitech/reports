@@ -128,22 +128,16 @@ pods, and days of running.
 
 ## Publishing
 
-Not enabled: `release.yml` publishes the .NET image only. To publish this one beside it, with the same guarantees:
+A GitHub release publishes this server as `ghcr.io/atlitech/reports-server`, for AMD64 and ARM64, with an SBOM, provenance,
+and an attestation. **Up to 0.26.2 that image is the .NET server; from 0.27.0 on it is this one.** To go back, set the tag to
+`0.26.2`.
 
-1. **`server-image-publish.yml`** takes the Dockerfile, the image name (such as
-   `ghcr.io/atlitech/reports-server-rust`), its title and description, and the smoke test
-   (`smoke-test-rust-image.sh`) as inputs, with today's values as defaults. The rest fits: `image-inputs.py` and
-   `server-image.sh` work with any Dockerfile and image.
-2. **`release.yml`** calls it a second time, with the permissions the first call has (`packages`, `id-token`,
-   `attestations`, and `artifact-metadata: write`) in the `release` environment, and `publish` waits for both. The
-   attestation, SBOM, and provenance come with the called workflow. The SBOM will probably miss the Rust crates, because
-   the binary is stripped: `cargo auditable` would keep their list in it.
-3. **`server-image-refresh.yml`** rebuilds a release with a newer Chrome by passing `CHROME_VERSION`. This image also
-   needs `CHROME_SHA256_AMD64` and `CHROME_SHA256_ARM64` from `main`'s Dockerfile, or its build fails. It must also run
-   when `rust/Dockerfile` changes.
-4. **The version** in `rust/Cargo.toml` has to be the release's; check it as `pack` does for the packages.
-5. **The package** on ghcr.io is private after its first push, until its settings change.
+1. Set the version in `Directory.Build.props` and in `rust/Cargo.toml`, and run `cargo check` for the lock file.
+   `release.yml` refuses a tag that is not both.
+2. Publish a GitHub release with that tag. One with a suffix, such as `0.27.0-preview.1`, moves neither `latest` nor
+   `0.27`, so nobody gets it without asking for it. The NuGet packages of the same version are published with it.
+3. When `main` pins a newer Chrome or base image, `server-image-refresh.yml` rebuilds the newest release with it. It
+   leaves releases of the .NET server as they are, so **0.26.2 gets no newer Chrome any more**.
 
-`compression=zstd` in the build's outputs is worth adding then: 170 MB instead of 184. Chrome's layer, 111 MB, has the
-same digest in every build of one Chrome version, so a node that has the last release downloads about 32 MB for the
-next one, unless Chrome or the base image changed.
+The SBOM will probably miss the Rust crates, because the binary is stripped: `cargo auditable` would keep their list in it.
+`rust.yml` checks them for known vulnerabilities every night.

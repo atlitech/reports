@@ -11,7 +11,7 @@ name: Rust performance
 
 on:
   push:
-    branches: [ "t3/rust-next" ]
+    branches: [ "main" ]
     paths: &paths
       - "rust/**"
       - "!rust/**.md"

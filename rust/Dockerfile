@@ -35,11 +35,13 @@ COPY --from=manifests /src ./
 RUN if [ "$ALLOCATOR" = jemalloc ]; then apt-get update && apt-get install -y --no-install-recommends make; fi
 RUN cargo build --release --locked -p reports-server --no-default-features --features "$ALLOCATOR"
 COPY rust/crates/ crates/
+# The link is for provisioning services up to 0.26.2, which start the image by the .NET server's name.
 # Cargo compares modification times, and the checkout's can be older than the stand-ins'.
 RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --locked -p reports-server --no-default-features --features "$ALLOCATOR" \
     && mkdir /app \
     && cp target/release/reports-server crates/reports-server/appsettings.json /app/ \
+    && ln -s reports-server /app/Atli.Reports.Server \
     && chmod -R u=rwX,go=rX /app
 
 # Stage 2: Chromium's dedicated headless build. Compared with the full browser it starts faster, prints

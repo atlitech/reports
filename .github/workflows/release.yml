@@ -1,11 +1,11 @@
 name: Release
 
-# Publishes a GitHub release: the server container image to ghcr.io/atlitech/reports-server, then the
+# Publishes a GitHub release: the server container image (rust/) to ghcr.io/atlitech/reports-server, then the
 # packable projects to nuget.org. Packages are pushed only after the image is published, so a release
 # never ships packages that point at a missing image.
 #
 # Jobs: pack (packs and verifies the packages, which proves the release tag is the version in
-# Directory.Build.props) -> image-metadata (image tags, and the Chrome version the release's
+# Directory.Build.props and rust/Cargo.toml) -> image-metadata (image tags, and the Chrome version the release's
 # Dockerfile pins) -> image (server-image-publish.yml: one native build per architecture, pushed by
 # digest and smoke-tested, then the multi-arch index, its tags and the provenance attestation) ->
 # publish (nuget.org), gated by the cross-platform Tailwind consumer smoke test of the pack artifacts.
@@ -78,6 +78,17 @@ jobs:
             echo "$name"
           done
 
+      # The server says its version in its log and its metrics.
+      - name: Verify the server's version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' rust/Cargo.toml)"
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::The server is version '$version', not $TAG. Set version in rust/Cargo.toml to $TAG first."
+            exit 1
+          fi
+
       - name: Upload packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -92,7 +103,7 @@ jobs:
       release-smoke: true
 
   # Runs after pack, so the image is only built for a tag that pack verified against the version in
-  # Directory.Build.props (which the server binary carries too).
+  # Directory.Build.props and rust/Cargo.toml.
   image-metadata:
     needs: pack
     runs-on: ubuntu-latest
@@ -126,7 +137,7 @@ jobs:
       - name: Read the pinned chrome-headless-shell version
         id: chrome
         run: |
-          version="$(.github/scripts/chrome-headless-shell.sh pinned)"
+          version="$(.github/scripts/chrome-headless-shell.sh pinned rust/Dockerfile)"
           echo "chrome-headless-shell: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
