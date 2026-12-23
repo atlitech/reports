@@ -1,5 +1,5 @@
 # The measuring tools of rust/bench, for Linux: the DevTools stub and recorder, and overhead-load.
-# The build context is rust/; `rust/bench/run.py images` builds it as rustexp-bench:tools, and compare.py as rustexp-compare:tools.
+# The build context is rust/; versions.ts builds it as rustexp-compare:tools.
 # The server's own toolchain image, so that a machine needs only one.
 FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 # The image has this toolchain; without this rustup would fetch the components rust-toolchain.toml adds.

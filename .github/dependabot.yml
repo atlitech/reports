@@ -55,6 +55,12 @@ updates:
       crates:
         update-types: [ "minor", "patch" ]
 
+  # The scripts of bench and conformance: only what checks their types.
+  - package-ecosystem: bun
+    directory: /rust
+    schedule:
+      interval: weekly
+
   - package-ecosystem: rust-toolchain
     directory: /rust
     schedule:

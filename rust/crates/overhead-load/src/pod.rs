@@ -5,7 +5,7 @@
 //! its PID namespace then; with `--pid host` it is found as the process in the same network.
 
 use crate::load::{self, Phase, Plan};
-use crate::processes::{self, Stat};
+use crate::processes;
 use crate::{Failure, unix_seconds, wait_for};
 use serde_json::{Value, json};
 use std::fs;
@@ -35,13 +35,13 @@ pub(crate) fn live(plan: Plan, warmup: Duration, duration: Duration) -> Result<V
 
     let pod = Pod::find(&[])?;
     let memory = MemorySampler::start(pod.cgroup.clone());
-    let own = Stat::read("self")?;
+    let own = processes::own_cpu()?;
     let (busy, nice) = (processes::machine_busy()?, processes::machine_nice()?);
     let before = pod.read()?;
     let measured: Phase = load::run_with(&plan, concurrency, duration);
     let after = pod.read()?;
     let machine = (processes::machine_busy()? - busy) - (processes::machine_nice()? - nice);
-    let generator = Stat::read("self")?.cpu() - own.cpu();
+    let generator = processes::own_cpu()? - own;
     let memory_peak = memory.stop();
 
     Ok(json!({

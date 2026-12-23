@@ -48,15 +48,15 @@ cannot work stops the start and is named with its value and what is allowed.
 
 | What | Command | Needs |
 | --- | --- | --- |
-| Format, lint, and all tests | `rust/check.sh`, or for one crate `rust/check.sh -p reports-server` | Rust and Python 3.11; tests with a browser pass without one and say so |
+| Format, lint, and all tests | `rust/check.sh`, or for one crate `rust/check.sh -p reports-server`; with `--quick` first, without the tests that start Chrome | Rust and [Bun](https://bun.sh) 1.5.0; tests with a browser pass without one and say so |
 | What clients see, against an image | `python3 rust/conformance/run.py --server rust --image reports-server-rust` | Docker |
 | The .NET client, against an image | `rust/conformance-dotnet-client/run.sh reports-server-rust` | Docker and the .NET SDK |
 | The image itself | `.github/scripts/smoke-test-rust-image.sh reports-server-rust` | Docker |
 
 ## Measure
 
-`python3 rust/bench/compare.py` says whether a change makes the server better or worse than the last round: first what
-users notice, which decides, then where it comes from. [bench/README.md](bench/README.md) has the rest, profiles included.
+`bun rust/bench/quick.ts` gives a first answer in a minute for each document: is the working tree better or worse than the last
+round? `bun rust/bench/compare.ts` has the last word: first what users notice, which decides, then where it comes from. [bench/README.md](bench/README.md) has the rest, profiles included.
 
 ## Deploy
 

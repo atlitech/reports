@@ -35,8 +35,8 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 prefix=rustexp-profile-$$
 
-settings=$(python3 profile_tables.py prepare "$revision" "$document" "$([ "$mode" = devtools ] && echo plain || echo symbols)")
-# IMAGE, BUILDER, SOURCE (a temporary tree or the checkout), BODY, PDF, REQUESTS, IMAGES, SECCOMP
+settings=$(bun profile_tables.ts prepare "$revision" "$document" "$([ "$mode" = devtools ] && echo plain || echo symbols)")
+# IMAGE, BUILDER, BODY, PDF, REQUESTS, IMAGES, SECCOMP
 eval "$settings"
 
 cleanup() {
@@ -83,14 +83,14 @@ case $mode in
       bash -c '/counts.sh /out/reports-server "/bodies/$1" "$2" "$3" && for length in few many; do
         callgrind_annotate --threshold=100 "/out/callgrind-$length.out" >"/out/instructions-$length.txt"; done' \
       - "$(basename "$BODY")" "$PDF" "$REQUESTS" >"$out/counts.json"
-    python3 profile_tables.py instructions "$out"/instructions-{few,many}.txt "$REQUESTS" | tee "$out/instructions.txt"
+    bun profile_tables.ts instructions "$out"/instructions-{few,many}.txt "$REQUESTS" | tee "$out/instructions.txt"
     ;;
   allocations)
     symbols
     docker run --rm --network none --volume "$out:/out" --volume "$(dirname "$BODY"):/bodies:ro" \
       --env FAKE_IMAGES="$IMAGES" --env COUNT=allocations --env OUT=/out rustexp-compare:profile \
       /counts.sh /out/reports-server "/bodies/$(basename "$BODY")" "$PDF" "$REQUESTS" >"$out/counts.json"
-    python3 profile_tables.py allocations "$out"/dhat-{few,many}.json "$REQUESTS" | tee "$out/allocations.txt"
+    bun profile_tables.ts allocations "$out"/dhat-{few,many}.json "$REQUESTS" | tee "$out/allocations.txt"
     ;;
   devtools)
     chmod a+rwx "$out"
@@ -101,7 +101,7 @@ case $mode in
       --env ReportsEngine__Browser__ExecutablePath=/bench/devtools-recorder \
       --env "${browser}RECORDER_BROWSER=$path" --env "${browser}RECORDER_LOG=/out/devtools.log"
     load --concurrency 1 --duration "$seconds"
-    python3 profile_tables.py devtools "$out/devtools.log" | tee "$out/devtools.txt"
+    bun profile_tables.ts devtools "$out/devtools.log" | tee "$out/devtools.txt"
     ;;
 esac
 echo "Full output: $out" >&2

@@ -1,7 +1,7 @@
 name: Rust performance
 
 # Says whether a change makes the Rust server better or worse than the previous round (the newest rust-round-* tag it
-# contains), with rust/bench/compare.py. What users notice decides: CPU per PDF, PDFs per second, latency, container
+# contains), with rust/bench/compare.ts. What users notice decides: CPU per PDF, PDFs per second, latency, container
 # memory, and start. One of these that is worse by more than rust/bench/budget.toml allows fails the check, and the
 # summary of the run leads with them; the server's own numbers only warn. Both versions are measured in turns on one
 # machine, and each scenario has a machine of its own, so nothing is compared across machines.
@@ -67,8 +67,15 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
-      - name: Test the arithmetic
-        run: python3 -m unittest discover -s rust/bench
+      - &bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: rust/package.json
+      - name: Check the types and test the arithmetic
+        working-directory: rust
+        run: |
+          bun install --frozen-lockfile
+          bun run check
       - name: Choose what to compare
         id: plan
         env:
@@ -84,14 +91,14 @@ jobs:
           elif [ -n "$BASE" ]; then
             base="$(commit "$BASE")"
           else
-            base="$(python3 rust/bench/compare.py --candidate "$candidate" --print-base)"
+            base="$(bun rust/bench/compare.ts --candidate "$candidate" --print-base)"
           fi
           arm='{"arch":"arm64","runner":"ubuntu-24.04-arm"}'
           amd='{"arch":"amd64","runner":"ubuntu-latest"}'
           {
             echo "base=$base"
             echo "candidate=$candidate"
-            echo "cells=$(python3 rust/bench/compare.py --set "$SET" --print-cells)"
+            echo "cells=$(bun rust/bench/compare.ts --set "$SET" --print-cells)"
             if [ "$SET" = full ]; then echo "machines=[$arm,$amd]"; else echo "machines=[$arm]"; fi
             echo "full=$([ "$SET" = full ] && echo true || echo false)"
           } | tee -a "$GITHUB_OUTPUT"
@@ -166,9 +173,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *bun
       - name: Build
         run: |
-          python3 rust/bench/compare.py --build-tools
+          bun rust/bench/compare.ts --build-tools
           docker save rustexp-compare:tools rustexp-compare:counts | zstd -T0 -3 -o tools.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -189,6 +197,7 @@ jobs:
         cell: ${{ fromJSON(needs.plan.outputs.cells) }}
     steps:
       - *checkout
+      - *bun
       # Ubuntu's AppArmor keeps Chromium from creating its sandbox.
       - &sandbox
         name: Allow unprivileged user namespaces
@@ -209,7 +218,7 @@ jobs:
           CELL: ${{ matrix.cell }}
           BLOCKS: ${{ inputs.blocks || '10' }}
         run: |
-          python3 rust/bench/compare.py --base rustexp-compare:base --candidate rustexp-compare:candidate --no-build \
+          bun rust/bench/compare.ts --base rustexp-compare:base --candidate rustexp-compare:candidate --no-build \
             --only load --cells "$CELL" --blocks "$BLOCKS" --name ci --no-summary
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -229,6 +238,7 @@ jobs:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
     steps:
       - *checkout
+      - *bun
       - *sandbox
       - *download
       - *load
@@ -237,13 +247,11 @@ jobs:
         env:
           PARTS: ${{ needs.plan.outputs.base == 'dotnet' && 'size' || 'counts,size' }}
         run: |
-          python3 rust/bench/compare.py --base rustexp-compare:base --candidate rustexp-compare:candidate --no-build \
+          bun rust/bench/compare.ts --base rustexp-compare:base --candidate rustexp-compare:candidate --no-build \
             --only "$PARTS" --name ci --no-summary
       # Counts are only worth something while the stub answers what Chrome does.
       - name: Compare the DevTools stub with Chrome
-        run: |
-          docker tag rustexp-compare:tools rustexp-bench:tools
-          python3 rust/bench/run.py trace --variants rust --image rust=rustexp-compare:candidate
+        run: bun rust/bench/trace.ts --image rustexp-compare:candidate --no-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -264,11 +272,12 @@ jobs:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
     steps:
       - *checkout
+      - *bun
       - *sandbox
       - *download
       - *load
       - name: Self-test
-        run: python3 rust/bench/selftest.py --image rustexp-compare:candidate --no-build
+        run: bun rust/bench/selftest.ts --image rustexp-compare:candidate --no-build
 
   verdict:
     name: Verdict (${{ matrix.machine.arch }})
@@ -283,6 +292,7 @@ jobs:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
     steps:
       - *history
+      - *bun
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rust-performance-results-${{ matrix.machine.arch }}-*
@@ -291,7 +301,7 @@ jobs:
       - name: Better or worse
         run: |
           code=0
-          python3 rust/bench/compare.py --show ci --record || code=$?
+          bun rust/bench/compare.ts --show ci --record || code=$?
           cat rust/bench/work/compare/ci/summary.md >>"$GITHUB_STEP_SUMMARY"
           exit "$code"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

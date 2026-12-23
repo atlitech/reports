@@ -3,6 +3,10 @@
 Written on 2026-12-22, before any Rust number existed. Results are in
 [benchmarks/results](../benchmarks/results/2026-12-22-rust-vs-dotnet.md); changes to this protocol after the first measurement are listed under [Amendments](#amendments).
 
+The experiments are finished. To repeat them, check out the tag `rust-round-3`: it has their runner, `rust/bench/run.py`, and
+their workflow, `rust-benchmark.yml`, which later versions do not. [bench/README.md](bench/README.md) says how the server is
+measured now, against .NET too.
+
 ## Question
 
 What does a Rust implementation of the Reports server change, compared with the .NET 11 one, in
@@ -133,7 +137,7 @@ after launching Chrome, and that the Rust server's bare start was faster.
 14. **Wording.** A failed test reads "not distinguished", which is not proof of equality. Suites A and B make
     about 250 comparisons, so one or two false differences are to be expected.
 15. **A second set of measurements** runs on GitHub's Linux runners, x86-64 and ARM64
-    ([workflow](../.github/workflows/rust-benchmark.yml)). A cell is measured on one runner with all variants
+    (`rust-benchmark.yml`, in the tag `rust-round-3`). A cell is measured on one runner with all variants
     interleaved, and runners are never compared with each other. With four CPUs, suite B gives the server
     two, and the stub and the generator one each. The .NET image is built with the audit off, as in suite D.
 

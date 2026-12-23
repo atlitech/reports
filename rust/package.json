@@ -1,0 +1,13 @@
+{
+  "name": "reports-rust-scripts",
+  "description": "The scripts that measure the server (bench) and test its behaviour (conformance). Bun runs them as they are.",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "engines": { "bun": "1.5.0" },
+  "scripts": { "check": "tsc --noEmit && bun test bench" },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "typescript": "7.1.2"
+  }
+}

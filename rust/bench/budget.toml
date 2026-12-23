@@ -1,7 +1,7 @@
 # How much worse a change may make a number, as a fraction of the version it is compared with. A number is over its
 # allowance only when its whole confidence interval is, for all scenarios together or for one of them.
 
-# What users notice. compare.py fails when one of these is over.
+# What users notice. compare.ts fails when one of these is over.
 [allowed]
 cpu_ms = 0.02
 pdfs_s = 0.02
@@ -11,7 +11,7 @@ container_mb = 0.03
 ready_ms = 0.05
 first_ms = 0.05
 
-# Where a change of those comes from, or could. compare.py only warns when one of these is over.
+# Where a change of those comes from, or could. compare.ts only warns when one of these is over.
 [explains]
 server_cpu_ms = 0.05
 server_mb = 0.05

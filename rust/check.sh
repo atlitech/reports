@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Everything that must pass before a commit and does not need Docker. Prints only what failed.
-#   ./check.sh [cargo package options, for example -p reports-engine]
+# Everything that must pass before a commit and does not need Docker. Prints only what failed. Needs Rust and Bun.
+#   ./check.sh [--quick] [cargo package options, for example -p reports-engine]
+# --quick leaves out the tests that start a real Chrome, most of the time it takes. Not enough for a commit.
 # Set REPORTS_TEST_PIPE=1 to run the engine's Chrome tests over the debugging pipe as well.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+tests=()
+if [ "${1:-}" = --quick ]; then
+  tests=(-- --skip chrome::)
+  shift
+fi
 scope=("$@")
 [ ${#scope[@]} -gt 0 ] || scope=(--workspace)
 logs=$(mktemp -d)
@@ -25,9 +31,12 @@ step() {
 
 step format cargo fmt --check
 step lint cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
-step test cargo test "${scope[@]}" --locked --no-fail-fast
+step test cargo test "${scope[@]}" --locked --no-fail-fast ${tests[@]+"${tests[@]}"}
 if [ -n "${REPORTS_TEST_PIPE:-}" ]; then
   step chrome-pipe cargo test -p reports-engine --locked chrome
 fi
-step bench python3 -m unittest discover -s bench -p 'test_*.py'
+# The scripts: bench/ and the types of conformance/, whose tests need an image.
+step packages bun install --frozen-lockfile
+step types bun run tsc --noEmit
+step bench bun test bench
 exit $failed

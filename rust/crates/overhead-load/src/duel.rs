@@ -19,10 +19,10 @@ const REST_LIMIT: Duration = Duration::from_secs(2);
 pub(crate) struct Turns {
     pub warmup: Duration,
     pub turn: Duration,
-    pub total: Duration,
+    pub blocks: u32,
 }
 
-/// Runs the turns A B B A until `total` is over. `started` is called before each server is awaited, so that
+/// Runs the turns A B B A `blocks` times. `started` is called before each server is awaited, so that
 /// they start one after the other and each is known by being new.
 pub(crate) fn fight(
     plans: [Plan; 2],
@@ -46,9 +46,8 @@ pub(crate) fn fight(
     for (_, pod) in &pods {
         rest(pod)?;
     }
-    let begun = Instant::now();
     let mut done = Vec::new();
-    while begun.elapsed() < turns.total {
+    for _ in 0..turns.blocks {
         for side in [0, 1, 1, 0] {
             let (plan, pod) = &pods[side];
             let before = pod.read()?;
