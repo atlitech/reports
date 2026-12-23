@@ -108,9 +108,11 @@ pub fn schedule(mut s: Server) needs { std.sys.Clock } {
     // One page more than anybody waits for: the next document finds it ready.
     let opening: u64 = 0
     for page in s.pages { if !page.closing && !is_taken(s.jobs, page.id) { opening += 1 } }
-    // But not while a document renders that keeps the processor busy: it would only get in the way.
-    let is_rendering = s.jobs.any { job => job.page != 0 && job.document.life != .Scripts }
-    let wanted = if s.stopping || is_rendering { without } else { without + 1 }
+    // But not while a document renders that keeps the processor busy, or is about to: it would only get in the way. And not
+    // while Chrome still closes the last one, because every page has a process of its own, and the pod the memory of both.
+    let is_rendering = s.jobs.any { job => job.step != .Queued && job.document.life != .Scripts }
+    let is_closing = s.pages.any { page => page.closing }
+    let wanted = if s.stopping || is_rendering || is_closing { without } else { without + 1 }
     while opening < wanted {
         open_page(mut s)
         opening += 1

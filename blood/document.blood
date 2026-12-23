@@ -24,8 +24,10 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, Fault, std.json.Ba
     // Some programs put a mark before UTF-8.
     let text = if std.bytes.starts_with(body, b"\xef\xbb\xbf") { body[3..] } else { body }
     let request = std.json.Cursor.new(text)
-    if request.kind()? is .Null { if is_only_null(text) { fail not_a_request(0) } }
-    if find_fault(text) is .Some(path) { fail Fault { path } }
+    if find_fault(text) is .Some(path) {
+        if is_only_null(text) { fail not_a_request(0) }
+        fail Fault { path }
+    }
     let html_key = spelling(request, "html")?
     let html = request.opt_str(html_key)? ?? ""
     if is_blank(html) { fail Invalid { detail: "HTML content is required." } }
