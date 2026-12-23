@@ -55,3 +55,21 @@ browser down), a self-test document for readiness (hang detection covers it with
 documents, and an intake trait or registry. The pipe becomes the default only once oversized messages are bounded and
 its cost for large PDFs is measured again.
 
+Results are added when both servers have been measured on GitHub's runners.
+
+### Round 2 (2026-12-23)
+
+Testing round 1 found an old bug that matters more than speed. **The page is printed before it has finished.**
+`document.readyState` is `complete` as soon as `Page.setDocumentContent` returns, so the engine never waited for the load
+event. An image slower than about two seconds is missing from a `200`, and content that an animation or a transition
+brings in is missing almost always: 0 to 1 of 40 prints showed text that a 1 ms animation makes visible, with Rust and
+with .NET.
+
+| Decision | Why |
+| --- | --- |
+| Wait for the real load, then settle animations that end | A PDF that lacks content is wrong, whatever it cost |
+| One pass over the document to decide whether it is static | The check took 40% of the server's instructions for the longest document |
+| The pipe becomes the default | An oversized message fails one document there and everybody's over a WebSocket; no port is open |
+| A PDF too large for `/tmp` is the document's fault | It was a 503, which clients retry on another pod |
+| Round 1 is reviewed by people who did not write it | It changed 5,500 lines in one night |
+
