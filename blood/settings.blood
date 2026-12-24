@@ -19,6 +19,12 @@ pub struct Settings {
     idle_time: u64
     /// How long conversions may go on once the server has been told to stop.
     drain_time: u64
+    /// How long the server goes on as before, but unready, once it has been told to stop.
+    drain_delay: u64
+    /// How old a connection may get, how long it may be idle, and how long the head of a request may take.
+    connection_age: u64
+    connection_idle: u64
+    head_time: u64
     /// Bytes in one body, whoever sends it.
     max_body: u64
     /// The longest a document may wait for its signal, or 0.
@@ -30,21 +36,49 @@ pub struct Settings {
     metrics_port: u16
 }
 
-/// A setting that cannot work.
-pub struct BadSetting { name: str, value: str }
+/// A setting that cannot work. `why` says it in full, where the name and the value are not enough.
+pub struct BadSetting { name: str, value: str, why: str = "" }
+
+pub fn BadSetting.text(bad: BadSetting) -> str {
+    if bad.why.is_empty() { "The setting ${bad.name.replace("__", ":")} does not work: '${bad.value}'." } else { bad.why.clone() }
+}
+
+/// A setting that breaks a rule.
+pub fn against(rule: str) -> BadSetting { BadSetting { name: "", value: "", why: rule.clone() } }
+
+const DAY: u64 = 86_400_000_000_000
+/// As good as for ever, and still far from the end of the clock.
+const YEAR: u64 = 365 * DAY
 
 pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { BadSetting } {
+    let mode = text_setting("ReportsServer__Mode", "Integrated")
+    if mode == "Gateway" { fail against("This server has no Gateway mode.") }
+    if mode != "Integrated" { fail against("ReportsServer:Mode must be Integrated (the default) or Gateway.") }
     let callers = read_callers()?
     let exporter = text_setting("OTEL_METRICS_EXPORTER", "")
     if !exporter.is_empty() && exporter != "prometheus" { fail BadSetting { name: "OTEL_METRICS_EXPORTER (only prometheus works here)", value: exporter } }
     let metrics_port = if exporter.is_empty() { 0 } else { number_setting("OTEL_EXPORTER_PROMETHEUS_PORT", 9464)? }
     if metrics_port > 65535 { fail BadSetting { name: "OTEL_EXPORTER_PROMETHEUS_PORT", value: "$metrics_port" } }
     let network = text_setting("ReportsEngine__Network__Mode", "Disabled")
-    if network != "Disabled" && network != "Unrestricted" { fail BadSetting { name: "ReportsEngine__Network__Mode", value: network } }
+    check_network(network)?
     let port = number_setting("ASPNETCORE_HTTP_PORTS", 8080)?
     if port > 65535 { fail BadSetting { name: "ASPNETCORE_HTTP_PORTS", value: "$port" } }
     let conversions = number_setting("ReportsEngine__Concurrency__MaxConcurrentConversions", processors())?
-    if conversions == 0 { fail BadSetting { name: "ReportsEngine__Concurrency__MaxConcurrentConversions", value: "0" } }
+    if conversions == 0 { fail against("Concurrency:MaxConcurrentConversions must be at least 1.") }
+    let command_timeout = time_setting("ReportsEngine__Browser__CommandTimeout", 30_000)?
+    if command_timeout == 0 { fail against("Browser:CommandTimeout must be greater than zero.") }
+    let shutdown = time_setting("HostOptions__ShutdownTimeout", 80_000)?
+    if shutdown == 0 || shutdown > DAY { fail against("HostOptions:ShutdownTimeout must be positive and at most one day.") }
+    let drain_delay = time_setting("HostOptions__DrainDelay", 0)?
+    if drain_delay > DAY { fail against("HostOptions:DrainDelay must be between zero and one day.") }
+    let memory: Option<u64> = .None
+    let given = text_setting("ReportsEngine__Browser__MaxProcessMemory", "")
+    if !given.is_empty() {
+        let bytes = std.num.parse_u64(given) ?? 1
+        if bytes > 0 && bytes < 268_435_456 { fail against("Browser:MaxProcessMemory is in bytes and must be 0 (unlimited) or at least 268435456 (256 MiB).") }
+        memory = .Some(bytes)
+    }
+    let conversion_timeout = endless_setting("ReportsEngine__ConversionTimeout", 60_000)?
     Settings {
         chrome: text_setting("ReportsEngine__Browser__ExecutablePath", "/opt/chrome-headless-shell/chrome-headless-shell")
         port: port.to_u16()
@@ -52,18 +86,22 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Bad
         max_conversions: conversions
         max_queue: number_setting("ReportsEngine__Concurrency__MaxQueueLength", 100)?
         queue_timeout: time_setting("ReportsEngine__Concurrency__QueueTimeout", 30_000)?
-        conversion_timeout: time_setting("ReportsEngine__ConversionTimeout", 60_000)?
-        command_timeout: time_setting("ReportsEngine__Browser__CommandTimeout", 30_000)?
+        conversion_timeout: if conversion_timeout == 0 { YEAR } else { conversion_timeout }
+        command_timeout
         warm_up: !text_setting("ReportsEngine__Browser__WarmUpOnStartup", "true").eq_ignore_ascii_case("false")
         most_conversions: number_setting("ReportsEngine__Browser__MaxConversionsPerProcess", 1000)?
         longest_life: endless_setting("ReportsEngine__Browser__MaxProcessLifetime", 3_600_000)?
         idle_time: endless_setting("ReportsEngine__Browser__IdleTimeout", 0)?
-        drain_time: std.num.min(time_setting("ReportsEngine__Browser__ShutdownTimeout", 70_000)?, time_setting("HostOptions__ShutdownTimeout", 80_000)?)
+        drain_time: std.num.min(time_setting("ReportsEngine__Browser__ShutdownTimeout", 70_000)?, shutdown)
+        drain_delay
+        connection_age: connection_setting("MaxConnectionAge", 30_000)?
+        connection_idle: connection_setting("KeepAliveTimeout", 130_000)?
+        head_time: connection_setting("RequestHeadersTimeout", 30_000)?
         max_body: number_setting("Kestrel__Limits__MaxRequestBodySize", 30_000_000)?
-        max_signal_wait: time_setting("ReportsEngine__MaxSignalWait", 0)?
+        max_signal_wait: endless_setting("ReportsEngine__MaxSignalWait", 0)?
         offline: network == "Disabled"
         callers: move callers
-        memory: memory_limits(container_memory(), conversions)
+        memory: memory_limits(container_memory(), conversions, memory)
         metrics_port: metrics_port.to_u16()
     }
 }
@@ -100,16 +138,65 @@ pub fn time_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fa
 
 /// The same, with .NET's way to say for ever, which is 0 here.
 priv fn endless_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
-    if text_setting(name, "") == "-00:00:00.001" { 0 } else { time_setting(name, fallback_ms)? }
+    let value = text_setting(name, "")
+    if value == FOR_EVER { return 0 }
+    let time = time_setting(name, fallback_ms)?
+    if time == 0 && !value.is_empty() {
+        fail against("${name.replace("ReportsEngine__", "").replace("__", ":")} must be greater than zero, or infinite ($FOR_EVER).")
+    }
+    time
 }
 
-/// .NET's `c` format without days, in nanoseconds: `00:00:10` or `00:00:00.250`.
+const FOR_EVER: str = "-00:00:00.001"
+
+priv fn connection_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.Env } fails { BadSetting } {
+    let value = text_setting("Kestrel__Limits__$name", "")
+    if value == FOR_EVER { return YEAR }
+    let time = if value.is_empty() { fallback_ms * 1_000_000 } else { parse_time(value) ?? 0 }
+    if time == 0 || time > DAY { fail against("Kestrel:Limits:$name must be more than zero and at most one day, or $FOR_EVER for no limit.") }
+    time
+}
+
+priv fn check_network(mode: str) needs { std.sys.Env } fails { BadSetting } {
+    if mode != "Disabled" && mode != "Unrestricted" && mode != "AllowList" { fail BadSetting { name: "ReportsEngine__Network__Mode", value: mode.clone() } }
+    for (name, usual) in [("MaxRequests", 100u64), ("MaxResponseBytes", 10_485_760u64), ("MaxTotalResponseBytes", 52_428_800u64)] {
+        if number_setting("ReportsEngine__Network__$name", usual)? == 0 { fail against("Network request and response byte limits must be positive.") }
+    }
+    let count: u64 = 0
+    loop {
+        let origin = text_setting("ReportsEngine__Network__AllowedOrigins__$count", "")
+        if origin.is_empty() { break }
+        if !is_origin(origin) { fail against("Network:AllowedOrigins must contain exact HTTP(S) origins without paths, credentials, queries, or wildcards.") }
+        count += 1
+    }
+    if mode != "AllowList" { return }
+    if count == 0 { fail against("Network:AllowedOrigins must not be empty in AllowList mode.") }
+    fail against("This server has no AllowList mode.")
+}
+
+/// Whether `text` is a scheme and a host, with a port at most.
+pub fn is_origin(text: str) -> bool {
+    let host = if text.starts_with("https://") { text[8..].clone() } else if text.starts_with("http://") { text[7..].clone() } else { return false }
+    let bytes: [u8] = host
+    for c in bytes { if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == ':' || c == '[' || c == ']') { return false } }
+    !host.is_empty()
+}
+
+test "an origin is a scheme and a host" {
+    for good in ["https://a.test", "http://a.test:8080", "http://[::1]:80"] { assert is_origin(good) }
+    for bad in ["", "a.test", "https://", "https://a.test/", "https://*.a.test", "https://u@a.test", "https://a.test?x", "ftp://a.test"] { assert !is_origin(bad) }
+}
+
+/// .NET's `c` format, in nanoseconds: `00:00:10`, `00:00:00.250`, or `1.00:00:00` for a day.
 pub fn parse_time(text: str) -> Option<u64> {
     let parts = text.split(":")
     if parts.len() != 3 { return .None }
     let seconds = parts[2].split(".")
     if seconds.len() > 2 { return .None }
-    let hours = small(parts[0], 23)?
+    let front = parts[0].split(".")
+    if front.len() > 2 { return .None }
+    let days = if front.len() == 2 { small(front[0], 10_000)? } else { 0 }
+    let hours = small(front[front.len() - 1], 23)?
     let minutes = small(parts[1], 59)?
     let whole = small(seconds[0], 59)?
     let fraction: u64 = 0
@@ -118,7 +205,7 @@ pub fn parse_time(text: str) -> Option<u64> {
         fraction = small(seconds[1], 9_999_999)?
         for _ in seconds[1].len()..9 { fraction *= 10 }
     }
-    .Some(((hours * 60 + minutes) * 60 + whole) * 1_000_000_000 + fraction)
+    .Some((((days * 24 + hours) * 60 + minutes) * 60 + whole) * 1_000_000_000 + fraction)
 }
 
 priv fn small(text: str, most: u64) -> Option<u64> {
@@ -129,7 +216,8 @@ priv fn small(text: str, most: u64) -> Option<u64> {
 test "times are read as .NET writes them" {
     assert parse_time("00:00:10") == .Some(10_000_000_000)
     assert parse_time("01:02:03") == .Some(3_723_000_000_000)
+    assert parse_time("1.00:00:01") == .Some(86_401_000_000_000)
     assert parse_time("00:00:00.250") == .Some(250_000_000)
     assert parse_time("00:00:00.0000001") == .Some(100)
-    for bad in ["", "10", "00:10", "00:00:60", "24:00:00", "a:b:c", "00:00:01.", "-00:00:01"] { assert parse_time(bad) == .None }
+    for bad in ["", "10", "00:10", "00:00:60", "24:00:00", "a:b:c", "00:00:01.", "-00:00:01", "1.1.00:00:01", ".00:00:01"] { assert parse_time(bad) == .None }
 }

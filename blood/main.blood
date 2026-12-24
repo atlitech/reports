@@ -13,6 +13,7 @@ pub struct Server {
     clients: Vec<Client> = []
     jobs: Vec<Job> = []
     pages: Vec<Page> = []
+    tokens: Tokens
     browser: Browser
     browsers: u64 = 0
     /// How often Chrome failed in a row, and when to try again.
@@ -28,6 +29,8 @@ pub struct Server {
     is_asleep: bool
     /// When conversions that still run are cut off, once the server stops.
     stop_by: u64 = 0
+    /// Until when the server only seems gone, or 0. Other machines go on sending until they have heard that it leaves.
+    drains_until: u64 = 0
     /// How many turns there have been, and which was each waiting caller's last.
     turn: u64 = 0
     turns: Map<str, u64>
@@ -36,7 +39,7 @@ pub struct Server {
 /// Whether new conversions should come here. After a Chrome that a document took along the next one is there in a moment,
 /// which is no reason to send everybody away.
 pub fn Server.is_ready(s: Server, now: u64) -> bool needs { std.sys.Fs } {
-    if s.stopping { return false }
+    if s.stopping || s.drains_until > 0 { return false }
     if s.is_asleep { return std.sys.Fs.exists(s.settings.chrome) ?? false }
     // After one that opened no page, the next has to have opened one.
     s.failures == 0 && (s.browser.works || (s.lost > 0 && now - s.lost < 2_000_000_000))
@@ -62,13 +65,14 @@ pub bundle Machine = { std.sys.Host, std.os.Libc, std.sys.ProcSys }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Signals, std.os.Libc, std.sys.ProcSys } {
     let settings = try { read_settings()? } catch {
-        BadSetting { name, value } => {
-            std.sys.Stdio.eprintln("The setting $name does not work: '$value'.")
+        BadSetting { name, value, why } => {
+            std.sys.Stdio.eprintln(BadSetting { name, value, why }.text())
             return 1
         },
     }
     try {
-        provide { Limiter } { run(move settings)? }
+        // Unsafe, because OpenSSL is called by the addresses of its functions. Nothing but tokens.blood does that.
+        provide { std.Unsafe } { provide { Limiter, OpenSsl } { run(move settings)? } }
         0
     } catch {
         std.sys.IoError { path, kind } => {
@@ -79,7 +83,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.
 }
 
 priv fn run(move settings: Settings)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Signals, std.os.Libc, std.sys.ProcSys, Limiter }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Signals, std.os.Libc, std.sys.ProcSys, Limiter, OpenSsl }
     fails { std.sys.IoError }
 {
     std.sys.Process.ignore_sigpipe()
@@ -99,12 +103,17 @@ priv fn run(move settings: Settings)
     }
     std.sys.Stdio.eprintln("Reports server $VERSION (Blood) on port ${settings.port}: ${settings.max_conversions} conversion(s) at once, ${settings.max_queue} may wait; a page may take ${settings.memory.page / 1_048_576} MiB, Chrome's main process ${settings.memory.main / 1_048_576} MiB (0 is no limit)")
     delete_leftovers()
-    let s = Server { is_asleep: !settings.warm_up, settings: move settings, metrics: Metrics.new(), metrics_listener: metrics_door, listener: door, browser: Browser.none(), turns: Map.new(), script_name: "reports-${new_trace("")[3..35]}" }
+    let s = Server { tokens: Tokens.none(), is_asleep: !settings.warm_up, settings: move settings, metrics: Metrics.new(), metrics_listener: metrics_door, listener: door, browser: Browser.none(), turns: Map.new(), script_name: "reports-${new_trace("")[3..35]}" }
+    if s.settings.callers.rules is .Some(rules) {
+        let crypto = load_crypto() ?? { fail std.sys.IoError { path: "libcrypto.so.3 (OpenSSL checks the tokens)", kind: .NotFound } }
+        s.tokens = Tokens { rules: rules.clone(), crypto }
+    }
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         keep_browser(mut s, mut poll)
         let wait = on_time(mut s)
         let now = std.sys.Clock.now()
+        if s.tokens.tend(now) { judge_again(mut s) }
         let client = watch_clients(mut s, now)
         if client < std.u64.MAX { wait = .Some(std.num.min(wait ?? std.u64.MAX, client - now)) }
         if chores(mut s, now) is .Some(at) { wait = .Some(std.num.min(wait ?? std.u64.MAX, if at > now { at - now } else { 0 })) }
@@ -115,6 +124,7 @@ priv fn run(move settings: Settings)
             s.browser.answered = false
             let _ = limit_memory(s.browser.pid, s.settings.memory)
         }
+        if s.drains_until > 0 && now >= s.drains_until { stop(mut s, mut poll, now) }
         if s.stopping && s.jobs.is_empty() && s.clients.is_empty() { break }
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
         for i in 0..ready.len() {
@@ -122,15 +132,24 @@ priv fn run(move settings: Settings)
             match event.token.raw {
                 LISTENER => accept_clients(mut s, mut poll, false),
                 METRICS => accept_clients(mut s, mut poll, true),
-                SIGNALS => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { stop(mut s, mut poll, now) },
+                SIGNALS => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { leave(mut s, mut poll, now) },
                 FROM_CHROME => read_browser(mut s, mut poll),
                 TO_CHROME => {},
                 client => if event.readable || event.hangup || event.error { read_client(mut s, client) },
             }
         }
     }
+    s.tokens.end()
+    s.tokens.clean()
     end_browser(mut s, mut poll)
     std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// The server has been told to stop. If it was told before, somebody is in a hurry.
+priv fn leave(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    if s.settings.drain_delay == 0 || s.drains_until > 0 { stop(mut s, mut poll, now); return }
+    std.sys.Stdio.eprintln("draining: unready, and stopping later")
+    s.drains_until = now + s.settings.drain_delay
 }
 
 /// Takes no new clients, and ends once those with a conversion have it.
@@ -159,6 +178,7 @@ priv fn chores(mut s: Server, now: u64) -> Option<u64> needs { std.sys.Clock, st
         }
         next = if now < s.stop_by { s.stop_by } else { std.num.max(now + 50_000_000, s.stop_by + LAST_WORDS) }
     }
+    if s.drains_until > now && !s.stopping { next = std.num.min(next, s.drains_until) }
     if s.browser.pid == 0 {
         if !s.stopping && !(s.is_asleep && s.jobs.is_empty()) { next = std.num.min(next, s.retry_at) }
     } else if !s.browser.works {
@@ -166,6 +186,7 @@ priv fn chores(mut s: Server, now: u64) -> Option<u64> needs { std.sys.Clock, st
     } else if s.settings.idle_time > 0 && s.jobs.is_empty() && !s.stopping {
         next = std.num.min(next, s.browser.used + s.settings.idle_time)
     }
+    if s.tokens.pid != 0 || s.tokens.wanted { next = std.num.min(next, now + 20_000_000) }
     // It has only just turned out, and nothing else may happen for a long time.
     if s.browser.broken { next = now }
     if next == std.u64.MAX { .None } else { .Some(next) }
@@ -221,7 +242,7 @@ priv fn keep_browser(mut s: Server, mut poll: std.sys.Poller)
 }
 
 /// How a process has ended, if it has. It can still be waited for.
-priv fn end_of(pid: i32) -> Option<str> needs { std.sys.ProcSys } {
+pub fn end_of(pid: i32) -> Option<str> needs { std.sys.ProcSys } {
     let ended = std.sys.wait_no_reap(std.sys.P_PID, pid, true) ?? return .None
     let .Some(info) = ended else { return .None }
     .Some(match info.exit { .Code(code) => "exited with code $code", .Signal(signal) => "was ended by signal $signal", _ => "ended" })
@@ -267,16 +288,21 @@ priv fn end_browser(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Fs,
         close_raw(fd)
     }
     // It has been killed, so this takes no time. Nobody else would, and it would stay as a zombie.
-    let status = std.sys.SpawnStatus { value: 0 }
-    loop {
-        let is_over = try { let _ = std.sys.ProcSys.wait(s.browser.pid, mut status, 0)?; true } catch { std.os.Errno { code } => code != std.os.EINTR }
-        if is_over { break }
-    }
+    reap(s.browser.pid)
     std.sys.Fs.remove_tree(s.browser.directory) ?? ()
     // Only now, so that nobody takes the directory for a leftover while it is deleted.
     if s.browser.lock >= 0 { close_raw(s.browser.lock) }
     s.browser = Browser.none()
     s.pages = []
+}
+
+/// Waits for a process that has ended or been killed.
+pub fn reap(pid: i32) needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let is_over = try { let _ = std.sys.ProcSys.wait(pid, mut status, 0)?; true } catch { std.os.Errno { code } => code != std.os.EINTR }
+        if is_over { break }
+    }
 }
 
 priv fn make_nonblocking(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -374,7 +400,7 @@ priv fn listen(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError }
 /// So many may be connected at once. Each takes a descriptor, and Chrome needs some, too.
 const MAX_CLIENTS: u64 = 1000
 
-priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller, scrapes: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller, scrapes: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let door = if scrapes { s.metrics_listener } else { s.listener }
     while door >= 0 {
         let listener = std.os.from_raw(door)
@@ -383,12 +409,16 @@ priv fn accept_clients(mut s: Server, mut poll: std.sys.Poller, scrapes: bool) n
         let fd = match move next { .Ok(client) => std.os.into_raw(move client), .Err(_) => return }
         if s.clients.len() >= MAX_CLIENTS { close_raw(fd); continue }
         let id = s.take_id()
+        let now = std.sys.Clock.now()
+        // From 80 to 120% of the time, so that clients that came together do not all come again together.
+        let random = std.sys.Random.bytes(1) ?? [128]
+        let jitter = random[0].to_u64()
         let watched = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
-        if watched { s.clients.push(Client { id, fd, scrapes, since: std.sys.Clock.now(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) } else { close_raw(fd) }
+        if watched { s.clients.push(Client { id, fd, scrapes, since: now, old_at: now + s.settings.connection_age / 5 * 4 + s.settings.connection_age / 640 * jitter, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }) } else { close_raw(fd) }
     }
 }
 
-priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+priv fn read_client(mut s: Server, id: u64) needs { OpenSsl, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let .Some(at) = client_at(s, id) else { return }
     let fd = std.os.from_raw(s.clients[at].fd)
     if s.clients[at].rx.len() == 0 && !s.clients[at].busy && !s.clients[at].lingers { s.clients[at].since = std.sys.Clock.now() }
@@ -411,11 +441,11 @@ priv fn read_client(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Clock, 
 
 /// Whether to read from a client. One request in hand is enough; the next can wait in the socket.
 priv fn wants_more(s: Server, at: u64) -> bool {
-    s.clients[at].lingers || s.clients[at].rx.len() <= if s.clients[at].busy { 65_536 } else { s.settings.max_body + 65_536 }
+    s.clients[at].lingers || s.clients[at].rx.len() <= if s.clients[at].busy || s.clients[at].waits { 65_536 } else { s.settings.max_body + 65_536 }
 }
 
 /// Sends every client what its socket takes, and lets go of those that are done or gone.
-priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+priv fn flush_clients(mut s: Server, mut poll: std.sys.Poller) needs { OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let at: u64 = 0
     while at < s.clients.len() {
         let id = s.clients[at].id

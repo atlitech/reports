@@ -10,5 +10,5 @@ Package {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
-    ffi: Ffi { symbols: ["prlimit", "statvfs"] }
+    ffi: Ffi { symbols: ["prlimit", "statvfs", "dlopen", "dlsym", "@indirect"] }
 }

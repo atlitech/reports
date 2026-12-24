@@ -23,8 +23,12 @@ pub struct Client {
     slot: str = ""
     /// When it connected, was last answered in full, or began the request that is still arriving.
     since: u64
+    /// When it is so old that it has to make way, so that its client finds newer servers, too.
+    old_at: u64
     /// When its request has to be answered.
     until: u64 = 0
+    /// Its request has these times already.
+    is_timed: bool = false
     /// Where the next chunk of the body begins, and how much there is before it.
     chunk: u64 = 0
     length: u64 = 0
@@ -34,6 +38,10 @@ pub struct Client {
     unread: bool = false
     /// Everything is sent. What still comes is thrown away until it has read that, too.
     lingers: bool = false
+    /// Its token cannot be checked before the identity provider has answered.
+    waits: bool = false
+    /// The number of the keys that its token did not match, or 0.
+    tried: u64 = 0
     /// Close once everything is sent.
     closing: bool = false
     /// Close now.
@@ -129,7 +137,7 @@ pub fn backlog(s: Server, id: u64) -> u64 {
 pub fn respond(mut s: Server, id: u64, status: u16, content_type: str, headers: str, body: str) {
     let .Some(at) = client_at(s, id) else { return }
     // So that the client's next attempt may reach another server.
-    if s.stopping || status == 503 || status == 429 { s.clients[at].closing = true }
+    if s.stopping || s.drains_until > 0 || status == 503 || status == 429 { s.clients[at].closing = true }
     let connection = if s.clients[at].closing { "connection: close\r\n" } else { "" }
     s.clients[at].tx.push_str("HTTP/1.1 $status ${reason_of(status)}\r\ncontent-type: $content_type\r\ncontent-length: ${body.len()}\r\n$headers$connection\r\n")
     if !s.clients[at].head_only { s.clients[at].tx.push_str(body) }
@@ -163,7 +171,7 @@ pub fn send_problem(mut s: Server, id: u64, p: Problem, trace: str) {
 
 pub fn begin_pdf(mut s: Server, id: u64) {
     let .Some(at) = client_at(s, id) else { return }
-    if s.stopping { s.clients[at].closing = true }
+    if s.stopping || s.drains_until > 0 { s.clients[at].closing = true }
     s.clients[at].tx.push_str("HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\ncontent-disposition: attachment; filename=output.pdf; filename*=UTF-8''output.pdf\r\n")
     if s.clients[at].is_old { s.clients[at].closing = true } else { s.clients[at].tx.push_str("transfer-encoding: chunked\r\n") }
     if s.clients[at].closing { s.clients[at].tx.push_str("connection: close\r\n") }
@@ -205,10 +213,10 @@ pub fn cut_off(mut s: Server, id: u64) {
 }
 
 /// Takes the requests that have arrived in full from client `id`.
-pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+pub fn take_requests(mut s: Server, id: u64) needs { OpenSsl, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     loop {
         let .Some(at) = client_at(s, id) else { return }
-        if s.clients[at].busy || s.clients[at].closing || s.clients[at].broken { return }
+        if s.clients[at].busy || s.clients[at].closing || s.clients[at].broken || s.clients[at].waits { return }
         let limits = http.ConnLimits { max_head: 32_768, max_headers: 100, max_body: s.settings.max_body }
         let (head, start) = match http.next_head(s.clients[at].rx, mut s.clients[at].scanned, limits) {
             .More => return,
@@ -247,8 +255,9 @@ pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Rand
                 s.clients[at].continued = false
                 s.clients[at].busy = true
                 s.clients[at].head_only = head.method is .Head
-                if !head.keep_alive { s.clients[at].closing = true }
+                if !head.keep_alive || std.sys.Clock.now() >= s.clients[at].old_at { s.clients[at].closing = true }
                 s.clients[at].is_old = head.minor == 0
+                s.clients[at].is_timed = false
                 s.clients[at].chunk = 0
                 s.clients[at].length = 0
                 let caller = std.mem.replace(mut s.clients[at].caller, "")
@@ -259,13 +268,16 @@ pub fn take_requests(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Rand
 }
 
 /// Looks at the head of a request. If it has to be refused, the answer is on its way, and the rest is not read.
-priv fn judge(mut s: Server, id: u64, head: http.RequestHead) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn judge(mut s: Server, id: u64, head: http.RequestHead) -> bool needs { OpenSsl, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let .Some(at) = client_at(s, id) else { return false }
     let path = path_of(s.clients[at].rx, head)
     let is_convert = path == "/convert" && head.method is .Post
-    let now = std.sys.Clock.now()
-    s.clients[at].since = now
-    s.clients[at].until = now + s.settings.callers.each.timeout
+    // It may be judged more than once, and has waited all the time.
+    if !s.clients[at].is_timed {
+        s.clients[at].is_timed = true
+        s.clients[at].since = std.sys.Clock.now()
+        s.clients[at].until = s.clients[at].since + s.settings.callers.each.timeout
+    }
     let is_document = head.method is .Get && document_of(path).is_some()
     if !is_convert && !is_document && path != "/health/details" { s.clients[at].caller = "-"; return true }
     let trace = new_trace(header_text(s.clients[at].rx, head, "traceparent"))
@@ -277,11 +289,14 @@ priv fn judge(mut s: Server, id: u64, head: http.RequestHead) -> bool needs { st
         send_problem(mut s, id, plain_problem(415), trace)
         return false
     }
-    let credential = only_header(s.clients[at].rx, head, "x-reports-api-key") ?? "more than one"
+    let credential = only_header(s.clients[at].rx, head, if s.settings.callers.rules.is_some() { "authorization" } else { "x-reports-api-key" }) ?? "more than one"
     let permission = if is_convert { "reports.convert" } else { "reports.diagnostics" }
-    let .Some(caller) = admit(mut s, id, credential, permission, trace) else {
+    let admitted = admit(mut s, id, credential, permission, trace)
+    if s.clients[at].waits { return false }
+    s.clients[at].tried = 0
+    let .Some(caller) = admitted else {
         if has_body { s.clients[at].closing = true; s.clients[at].unread = true }
-        else { s.clients[at].rx.clear(); s.clients[at].scanned = 0 }
+        else { s.clients[at].rx.clear(); s.clients[at].scanned = 0; s.clients[at].is_timed = false }
         return false
     }
     if is_convert && !has_place(mut s, id, caller, trace) { return false }
@@ -316,9 +331,6 @@ priv fn has_place(mut s: Server, id: u64, caller: str, trace: str) -> bool needs
     false
 }
 
-/// How long a client may take for the head of a request, and how long it may stay without sending one.
-const HEAD_TIME: u64 = 30_000_000_000
-const IDLE_TIME: u64 = 130_000_000_000
 /// A body may be slow, but after this it has to have come with 240 bytes a second on average.
 const GRACE: u64 = 5_000_000_000
 const NANOSECONDS_PER_BYTE: u64 = 1_000_000_000 / 240
@@ -347,6 +359,14 @@ pub fn watch_clients(mut s: Server, now: u64) -> u64 needs { std.sys.Clock, std.
             }
             continue
         }
+        if s.clients[at].waits {
+            if now < until { next = std.num.min(next, until); continue }
+            s.clients[at].waits = false
+            s.clients[at].closing = true
+            s.clients[at].unread = true
+            send_problem(mut s, id, problem(.Timeout, LATE), new_trace(""))
+            continue
+        }
         if !s.clients[at].caller.is_empty() {
             let pace = s.clients[at].since + std.num.max(GRACE, s.clients[at].rx.len() * NANOSECONDS_PER_BYTE)
             if now >= until || now >= pace {
@@ -358,7 +378,7 @@ pub fn watch_clients(mut s: Server, now: u64) -> u64 needs { std.sys.Clock, std.
             } else { next = std.num.min(next, std.num.min(until, pace)) }
             continue
         }
-        let end = s.clients[at].since + if s.clients[at].rx.len() > 0 { HEAD_TIME } else { IDLE_TIME }
+        let end = s.clients[at].since + if s.clients[at].rx.len() > 0 { s.settings.head_time } else { s.settings.connection_idle }
         if now >= end { s.clients[at].broken = true } else { next = std.num.min(next, end) }
     }
     next
@@ -511,7 +531,7 @@ priv fn on_request(mut s: Server, id: u64, head: http.RequestHead, bytes: [u8], 
                 refused.allow = "GET"
                 send_problem(mut s, id, refused, new_trace(header_text(bytes, head, "traceparent")))
             } else if name == "v1" {
-                respond(mut s, id, 200, "application/json;charset=utf-8", "", openapi(header_text(bytes, head, "host"), s.settings.callers.open))
+                respond(mut s, id, 200, "application/json;charset=utf-8", "", openapi(header_text(bytes, head, "host"), scheme_of(s.settings.callers)))
             } else {
                 respond(mut s, id, 404, "text/plain;charset=utf-8", "", "No OpenAPI document with the name '$name' was found.")
             }
@@ -529,22 +549,33 @@ priv fn document_of(path: str) -> Option<str> {
 }
 
 /// The OpenAPI document, for a server that is reached as `host`.
-pub fn openapi(host: str, is_open: bool) -> str {
+/// How the document describes what callers have to send, or nothing if they need not send anything.
+priv fn scheme_of(callers: Callers) -> str {
+    if callers.open { "" }
+    else if callers.rules.is_some() { "{\"type\":\"http\",\"description\":\"An access token from the configured trusted issuer, for this API's audience and with conversion permission.\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}" }
+    else { "{\"type\":\"apiKey\",\"description\":\"A scoped API credential in the form key-id.random-secret. Converting requires the reports.convert permission; deleting a tenant, reports.tenants.\",\"name\":\"X-Reports-Api-Key\",\"in\":\"header\"}" }
+}
+
+pub fn openapi(host: str, scheme: str) -> str {
     let url = std.bytes.Bytes.new()
     std.json.push_str(mut url, "http://$host")
     let quoted = url.to_str() ?? "\"\""
-    let schemes = if is_open { "" } else { "\"securitySchemes\":{\"ReportsAuthentication\":{\"type\":\"apiKey\",\"description\":\"A scoped API credential in the form key-id.random-secret. Converting requires the reports.convert permission; deleting a tenant, reports.tenants.\",\"name\":\"X-Reports-Api-Key\",\"in\":\"header\"}}," }
-    let security = if is_open { "" } else { ",\"security\":[{\"ReportsAuthentication\":[]}]" }
+    let schemes = if scheme.is_empty() { "" } else { "\"securitySchemes\":{\"ReportsAuthentication\":$scheme}," }
+    let security = if scheme.is_empty() { "" } else { ",\"security\":[{\"ReportsAuthentication\":[]}]" }
     OPENAPI.replace("{version}", VERSION).replace("{schemes}", schemes).replace("{security}", security).replace("{server}", quoted[1..quoted.len() - 1])
 }
 
 /// Who sent the credential, if that may do this. Otherwise the answer is on its way.
-priv fn admit(mut s: Server, id: u64, credential: str, permission: str, trace: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio } {
-    match s.settings.callers.admit(credential, permission, std.sys.Clock.wall().ns) {
+priv fn admit(mut s: Server, id: u64, credential: str, permission: str, trace: str) -> Option<str> needs { OpenSsl, std.sys.Clock, std.sys.Stdio } {
+    let access = if s.settings.callers.rules.is_some() { check_token(mut s, id, credential, permission) } else { s.settings.callers.admit(credential, permission, std.sys.Clock.wall().ns) }
+    match move access {
+        .Later => .None,
         .Known(caller) => .Some(caller),
         .Unknown(why) => {
             std.sys.Stdio.eprintln("refused 401: $why trace=$trace")
-            send_problem(mut s, id, plain_problem(401), trace)
+            let refused = plain_problem(401)
+            if s.settings.callers.rules.is_some() { refused.challenge = "Bearer" }
+            send_problem(mut s, id, refused, trace)
             .None
         },
         .Forbidden(caller) => {
@@ -555,10 +586,48 @@ priv fn admit(mut s: Server, id: u64, credential: str, permission: str, trace: s
     }
 }
 
+/// Judges the value of an `Authorization` header. If newer keys are needed for that, the client waits for them.
+priv fn check_token(mut s: Server, id: u64, header: str, permission: str) -> Access needs { std.sys.Clock, OpenSsl } {
+    let .Some(at) = client_at(s, id) else { return .Unknown("The client is gone.") }
+    let now = std.sys.Clock.now()
+    let token = bearer_of(header)
+    if token.is_empty() { return .Unknown("The request has no single bearer token.") }
+    if !is_token(token) { return .Unknown("The token is malformed.") }
+    if s.tokens.fetched == 0 {
+        if !s.tokens.ask(now) { return .Unknown("The identity provider's metadata is not available.") }
+        s.clients[at].waits = true
+        return .Later
+    }
+    // They go on being used meanwhile.
+    if s.tokens.is_old(now) { let _ = s.tokens.ask(now) }
+    match s.tokens.check(token, std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0) {
+        .Bad { why } => .Unknown(why),
+        .Stale { why } => {
+            // The keys are newer by now, and still do not match.
+            if s.clients[at].tried > 0 && s.clients[at].tried != s.tokens.number { return .Unknown(why) }
+            if !s.tokens.ask_again(now) { return .Unknown(why) }
+            s.clients[at].tried = s.tokens.number
+            s.clients[at].waits = true
+            .Later
+        },
+        .Good { caller, permissions } => {
+            let needed = if permission == "reports.convert" { s.tokens.rules.convert.clone() } else { permission.clone() }
+            if permissions.contains(needed) { .Known(caller) } else { .Forbidden(caller) }
+        },
+    }
+}
+
+/// The identity provider has answered, or will not. Those who waited for it are judged again.
+pub fn judge_again(mut s: Server) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, OpenSsl } {
+    let waiting: Vec<u64> = []
+    for i in 0..s.clients.len() { if s.clients[i].waits { s.clients[i].waits = false; waiting.push(s.clients[i].id) } }
+    for id in waiting { take_requests(mut s, id) }
+}
+
 /// What the server knows about itself.
 priv fn details(mut s: Server, id: u64) needs { std.sys.Clock, std.sys.Fs } {
     let is_ready = s.is_ready(std.sys.Clock.now())
-    let browser = if s.stopping { "The reports engine is shutting down." }
+    let browser = if s.stopping || s.drains_until > 0 { "The reports engine is shutting down." }
         else if s.is_asleep { if std.sys.Fs.exists(s.settings.chrome) ?? false { "Not running; the next conversion starts ${s.settings.chrome}." } else { is_missing(s.settings) } }
         else if s.browser.works && s.failures > 0 { "The browser does not open a page (${s.failures} failed launch(es) in a row)." }
         else if s.browser.works { "Browser ${s.browsers} is running (process ${s.browser.pid})." }
@@ -711,7 +780,7 @@ pub fn is_traceparent(text: str) -> bool {
 
 test "the OpenAPI document is JSON in every form" {
     for is_open in [true, false] {
-        let text = openapi("a\"b:8080", is_open)
+        let text = openapi("a\"b:8080", scheme_of(Callers { open: is_open }))
         let root = std.json.Cursor.new(text)
         assert root.field("info")?.field("version")?.as_str()? == VERSION
         assert (root.opt_field("security")?).is_some() == !is_open

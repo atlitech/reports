@@ -28,6 +28,8 @@ pub struct CallerLimit { caller: str, limits: Limits }
 pub struct Callers {
     /// Everybody may do everything.
     open: bool
+    /// Set if callers have tokens of an identity provider instead of keys.
+    rules: Option<TokenRules> = .None
     keys: Vec<ApiKey> = []
     /// For everybody without limits of their own.
     each: Limits = Limits { requests: 4, body: 10_485_760, timeout: 90_000_000_000 }
@@ -43,35 +45,39 @@ pub enum Access {
     Unknown { why: str }
     /// 403.
     Forbidden { caller: str }
+    /// The identity provider's keys are on their way.
+    Later
 }
 
 pub fn read_callers() -> Callers needs { std.sys.Env } fails { BadSetting } {
-    let name = "ReportsServer__Authentication__Mode"
-    let mode = text_setting(name, "")
+    let mode = text_setting("ReportsServer__Authentication__Mode", "")
     let callers = Callers {
         open: mode == "None"
         each: read_limits("ReportsServer", Limits { requests: 4, body: 10_485_760, timeout: 90_000_000_000 })?
         together: number_setting("ReportsServer__MaxConcurrentRequests", 128)?
     }
     // There is no default. Without authentication everybody who reaches the port may convert, so somebody has to say so.
-    if !callers.open && mode != "ApiKey" { fail BadSetting { name: "$name (ApiKey or None)", value: mode } }
+    if mode == "JwtBearer" { callers.rules = .Some(read_token_rules()?) }
+    if !callers.open && mode != "ApiKey" && mode != "JwtBearer" { fail against("Configure ReportsServer:Authentication:Mode as ApiKey or JwtBearer.") }
+    if callers.together == 0 || callers.together > 100_000 { fail against("ReportsServer:MaxConcurrentRequests must be between 1 and 100000.") }
     for i in 0..1000u64 {
         let own = text_setting("ReportsServer__Callers__${i}__CallerId", "")
         if own.is_empty() { break }
+        if callers.own.any({ other => other.caller == own }) { fail against("Caller policies require unique, non-empty CallerId values.") }
         callers.own.push(CallerLimit { caller: move own, limits: read_limits("ReportsServer__Callers__$i", callers.each)? })
     }
-    if callers.open { return callers }
+    if callers.open || callers.rules.is_some() { return callers }
     for i in 0..1000u64 {
         let key = "ReportsServer__Authentication__ApiKeys__$i"
         let id = text_setting("${key}__Id", "")
-        if id.is_empty() { break }
-        let hash = std.enc.base64_decode_vec(text_setting("${key}__Hash", ""), .Standard) ?? []
+        let text = text_setting("${key}__Hash", "")
         let caller = text_setting("${key}__CallerId", "")
-        // The value stays out of the message: it is not known to be harmless.
-        if hash.len() != 32 { fail BadSetting { name: "${key}__Hash (a base64-encoded SHA-256)", value: "" } }
-        if caller.is_empty() { fail BadSetting { name: "${key}__CallerId", value: "" } }
+        if id.is_empty() && text.is_empty() && caller.is_empty() { break }
+        let hash = std.enc.base64_decode_vec(text, .Standard) ?? []
         let is_known = callers.keys.any { known => known.id == id }
-        if is_known || !is_url_safe(id) { fail BadSetting { name: "${key}__Id (unique and URL-safe)", value: id } }
+        if id.is_empty() || is_known || !is_url_safe(id) || caller.is_empty() { fail against(KEYS) }
+        // The value stays out of the message: it is not known to be harmless.
+        if hash.len() != 32 { fail against("Every API key Hash must be a base64-encoded SHA-256 verifier.") }
         let permissions: Vec<str> = []
         for n in 0..100u64 {
             let permission = text_setting("${key}__Permissions__$n", "")
@@ -84,16 +90,22 @@ pub fn read_callers() -> Callers needs { std.sys.Env } fails { BadSetting } {
         let enabled = !std.text.eq_ignore_ascii_case(text_setting("${key}__Enabled", "true"), "false")
         callers.keys.push(ApiKey { id: move id, hash: move hash, caller: move caller, permissions: move permissions, enabled, expires })
     }
-    if callers.keys.is_empty() { fail BadSetting { name: "ReportsServer__Authentication__ApiKeys (at least one)", value: "" } }
+    if callers.keys.is_empty() { fail against("ApiKey authentication requires at least one configured key.") }
     callers
 }
 
+const KEYS: str = "API keys require unique URL-safe identifiers, a caller identity, and valid permissions."
+const LIMITS: str = "Caller limits require 1-10000 concurrent requests, 1-2147483647 body bytes, and a timeout between 1ms and 24h."
+
 priv fn read_limits(section: str, usual: Limits) -> Limits needs { std.sys.Env } fails { BadSetting } {
-    Limits {
+    let limits = Limits {
         requests: number_setting("${section}__Limits__MaxConcurrentRequestsPerCaller", usual.requests)?
         body: number_setting("${section}__Limits__MaxRequestBodyBytes", usual.body)?
         timeout: time_setting("${section}__Limits__RequestTimeout", usual.timeout / 1_000_000)?
     }
+    let is_good = limits.requests >= 1 && limits.requests <= 10_000 && limits.body >= 1 && limits.body <= 2_147_483_647
+        && limits.timeout >= 1_000_000 && limits.timeout <= 86_400_000_000_000
+    if is_good { limits } else { fail against(LIMITS) }
 }
 
 priv fn is_url_safe(id: str) -> bool {

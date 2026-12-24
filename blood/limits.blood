@@ -12,11 +12,13 @@ pub struct MemoryLimits {
     main: u64
 }
 
-pub fn memory_limits(container: Option<u64>, conversions: u64) -> MemoryLimits {
-    let .Some(bytes) = container else { return MemoryLimits { page: 0, main: 0 } }
+/// `own` is the limit of a page that somebody has set; 0 is none, also for the main process.
+pub fn memory_limits(container: Option<u64>, conversions: u64, own: Option<u64>) -> MemoryLimits {
+    if own == .Some(0) { return MemoryLimits { page: 0, main: 0 } }
+    let .Some(bytes) = container else { return MemoryLimits { page: whole(own ?? 0), main: 0 } }
     let spare = if bytes > 200 * MEBIBYTE { bytes - 200 * MEBIBYTE } else { 0 }
     MemoryLimits {
-        page: whole(std.num.max(spare / std.num.max(conversions, 1), 256 * MEBIBYTE))
+        page: whole(own ?? std.num.max(spare / std.num.max(conversions, 1), 256 * MEBIBYTE))
         main: whole(std.num.max(bytes / 2 + 128 * MEBIBYTE, 384 * MEBIBYTE))
     }
 }
@@ -93,11 +95,14 @@ pub fn limit_memory(pid: i32, limits: MemoryLimits) -> u64 needs { Limiter, std.
 }
 
 test "limits follow the container's" {
-    assert memory_limits(.None, 1) == MemoryLimits { page: 0, main: 0 }
+    assert memory_limits(.None, 1, .None) == MemoryLimits { page: 0, main: 0 }
     // As the table in rust/DIFFERENCES.md has them.
     for (container, page, main) in [(512u64, 312u64, 384u64), (1024u64, 824u64, 640u64), (2048u64, 1848u64, 1152u64)] {
-        assert memory_limits(.Some(container * MEBIBYTE), 1) == MemoryLimits { page: page * MEBIBYTE, main: main * MEBIBYTE }
+        assert memory_limits(.Some(container * MEBIBYTE), 1, .None) == MemoryLimits { page: page * MEBIBYTE, main: main * MEBIBYTE }
     }
-    assert memory_limits(.Some(1024 * MEBIBYTE), 2).page == 412 * MEBIBYTE
-    assert memory_limits(.Some(256 * MEBIBYTE), 1) == MemoryLimits { page: 256 * MEBIBYTE, main: 384 * MEBIBYTE }
+    assert memory_limits(.Some(1024 * MEBIBYTE), 2, .None).page == 412 * MEBIBYTE
+    assert memory_limits(.Some(1024 * MEBIBYTE), 2, .Some(300 * MEBIBYTE)) == MemoryLimits { page: 300 * MEBIBYTE, main: 640 * MEBIBYTE }
+    assert memory_limits(.Some(1024 * MEBIBYTE), 2, .Some(0)) == MemoryLimits { page: 0, main: 0 }
+    assert memory_limits(.None, 2, .Some(300 * MEBIBYTE)) == MemoryLimits { page: 300 * MEBIBYTE, main: 0 }
+    assert memory_limits(.Some(256 * MEBIBYTE), 1, .None) == MemoryLimits { page: 256 * MEBIBYTE, main: 384 * MEBIBYTE }
 }

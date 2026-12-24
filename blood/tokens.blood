@@ -1,0 +1,572 @@
+/// Access tokens of an identity provider. Its keys are read by a process of their own, and OpenSSL checks the signatures:
+/// Blood's own cryptography has not been audited.
+namespace reports
+
+pub struct TokenRules {
+    /// Where the provider is, without a slash at the end.
+    authority: str
+    audience: str
+    caller_claim: str
+    permission_claim: str
+    convert: str
+    tenants: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum Family { Rsa, P256, P384 }
+
+pub struct SigningKey {
+    id: str
+    family: Family
+    /// As a SubjectPublicKeyInfo.
+    der: Vec<u8>
+}
+
+pub struct Tokens {
+    rules: TokenRules
+    crypto: Crypto
+    issuer: str = ""
+    keys: Vec<SigningKey> = []
+    /// When they were read, or 0, and how often that has succeeded.
+    fetched: u64 = 0
+    number: u64 = 0
+    /// Somebody needs newer ones.
+    wanted: bool = false
+    /// The process that reads them, or 0, since when, and where it writes.
+    pid: i32 = 0
+    since: u64 = 0
+    file: str = ""
+    /// The issuer whose keys it reads. Empty while it reads where they are.
+    next_issuer: str = ""
+    /// When it last failed, and when an unknown key last asked for newer ones.
+    failed: u64 = 0
+    forced: u64 = 0
+}
+
+/// Where callers have no tokens.
+pub fn Tokens.none() -> Tokens {
+    Tokens {
+        rules: TokenRules { authority: "", audience: "", caller_claim: "", permission_claim: "", convert: "", tenants: "" }
+        crypto: Crypto { bio_new: 0, bio_free: 0, key_read: 0, key_free: 0, context_new: 0, context_free: 0, begin: 0, verify: 0, sha256: 0, sha384: 0, sha512: 0 }
+    }
+}
+
+const SECOND: u64 = 1_000_000_000
+const REFRESH_AFTER: u64 = 43_200 * SECOND
+/// Forged tokens cannot make the server hammer the provider.
+const FORCED_AFTER: u64 = 300 * SECOND
+/// For both documents together.
+const FETCH_TIME: u64 = 10 * SECOND
+/// So long a failure answers for the next requests, so that they do not all wait.
+const RETRY_AFTER: u64 = 5 * SECOND
+const SKEW: f64 = 30.0
+
+pub fn read_token_rules() -> TokenRules needs { std.sys.Env } fails { BadSetting } {
+    let prefix = "ReportsServer__Authentication__Jwt__"
+    let authority = text_setting("${prefix}Authority", "")
+    while authority.ends_with("/") { authority = authority[0..authority.len() - 1].clone() }
+    let rules = TokenRules {
+        authority: move authority
+        audience: text_setting("${prefix}Audience", "")
+        caller_claim: text_setting("${prefix}CallerIdClaimType", "sub")
+        permission_claim: text_setting("${prefix}PermissionClaimType", "roles")
+        convert: text_setting("${prefix}RequiredPermission", "reports.convert")
+        tenants: text_setting("${prefix}TenantsPermission", "reports.tenants")
+    }
+    let is_good = address_of(rules.authority).is_some() && !rules.audience.is_empty()
+        && is_identifier(rules.caller_claim) && is_identifier(rules.permission_claim) && is_identifier(rules.convert) && is_identifier(rules.tenants)
+        // A token must not be able to name a claim that the servers make themselves.
+        && !std.text.ascii_lower_str(rules.caller_claim).starts_with("atli.reports.")
+        && !std.text.ascii_lower_str(rules.permission_claim).starts_with("atli.reports.")
+    if !is_good { fail against("JwtBearer authentication requires an HTTPS Authority, an Audience, and valid caller/permission claim settings.") }
+    if rules.tenants == rules.convert || rules.tenants == "reports.diagnostics" {
+        fail against("ReportsServer:Authentication:Jwt:TenantsPermission must differ from Jwt:RequiredPermission and from reports.diagnostics.")
+    }
+    rules
+}
+
+/// Something, of at most 256 UTF-16 units, without control characters.
+pub fn is_identifier(text: str) -> bool {
+    let units: u64 = 0
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return false }
+        units += if c >= 65536 { 2 } else { 1 }
+    }
+    units <= 256 && !is_blank(text)
+}
+
+pub struct Address { host: str, port: str, path: str }
+
+/// The parts of an `https` address, or nothing if it is not one, or says more than where something is.
+pub fn address_of(url: str) -> Option<Address> {
+    let start = "https://"
+    if url.len() > 2048 || !std.text.ascii_lower_str(url).starts_with(start) { return .None }
+    let rest = url[start.len()..].clone()
+    let bytes: [u8] = rest
+    for c in bytes { if c <= 32 || c >= 127 || c == '@' || c == '#' || c == '\\' || c == '"' { return .None } }
+    let slash = std.bytes.find_byte(bytes, 0, bytes.len(), '/')
+    let place = rest[0..slash].clone()
+    let path = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    if place.contains("?") { return .None }
+    // An IPv6 address has colons of its own.
+    let end = std.bytes.rfind_byte(place, ']') ?? 0
+    let colon = std.bytes.rfind_byte(place, ':') ?? 0
+    let has_port = colon > end
+    let host = if has_port { place[0..colon].clone() } else { place.clone() }
+    let port = if has_port { place[colon + 1..].clone() } else { "443" }
+    let number = std.num.parse_u64(port) ?? 0
+    if host.is_empty() || host.starts_with("-") || number == 0 || number > 65535 { return .None }
+    .Some(Address { host: move host, port: move port, path: move path })
+}
+
+// OpenSSL
+
+/// The functions of libcrypto by their addresses. It is loaded only where tokens are used, so that nobody else pays for it.
+@derive(Copy)
+pub struct Crypto { bio_new: u64, bio_free: u64, key_read: u64, key_free: u64, context_new: u64, context_free: u64, begin: u64, verify: u64, sha256: u64, sha384: u64, sha512: u64 }
+
+pub shareable extern service OpenSsl {
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    /// `BIO_new_mem_buf`
+    @indirect fn bio_new(address: u64, bytes: [u8]) -> u64;
+    /// `EVP_sha256` and the like, and `EVP_MD_CTX_new`
+    @indirect fn make(address: u64) -> u64;
+    /// `d2i_PUBKEY_bio`
+    @indirect fn key_read(address: u64, bio: u64, into: u64) -> u64;
+    /// `BIO_free`, `EVP_PKEY_free`, and `EVP_MD_CTX_free`
+    @indirect fn release(address: u64, thing: u64) -> i32;
+    /// `EVP_DigestVerifyInit`
+    @indirect fn begin(address: u64, context: u64, options: u64, digest: u64, engine: u64, key: u64) -> i32;
+    /// `EVP_DigestVerify`
+    @indirect fn verify(address: u64, context: u64, signature: [u8], data: [u8]) -> i32;
+}
+
+pub fn load_crypto() -> Option<Crypto> needs { OpenSsl } {
+    let now: i32 = 2
+    let library = if std.os.target() is .Linux { OpenSsl.dlopen(c"libcrypto.so.3", now) } else { OpenSsl.dlopen(c"/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", now) }
+    if library == 0 { return .None }
+    let crypto = Crypto {
+        bio_new: OpenSsl.dlsym(library, c"BIO_new_mem_buf")
+        bio_free: OpenSsl.dlsym(library, c"BIO_free")
+        key_read: OpenSsl.dlsym(library, c"d2i_PUBKEY_bio")
+        key_free: OpenSsl.dlsym(library, c"EVP_PKEY_free")
+        context_new: OpenSsl.dlsym(library, c"EVP_MD_CTX_new")
+        context_free: OpenSsl.dlsym(library, c"EVP_MD_CTX_free")
+        begin: OpenSsl.dlsym(library, c"EVP_DigestVerifyInit")
+        verify: OpenSsl.dlsym(library, c"EVP_DigestVerify")
+        sha256: OpenSsl.dlsym(library, c"EVP_sha256")
+        sha384: OpenSsl.dlsym(library, c"EVP_sha384")
+        sha512: OpenSsl.dlsym(library, c"EVP_sha512")
+    }
+    for address in [crypto.bio_new, crypto.bio_free, crypto.key_read, crypto.key_free, crypto.context_new, crypto.context_free, crypto.begin, crypto.verify, crypto.sha256, crypto.sha384, crypto.sha512] {
+        if address == 0 { return .None }
+    }
+    .Some(crypto)
+}
+
+/// Whether `signature` is one of `data` by the key. `bits` are those of the digest.
+priv fn is_signed(crypto: Crypto, key: [u8], bits: u64, signature: [u8], data: [u8]) -> bool needs { OpenSsl } {
+    let bio = OpenSsl.bio_new(crypto.bio_new, key)
+    if bio == 0 { return false }
+    defer { let _ = OpenSsl.release(crypto.bio_free, bio) }
+    let public = OpenSsl.key_read(crypto.key_read, bio, 0)
+    if public == 0 { return false }
+    defer { let _ = OpenSsl.release(crypto.key_free, public) }
+    let context = OpenSsl.make(crypto.context_new)
+    if context == 0 { return false }
+    defer { let _ = OpenSsl.release(crypto.context_free, context) }
+    let digest = OpenSsl.make(match bits { 256 => crypto.sha256, 384 => crypto.sha384, _ => crypto.sha512 })
+    if OpenSsl.begin(crypto.begin, context, 0, digest, 0, public) != 1 { return false }
+    // 1 is the only good answer. 0 is a bad signature, and less than that an error.
+    OpenSsl.verify(crypto.verify, context, signature, data) == 1
+}
+
+// Keys
+
+/// An ASN.1 value in DER.
+priv fn der(tag: u8, parts: [Vec<u8>]) -> Vec<u8> {
+    let length: u64 = 0
+    for part in parts { length += part.len() }
+    let out: Vec<u8> = [tag]
+    if length < 128 { out.push(length.to_u8()) }
+    else if length < 256 { out.push(0x81); out.push(length.to_u8()) }
+    else { out.push(0x82); out.push((length >> 8).to_u8()); out.push((length & 255).to_u8()) }
+    for part in parts { out.append_copy(part) }
+    out
+}
+
+/// A number that is not negative.
+priv fn der_number(bytes: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from + 1 < bytes.len() && bytes[from] == 0 { from += 1 }
+    let digits: Vec<u8> = []
+    if from == bytes.len() || bytes[from] >= 128 { digits.push(0) }
+    digits.append_copy(bytes[from..].to_vec())
+    der(0x02, [digits])
+}
+
+priv fn base64url(text: str) -> Option<Vec<u8>> {
+    try { .Some(std.enc.base64_decode_vec(text, .UrlNoPad)?) } catch { _ => .None }
+}
+
+/// A key as the provider publishes it. Others than RSA and elliptic curves are ignored, a shared secret above all: a
+/// published secret is none.
+priv fn read_key(key: std.json.Cursor) -> Option<SigningKey> fails { std.json.Bad } {
+    let usage = key.str_or("use", "sig")?
+    if usage != "sig" { return .None }
+    let id = key.str_or("kid", "")?
+    match key.str_or("kty", "")? {
+        "RSA" => {
+            let n = base64url(key.str_or("n", "")?)?
+            let e = base64url(key.str_or("e", "")?)?
+            // Shorter ones are not safe, and longer ones take too long.
+            if n.len() < 256 || n.len() > 1024 || e.len() == 0 || e.len() > 8 { return .None }
+            let numbers = der(0x30, [der_number(n), der_number(e)])
+            let algorithm = der(0x30, [b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01", b"\x05\x00"])
+            .Some(SigningKey { id: move id, family: .Rsa, der: der(0x30, [algorithm, der(0x03, [[0], numbers])]) })
+        },
+        "EC" => {
+            let curve = key.str_or("crv", "")?
+            if curve != "P-256" && curve != "P-384" { return .None }
+            let size: u64 = if curve == "P-256" { 32 } else { 48 }
+            let x = base64url(key.str_or("x", "")?)?
+            let y = base64url(key.str_or("y", "")?)?
+            if x.len() != size || y.len() != size { return .None }
+            let name: Vec<u8> = if curve == "P-256" { b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07" } else { b"\x06\x05\x2b\x81\x04\x00\x22" }
+            let algorithm = der(0x30, [b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01", name])
+            .Some(SigningKey { id: move id, family: if curve == "P-256" { .P256 } else { .P384 }, der: der(0x30, [algorithm, der(0x03, [[0, 4], x, y])]) })
+        },
+        _ => .None,
+    }
+}
+
+pub fn read_keys(text: [u8]) -> Vec<SigningKey> fails { std.json.Bad } {
+    let keys: Vec<SigningKey> = []
+    let list = std.json.Cursor.new(text).field("keys")?
+    while list.next_elem()? is .Some(each) {
+        if read_key(each)? is .Some(key) { keys.push(key) }
+    }
+    keys
+}
+
+// Tokens
+
+pub enum Verdict {
+    Good { caller: str, permissions: Vec<str> }
+    Bad { why: str }
+    /// The keys or the issuer do not match. Newer ones might.
+    Stale { why: str }
+}
+
+/// A token in the value of an `Authorization` header.
+pub fn bearer_of(value: str) -> str {
+    let parts = value.split(" ")
+    if parts.len() < 2 || !std.text.eq_ignore_ascii_case(parts[0], "Bearer") { return "" }
+    value[7..].trim().clone()
+}
+
+/// Whether `token` at least looks like one. Others cost the provider no question.
+pub fn is_token(token: str) -> bool { token.len() <= 16_384 && read_head(token).is_some() }
+
+/// The algorithm and the key's ID.
+priv fn read_head(token: str) -> Option<(str, str)> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let text = base64url(parts[0])?
+    let head = std.json.Cursor.new(text)
+    try { .Some((head.str_or("alg", "")?, head.str_or("kid", "")?)) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The family of an algorithm and the bits of its digest. There is no `none` here, and no shared secret.
+priv fn algorithm(name: str) -> Option<(Family, u64)> {
+    match name {
+        "RS256" => .Some((.Rsa, 256)),
+        "RS384" => .Some((.Rsa, 384)),
+        "RS512" => .Some((.Rsa, 512)),
+        "ES256" => .Some((.P256, 256)),
+        "ES384" => .Some((.P384, 384)),
+        _ => .None,
+    }
+}
+
+/// Checks a token at the time `now`, in seconds since 1970.
+pub fn Tokens.check(tokens: Tokens, token: str, now: f64) -> Verdict needs { OpenSsl } {
+    let .Some(head) = read_head(token) else { return .Bad("The token is malformed.") }
+    let .Some(used) = algorithm(head.0) else { return .Bad("The token is signed with an algorithm that is not accepted.") }
+    let parts = token.split(".")
+    let .Some(raw) = base64url(parts[2]) else { return .Bad("The token is malformed.") }
+    let signature = if used.0 == .Rsa { move raw } else {
+        // Two numbers side by side, which OpenSSL wants in DER.
+        let half: u64 = if used.0 == .P256 { 32 } else { 48 }
+        if raw.len() != 2 * half { return .Stale("None of the identity provider's keys signed the token.") }
+        der(0x30, [der_number(raw[0..half]), der_number(raw[half..])])
+    }
+    let signed: [u8] = token
+    let data = signed[0..parts[0].len() + 1 + parts[1].len()]
+    // Without a key of that name, any of them may have signed it.
+    let is_named = !head.1.is_empty() && tokens.keys.any({ key => key.family == used.0 && key.id == head.1 })
+    let is_good = false
+    for key in tokens.keys {
+        if is_good || key.family != used.0 || (is_named && key.id != head.1) { continue }
+        is_good = is_signed(tokens.crypto, key.der, used.1, signature, data)
+    }
+    if !is_good { return .Stale("None of the identity provider's keys signed the token.") }
+    let .Some(text) = base64url(parts[1]) else { return .Bad("The token is malformed.") }
+    try { check_claims(tokens.rules, tokens.issuer, std.json.Cursor.new(text), now)? } catch { std.json.Bad { .. } => .Bad("The token is invalid.") }
+}
+
+priv fn check_claims(rules: TokenRules, issuer: str, claims: std.json.Cursor, now: f64) -> Verdict fails { std.json.Bad } {
+    let .Some(expires) = number_claim(claims, "exp")? else { return .Bad("The token lacks its expiry, audience, or issuer.") }
+    if expires < now - SKEW { return .Bad("The token has expired, or the clocks differ.") }
+    if number_claim(claims, "nbf")? is .Some(from) { if from > now + SKEW { return .Bad("The token is not valid yet, or the clocks differ.") } }
+    let audiences = claim(claims, "aud")?
+    if !audiences.contains(rules.audience) { return .Bad("The token is for another audience.") }
+    let issuers = claim(claims, "iss")?
+    if issuers.len() != 1 || issuers[0] != issuer { return .Stale("The token is from another issuer.") }
+    let callers = claim(claims, rules.caller_claim)?
+    if callers.len() != 1 || !is_identifier(callers[0]) { return .Bad("The token does not name one valid caller.") }
+    let permissions = claim(claims, rules.permission_claim)?
+    if rules.permission_claim == "scope" || rules.permission_claim == "scp" {
+        let words: Vec<str> = []
+        for value in permissions { for word in value.split(" ") { if !word.is_empty() { words.push(word.clone()) } } }
+        permissions = move words
+    }
+    .Good { caller: callers[0].clone(), permissions: move permissions }
+}
+
+priv fn number_claim(claims: std.json.Cursor, name: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(value) = claims.opt_field(name)? else { return .None }
+    if value.kind()? is .Null { return .None }
+    .Some(value.as_f64()?)
+}
+
+/// A claim's values as text, one for each item of a list.
+priv fn claim(claims: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let values: Vec<str> = []
+    let .Some(value) = claims.opt_field(name)? else { return values }
+    if !(value.kind()? is .Array) { values.push(claim_text(value)?); return values }
+    while value.next_elem()? is .Some(each) { values.push(claim_text(each)?) }
+    values
+}
+
+priv fn claim_text(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    match value.kind()? {
+        .Str => value.as_str()?,
+        .Null => "",
+        _ => std.text.from_utf8_lossy(value.raw()?),
+    }
+}
+
+// Reading the keys
+
+/// Whether newer keys are on their way. They are not when that has only just failed.
+pub fn Tokens.ask(mut tokens: Tokens, now: u64) -> bool {
+    if tokens.wanted || tokens.pid != 0 { return true }
+    if tokens.failed > 0 && now - tokens.failed < RETRY_AFTER { return false }
+    tokens.wanted = true
+    true
+}
+
+/// What somebody has to do whose token does not match these keys: wait for newer ones, if there may be some.
+pub fn Tokens.ask_again(mut tokens: Tokens, now: u64) -> bool {
+    if tokens.wanted || tokens.pid != 0 { return true }
+    if tokens.forced > 0 && now - tokens.forced < FORCED_AFTER { return false }
+    if !tokens.ask(now) { return false }
+    tokens.forced = now
+    true
+}
+
+pub fn Tokens.is_old(tokens: Tokens, now: u64) -> bool { now - tokens.fetched >= REFRESH_AFTER }
+
+/// Goes on with reading the keys, and says whether that has ended, one way or the other.
+pub fn Tokens.tend(mut tokens: Tokens, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Random, std.sys.Stdio }
+{
+    if tokens.pid == 0 {
+        if !tokens.wanted { return false }
+        tokens.wanted = false
+        tokens.since = now
+        tokens.next_issuer = ""
+        return !tokens.start("${tokens.rules.authority}/.well-known/openid-configuration", now)
+    }
+    if end_of(tokens.pid).is_none() {
+        if now - tokens.since < FETCH_TIME { return false }
+        tokens.end()
+        return tokens.give_up("no answer within ${FETCH_TIME / SECOND} s", now)
+    }
+    tokens.end()
+    let answer = std.sys.Fs.read(tokens.file) ?? []
+    let said = std.text.from_utf8_lossy(std.sys.Fs.read("${tokens.file}.err") ?? [])
+    tokens.clean()
+    let body = body_of(answer) ?? {
+        let lines = said.trim().split("\n")
+        return tokens.give_up(if answer.len() > 0 { "its answer is not a document" } else { "no answer: ${lines[lines.len() - 1].trim()}" }, now)
+    }
+    if tokens.next_issuer.is_empty() {
+        let found = std.json.Cursor.new(body)
+        let issuer = found.str_or("issuer", "") ?? ""
+        let address = found.str_or("jwks_uri", "") ?? ""
+        if issuer.is_empty() || address.is_empty() { return tokens.give_up("the metadata has no issuer or no jwks_uri", now) }
+        tokens.next_issuer = move issuer
+        return !tokens.start(address, now)
+    }
+    let keys = read_keys(body) ?? { return tokens.give_up("its keys cannot be read", now) }
+    std.sys.Stdio.eprintln("Read ${keys.len()} signing key(s) of ${tokens.next_issuer}")
+    tokens.keys = move keys
+    tokens.issuer = tokens.next_issuer.clone()
+    tokens.fetched = now
+    tokens.number += 1
+    tokens.failed = 0
+    true
+}
+
+priv fn Tokens.give_up(mut tokens: Tokens, why: str, now: u64) -> bool needs { std.sys.Stdio } {
+    tokens.failed = std.num.max(now, 1)
+    tokens.forced = 0
+    std.sys.Stdio.eprintln("The identity provider's metadata could not be read from ${tokens.rules.authority}: $why. The next attempt is in ${RETRY_AFTER / SECOND} s at the earliest.")
+    true
+}
+
+/// Ends the process and waits for it, which takes no time once it is killed.
+pub fn Tokens.end(mut tokens: Tokens) needs { std.sys.ProcSys } {
+    if tokens.pid == 0 { return }
+    let _ = std.sys.ProcSys.kill(0 - tokens.pid, std.sys.SIGKILL)
+    reap(tokens.pid)
+    tokens.pid = 0
+}
+
+pub fn Tokens.clean(mut tokens: Tokens) needs { std.sys.Fs } {
+    if tokens.file.is_empty() { return }
+    std.sys.Fs.remove(tokens.file) ?? ()
+    std.sys.Fs.remove("${tokens.file}.err") ?? ()
+}
+
+/// Starts OpenSSL as a client. It checks the certificate against those of the system, or of SSL_CERT_FILE.
+priv fn Tokens.start(mut tokens: Tokens, url: str, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(address) = address_of(url) else { let _ = tokens.give_up("$url is not an https address", now); return false }
+    let place = if address.port == "443" { address.host.clone() } else { "${address.host}:${address.port}" }
+    let request = "GET ${address.path} HTTP/1.1\r\nHost: $place\r\nAccept: application/json\r\nUser-Agent: reports-server\r\nConnection: close\r\n\r\n"
+    tokens.file = "/tmp/.reports-keys-${new_trace("")[3..19]}"
+    let client = std.sys.command("/bin/sh")
+    // No part of the address is read by the shell.
+    let script = "umask 077; request=$$1; shift; printf '%s' \"$$request\" | openssl s_client -quiet -verify_return_error \"$$@\" 2>\"$$0.err\" | head -c 10485760 >\"$$0\""
+    for argument in ["-c", script, tokens.file.clone(), request, "-connect", "${address.host}:${address.port}"] { std.sys.arg(mut client, argument) }
+    let first: u8 = address.host.byte(address.host.len() - 1)
+    // A name never ends in a digit, and an address in numbers has no name to send.
+    if first == ']' || std.text.is_ascii_digit(first) {
+        let number = address.host.replace("[", "").replace("]", "")
+        for argument in ["-noservername", "-verify_ip", number] { std.sys.arg(mut client, argument) }
+    } else {
+        for argument in ["-servername", address.host.clone(), "-verify_hostname", address.host.clone()] { std.sys.arg(mut client, argument) }
+    }
+    let environment: Vec<str> = []
+    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] { if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") } }
+    client.env = .Some(move environment)
+    try {
+        let child = std.sys.spawn_io(client, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => { tokens.pid = pid.to_i32() },
+            .Err(refused) => {
+                let std.sys.IoDetachError { child: still, error } = move refused
+                std.sys.IoChild.abort(move still)
+                fail error
+            },
+        }
+        true
+    } catch {
+        std.sys.IoError { path, kind } => { let _ = tokens.give_up("OpenSSL did not start: $kind $path", now); false },
+    }
+}
+
+/// The body of a whole HTTP response with a document, or nothing.
+pub fn body_of(answer: [u8]) -> Option<Vec<u8>> {
+    let end = std.bytes.find(answer, 0, answer.len(), b"\r\n\r\n")
+    if end == answer.len() { return .None }
+    let lines = std.text.ascii_lower_str(std.text.from_utf8_lossy(answer[0..end])).split("\r\n")
+    if !lines[0].starts_with("http/1.") || !lines[0].contains(" 200") { return .None }
+    let start = end + 4
+    for i in 1..lines.len() {
+        let line = lines[i].replace(" ", "")
+        if line == "transfer-encoding:chunked" {
+            return match join_chunks(answer, start, 10_485_760) { .Whole { body, end: _ } => .Some(body), _ => .None }
+        }
+        if line.starts_with("content-length:") {
+            let length = std.num.parse_u64(line[15..]) ?? return .None
+            // Less than announced: the connection was cut.
+            return if answer.len() - start < length { .None } else { .Some(answer[start..start + length].to_vec()) }
+        }
+    }
+    .Some(answer[start..].to_vec())
+}
+
+test "an address is taken apart" {
+    let address = address_of("https://login.example:8443/tenant/v2.0") ?? return
+    assert address.host == "login.example" && address.port == "8443" && address.path == "/tenant/v2.0"
+    let short = address_of("https://[::1]") ?? return
+    assert short.host == "[::1]" && short.port == "443" && short.path == "/"
+    for bad in ["http://a", "https://", "https://a b", "https://u:p@a", "https://a?x", "https://a:0", "https://a:x", "https://-connect", "https://a/#x", "ftp://a"] { assert address_of(bad).is_none() }
+}
+
+test "only a whole response counts" {
+    assert std.text.from_utf8_lossy(body_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}") ?? []) == "{}"
+    assert std.text.from_utf8_lossy(body_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n") ?? []) == "{}"
+    assert std.text.from_utf8_lossy(body_of("HTTP/1.0 200 OK\r\n\r\n{}") ?? []) == "{}"
+    for bad in ["", "HTTP/1.1 404 Not Found\r\n\r\n{}", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{", "depth=0 CN"] { assert body_of(bad).is_none() }
+}
+
+test "the bearer scheme is taken in any case" {
+    assert bearer_of("Bearer a.b.c") == "a.b.c" && bearer_of("bearer  a ") == "a"
+    for bad in ["", "Bearer", "Bearer ", "Basic YTpi", "Bearera x"] { assert bearer_of(bad).is_empty() }
+}
+
+priv fn test_tokens() -> Option<Tokens> needs { OpenSsl } {
+    let rules = TokenRules { authority: "https://i", audience: "api", caller_claim: "sub", permission_claim: "roles", convert: "reports.convert", tenants: "reports.tenants" }
+    .Some(Tokens { rules: move rules, crypto: load_crypto()?, issuer: "https://i", keys: read_keys(TEST_KEYS) ?? [] })
+}
+
+test "only what one of the provider's keys has signed is believed" {
+    provide { std.Unsafe } { provide { OpenSsl } {
+        // Where OpenSSL is not installed there is nothing to test.
+        let .Some(tokens) = test_tokens() else { return }
+        assert tokens.keys.len() == 3
+        for token in GOOD_TOKENS {
+            match tokens.check(token, 1500.0) { .Good { caller, permissions } => { assert caller == "app" && permissions.contains("reports.convert") }, _ => { assert false } }
+            // Another signature, other claims, and none.
+            let parts = token.split(".")
+            assert tokens.check("${parts[0]}.${parts[1]}.AAAA${parts[2][4..]}", 1500.0) is .Stale { .. }
+            assert !(tokens.check("${parts[0]}.eyJhIjoxfQ.${parts[2]}", 1500.0) is .Good { .. })
+            assert !(tokens.check("${parts[0]}.${parts[1]}.", 1500.0) is .Good { .. })
+        }
+        for token in BAD_TOKENS { assert !(tokens.check(token, 1500.0) is .Good { .. }) }
+    } }
+}
+
+test "a token is good for its time, audience and issuer" {
+    provide { std.Unsafe } { provide { OpenSsl } {
+        let .Some(tokens) = test_tokens() else { return }
+        let token = GOOD_TOKENS[0]
+        for now in [971.0f64, 2029.0f64] { assert tokens.check(token, now) is .Good { .. } }
+        for now in [969.0f64, 2031.0f64] { assert tokens.check(token, now) is .Bad { .. } }
+        tokens.rules.audience = "API"
+        assert tokens.check(token, 1500.0) is .Bad { .. }
+        tokens.rules.audience = "api"
+        tokens.issuer = "https://i/"
+        assert tokens.check(token, 1500.0) is .Stale { .. }
+    } }
+}
+
+test "forged tokens ask the provider for new keys only now and then" {
+    provide { std.Unsafe } { provide { OpenSsl } {
+        let .Some(tokens) = test_tokens() else { return }
+        assert tokens.ask_again(10 * SECOND)
+        tokens.wanted = false
+        assert !tokens.ask_again(300 * SECOND)
+        assert tokens.ask_again(310 * SECOND)
+        tokens.wanted = false
+        tokens.failed = 400 * SECOND
+        assert !tokens.ask(404 * SECOND) && tokens.ask(405 * SECOND)
+    } }
+}

@@ -1,6 +1,7 @@
 # The Reports server in Blood, next to the same Chrome as the Rust server has.
 #   docker build -f blood/Dockerfile -t reports-server-blood .
-ARG RUST_IMAGE=rustexp-next:gl159
+# RUST_IMAGE is the image to start from. By default it is a published one, 0.27.0-preview.1 with Chrome 159.
+ARG RUST_IMAGE=ghcr.io/atlitech/reports-server@sha256:40e2285ac8720d23b0ee894827df896e86f2bebd4f533be745f1e4ed2d44b0b6
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS build
 ARG TARGETARCH
 ARG BLOOD_VERSION=0.0.20

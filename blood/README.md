@@ -12,8 +12,8 @@ Both servers run the same tests (`rust/conformance`) and the same race (`rust/be
 
 ### Behaviour
 
-The Blood server runs 224 of the shared tests; those for gateway mode, JWT, allow-listed images and tracing are left out, because it
-has none of that. The Rust server is the reference.
+The Blood server runs 250 of the shared tests with `blood/test.sh IMAGE`; those for gateway mode, allow-listed images and tracing are
+left out, because it has none of that. The Rust server is the reference.
 
 | Image | Tests passed | What was new |
 | ---: | ---: | --- |
@@ -29,6 +29,7 @@ has none of that. The Rust server is the reference.
 | 12 | 217 of 224 | Chrome is replaced, closed when idle, and explained when it fails; frames, full disks, OpenAPI |
 | 13 | 219 of 224 | messages from Chrome that are too long are skipped |
 | 14 | 219 of 224 | a Chrome that opens no page is replaced at once |
+| 17 | 243 of 250 | access tokens, rules for settings, the drain delay, the age of connections; 26 more tests |
 
 ### Race against the Rust server
 
@@ -51,24 +52,41 @@ Nearly all of the memory and the CPU time is Chrome's, which is why a server tha
 - Image 14 took longer from its start until it was ready in one of three scenarios (+37%, +3 to +123). Over all three no difference
   could be shown (+14%, −2 to +72).
 
-The program is 0.9 MB, Rust's 10 MB. It has about 3,400 lines, tests included, and does much less.
+The program is 1 MB, Rust's 10 MB. It has about 4,150 lines, tests included, and does much less.
 
-The five that fail:
+The seven that fail:
 
+- Three need gateway mode.
 - Two run Chrome over a WebSocket, which this server does not do.
 - One expects a port of the server's own proxy. This one points Chrome at a port where nobody listens.
-- One is about gateway mode.
 - One breaks Chrome at a moment when this server has a page in reserve, so that the next conversion still succeeds. That it gets unready
   after that, and ready again once Chrome works, was checked by hand.
 
+`blood/check-tokens.ts IMAGE` checks what the shared tests do not: that signing keys are only taken from an identity provider with a
+trusted certificate for its own name.
+
+### Building
+
+In seconds, on an Apple M1 Max with every download done before.
+
+| | Rust | Blood |
+| --- | ---: | ---: |
+| Release, from scratch | 100 | 1.8 |
+| Release, after a change of one line | 63 to 68 | 0.8 |
+| The same with Rust's `quick` profile | 44 and 1.4 | |
+| Debug, from scratch, and after a change | 28 and 1.7 | 1.8 and 0.5 |
+| Only checked, from scratch, and after a change | 21 and 0.7 | 2.4 and 0.1 |
+
+It is not the same work: Rust compiled 36,000 lines and 313 packages with its most thorough optimization, Blood 3,400 lines.
+
 ## What is missing
 
-- JWT, allow-listed images, gateway mode, tracing
-- The shared tests for startup settings, rolling updates and the details of the OpenAPI document have not been run yet.
+- Allow-listed images, gateway mode, tracing
+- Access tokens signed with PS256 and its like. Signatures are checked by OpenSSL, and not by Blood's own cryptography.
+- Redirects of the identity provider are not followed.
 - It hangs with desktop Chrome on macOS.
-- The image needs one of the Rust server to start from.
 
-`test_what_comes_after_the_print_is_harmless` failed once in 54 runs, with an image before 9, and why is not known.
+`test_what_comes_after_the_print_is_harmless` failed once in 57 runs, with an image before 9, and why is not known.
 
 ## Running it
 
@@ -80,8 +98,9 @@ The compiler comes from the installer in Blood's repository. In this directory:
 
 In the directory above, with Docker:
 
-    docker build -t reports-server-blood --build-arg RUST_IMAGE=<an image of the Rust server> -f blood/Dockerfile .
-    bun rust/conformance/run.ts --image reports-server-blood -j 3 -k test_static
+    docker build -t reports-server-blood -f blood/Dockerfile .
+    blood/test.sh reports-server-blood
+    blood/check-tokens.ts reports-server-blood
     bun rust/bench/compare.ts --base <an image of the Rust server> --candidate reports-server-blood --only load
 
-The image is the Rust server's with the program replaced, so that the comparison is one of servers and not of Chromes.
+The image is the Rust server's (by default the published 0.27.0-preview.1) with the program replaced, so that the comparison is one of servers and not of Chromes.
