@@ -86,7 +86,7 @@ It is not the same work: Rust compiled 36,000 lines and 313 packages with its mo
 - Redirects of the identity provider are not followed.
 - It hangs with desktop Chrome on macOS.
 
-`test_what_comes_after_the_print_is_harmless` failed once in 57 runs, with an image before 9, and why is not known.
+`test_what_comes_after_the_print_is_harmless` failed once in 56 runs, with an image before 9, and why is not known.
 
 ## Running it
 
