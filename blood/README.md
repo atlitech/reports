@@ -1,6 +1,6 @@
 # The Reports server in Blood
 
-An experiment: the same server as in [`rust/`](../rust), in the language [Blood](https://github.com/anomalyco/blood) 0.0.20, to
+An experiment: the same server as in [`rust/`](../rust), in the language [Blood](https://github.com/anomalyco/blood) 0.0.22, to
 see how far it gets and how it compares. It is not for production. Blood is at an early stage, and its cryptography has not been
 audited.
 
@@ -30,6 +30,7 @@ left out, because it has none of that. The Rust server is the reference.
 | 13 | 219 of 224 | messages from Chrome that are too long are skipped |
 | 14 | 219 of 224 | a Chrome that opens no page is replaced at once |
 | 17 | 243 of 250 | access tokens, rules for settings, the drain delay, the age of connections; 26 more tests |
+| 18 | 243 of 250 | Blood 0.0.22; all images before had 0.0.20 |
 
 ### Race against the Rust server
 
@@ -67,7 +68,7 @@ trusted certificate for its own name.
 
 ### Building
 
-In seconds, on an Apple M1 Max with every download done before.
+In seconds, on an Apple M1 Max with every download done before, with Blood 0.0.20.
 
 | | Rust | Blood |
 | --- | ---: | ---: |

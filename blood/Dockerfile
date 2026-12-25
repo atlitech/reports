@@ -4,7 +4,7 @@
 ARG RUST_IMAGE=ghcr.io/atlitech/reports-server@sha256:40e2285ac8720d23b0ee894827df896e86f2bebd4f533be745f1e4ed2d44b0b6
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS build
 ARG TARGETARCH
-ARG BLOOD_VERSION=0.0.20
+ARG BLOOD_VERSION=0.0.22
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld libc6-dev && rm -rf /var/lib/apt/lists/*
 # The installer checks the download against the release's checksums.
 RUN curl -fsSLo /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \

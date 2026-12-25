@@ -50,8 +50,8 @@ pub fn read_document(body: [u8]) -> Document fails { Invalid, Fault, std.json.Ba
     let left = 0.4
     let right = 0.4
     let margins_key = spelling(options, "margins")?
-    if options.opt_field(margins_key)? is .Some(margins) {
-        if margins.kind()? is .Null { margins = std.json.Cursor.new(b"{}") }
+    if options.opt_field(margins_key)? is .Some(given) {
+        let margins = if given.kind()? is .Null { std.json.Cursor.new(b"{}") } else { given }
         top = number_option(margins, "top")? ?? top
         bottom = number_option(margins, "bottom")? ?? bottom
         left = number_option(margins, "left")? ?? left
