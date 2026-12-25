@@ -14,6 +14,10 @@ pub struct Server {
     jobs: Vec<Job> = []
     pages: Vec<Page> = []
     tokens: Tokens
+    /// The assets that are fetched, and the addresses of their names.
+    fetches: Vec<Fetch> = []
+    lookups: Vec<Lookup> = []
+    tls: Tls = Tls {}
     browser: Browser
     browsers: u64 = 0
     /// How often Chrome failed in a row, and when to try again.
@@ -108,6 +112,9 @@ priv fn run(move settings: Settings)
         let crypto = load_crypto() ?? { fail std.sys.IoError { path: "libcrypto.so.3 (OpenSSL checks the tokens)", kind: .NotFound } }
         s.tokens = Tokens { rules: rules.clone(), crypto }
     }
+    if s.settings.assets.origins.any({ origin => origin.starts_with("https:") }) {
+        s.tls = load_tls() ?? { fail std.sys.IoError { path: "libssl.so.3 (OpenSSL fetches assets with https)", kind: .NotFound } }
+    }
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         keep_browser(mut s, mut poll)
@@ -117,6 +124,8 @@ priv fn run(move settings: Settings)
         let client = watch_clients(mut s, now)
         if client < std.u64.MAX { wait = .Some(std.num.min(wait ?? std.u64.MAX, client - now)) }
         if chores(mut s, now) is .Some(at) { wait = .Some(std.num.min(wait ?? std.u64.MAX, if at > now { at - now } else { 0 })) }
+        let asset = tend_assets(mut s, mut poll, now)
+        if asset < std.u64.MAX { wait = .Some(std.num.min(wait ?? std.u64.MAX, if asset > now { asset - now } else { 0 })) }
         // In this order: a client that has taken its part of a PDF makes the server ask Chrome for the next.
         flush_clients(mut s, mut poll)
         flush_browser(mut s.browser, mut poll)
@@ -135,13 +144,14 @@ priv fn run(move settings: Settings)
                 SIGNALS => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { leave(mut s, mut poll, now) },
                 FROM_CHROME => read_browser(mut s, mut poll),
                 TO_CHROME => {},
-                client => if event.readable || event.hangup || event.error { read_client(mut s, client) },
+                client => if wake_fetch(mut s, client) {} else if event.readable || event.hangup || event.error { read_client(mut s, client) },
             }
         }
     }
     s.tokens.end()
     s.tokens.clean()
     end_browser(mut s, mut poll)
+    forget_assets(mut s, mut poll)
     std.sys.Poll.close(mut poll) ?? ()
 }
 
@@ -312,7 +322,7 @@ priv fn make_nonblocking(raw: i32) needs { std.sys.Net } fails { std.sys.IoError
     match done { .Ok(_) => (), .Err(error) => fail error }
 }
 
-priv fn close_raw(raw: i32) needs { std.sys.Net } {
+pub fn close_raw(raw: i32) needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
     std.sys.Net.close_quiet(move fd)
 }

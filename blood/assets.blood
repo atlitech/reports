@@ -1,0 +1,808 @@
+/// Images, style sheets, fonts and scripts from the origins that the server's settings approve. The server fetches them itself
+/// and hands them to Chrome, which has no network. Each connection goes to an address that was checked before, and nothing
+/// in a request tells of the document, the browser or the server.
+namespace reports
+
+pub struct AssetRules {
+    /// The approved origins, as `origin_of` writes them. Without any, nothing is fetched.
+    origins: Vec<str> = []
+    /// For one conversion: requests, redirects included, and bytes. Then the bytes of one asset, and its time.
+    max_requests: u64 = 100
+    max_total: u64 = 52_428_800
+    max_bytes: u64 = 10_485_760
+    timeout: u64 = 15_000_000_000
+}
+
+/// The addresses of one name, for one page. They are looked up by a process of its own, because that can take seconds.
+pub struct Lookup {
+    page: u64
+    name: str
+    /// The process, or 0 once it has ended.
+    pid: i32
+    file: str
+    /// All of them, if every one is public, or else none.
+    addresses: Vec<std.sys.IpAddr> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Waiting, Looking, Connecting, Greeting, Sending, Receiving }
+
+/// An asset on its way.
+pub struct Fetch {
+    /// Also the token of its connection.
+    id: u64
+    page: u64
+    /// What Chrome calls the request.
+    request: str
+    method: str
+    /// Whether it shows in the PDF, which has to wait for it.
+    awaited: bool
+    since: u64
+    url: std.url.Url
+    redirects: u64 = 0
+    stage: Stage = .Waiting
+    addresses: Vec<std.sys.IpAddr> = []
+    /// How many of them were tried, and when to try the next.
+    tried: u64 = 0
+    next_at: u64 = 0
+    /// Its connection, or -1, and what it is watched for.
+    fd: i32 = -1
+    watched: Watch = .Nothing
+    /// Something has happened on the connection.
+    awake: bool = false
+    /// OpenSSL's `SSL`, or 0.
+    secure: u64 = 0
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    rx: std.bytes.Bytes
+    /// The response up to its body, once it is there.
+    answer: Option<Answer> = .None
+    /// Where the next chunk begins, and the bytes of the body before it.
+    chunk: u64 = 0
+    length: u64 = 0
+    /// The bytes of the body that the page's account has.
+    counted: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Watch { Nothing, Reading, Writing }
+
+@derive(Copy, Eq, Show)
+priv enum Went {
+    /// Something else has to happen first.
+    Waits
+    Goes
+    Denied
+    Whole
+}
+
+/// How the end of a body is told.
+@derive(Copy, Eq, Show)
+priv enum Framing { Length(u64), Chunked, Closed }
+
+pub struct Answer {
+    status: u64
+    /// Where the body begins.
+    start: u64
+    kind: str
+    location: str
+    framing: Framing
+}
+
+const MAX_REDIRECTS: u64 = 5
+const MAX_CONNECTIONS: u64 = 4
+const MAX_HEAD: u64 = 16_384
+/// After that long without a connection the next address is tried as well.
+const NEXT_ADDRESS: u64 = 2_000_000_000
+/// Printing loads what only the print needs, but Chrome waits just two seconds for it. An asset that took nearly as long may
+/// have come too late.
+const PRINT_PATIENCE: u64 = 1_500_000_000
+
+pub const REFUSED: str = "The document requested an external resource or navigation denied by the rendering network policy."
+
+// What may be fetched
+
+/// The address of something on the web, without a user name or password.
+priv fn web_url(text: str) -> Option<std.url.Url> {
+    let url = std.url.parse(text) ?? return .None
+    if (url.scheme != "http" && url.scheme != "https") || !url.userinfo.is_empty() || url.host.is_empty() || url.port == .Some(0) { return .None }
+    .Some(url)
+}
+
+priv fn port_of(url: std.url.Url) -> u16 { url.port ?? if url.scheme == "https" { 443 } else { 80 } }
+
+/// Scheme, host and port. The parser has written the host in the one way there is for it.
+priv fn origin_of(url: std.url.Url) -> str { "${url.scheme}://${url.host}:${port_of(url)}" }
+
+/// The origin that a setting names, or nothing if it names more, or anything else.
+pub fn read_origin(text: str) -> Option<str> {
+    let url = web_url(text)?
+    if url.path != "/" || url.query is .Some(_) || url.fragment is .Some(_) { return .None }
+    let host: [u8] = url.host
+    if host[0] != '[' { for c in host { if !(std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_') { return .None } } }
+    .Some(origin_of(url))
+}
+
+/// Where to fetch `text` from, if the rules allow it.
+priv fn approve(rules: AssetRules, text: str) -> Option<std.url.Url> {
+    if rules.origins.is_empty() { return .None }
+    let url = web_url(text)?
+    if rules.origins.contains(origin_of(url)) { .Some(url) } else { .None }
+}
+
+/// Whether an address belongs to the public Internet. It knows nothing of the routes where the server runs, so rules for what
+/// may leave are still needed there.
+pub fn is_public(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(four) => { let o = four.octets(); is_public_v4(o[0], o[1], o[2], o[3]) },
+        .V6(six) => {
+            let o = six.octets()
+            let zeros: u64 = 0
+            while zeros < 10 && o[zeros] == 0 { zeros += 1 }
+            // An IPv4 address in the clothes of an IPv6 one.
+            if zeros == 10 && o[10] == 255 && o[11] == 255 { return is_public_v4(o[12], o[13], o[14], o[15]) }
+            let first = o[0].to_u64() * 256 + o[1].to_u64()
+            let second = o[2].to_u64() * 256 + o[3].to_u64()
+            first >= 0x2000 && first < 0x4000
+                && !(first == 0x2001 && (second < 0x0200 || second == 0x0db8))
+                && first != 0x2002
+                && !(first == 0x3fff && second < 0x1000)
+        },
+    }
+}
+
+priv fn is_public_v4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    !(a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 100 && b >= 64 && b <= 127)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        // Azure's own address looks public, but services of the host answer there.
+        || (a == 168 && b == 63 && c == 129 && d == 16))
+}
+
+/// The address that a host is, if it is not a name.
+priv fn literal(host: str) -> Option<std.sys.IpAddr> {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    try { .Some(std.sys.IpAddr.parse(bare)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The addresses in what `getent ahosts` wrote. One that is not public, or cannot be read, spoils them all: whoever answers
+/// with both kinds is up to something.
+priv fn public_addresses(text: str) -> Vec<std.sys.IpAddr> {
+    let addresses: Vec<std.sys.IpAddr> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let .Some(address) = literal(line.split(" ")[0]) else { return [] }
+        if !is_public(address) { return [] }
+        if !addresses.contains(address) { addresses.push(address) }
+    }
+    addresses
+}
+
+// Requests
+
+/// Chrome holds a request back, and asks what to do with it. Returns whether the document may go on.
+pub fn judge_request(mut s: Server, page: u64, session: str, parameters: std.json.Cursor) -> bool needs { std.sys.Clock } fails { std.json.Bad } {
+    let request = parameters.field("request")?
+    let kind = parameters.str_or("resourceType", "")?
+    let method = request.str_or("method", "")?
+    // Never a document: a page could go anywhere then, and the server would print any address.
+    if kind == "Document" || (method != "GET" && method != "HEAD") { return false }
+    let .Some(url) = approve(s.settings.assets, request.str_or("url", "")?) else { return false }
+    let .Some(at) = s.pages.find_index { each => each.id == page } else { return false }
+    if !spend_request(mut s, at) { return false }
+    let awaited = kind == "Image" || kind == "Stylesheet" || kind == "Font" || kind == "Script"
+    if awaited { s.pages[at].assets += 1 }
+    let id = s.take_id()
+    s.fetches.push(Fetch {
+        id, page, request: parameters.str_or("requestId", "")?, method: move method, awaited, since: std.sys.Clock.now(), url: move url
+        tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new()
+    })
+    true
+}
+
+priv fn spend_request(mut s: Server, at: u64) -> bool {
+    if s.pages[at].asked_for >= s.settings.assets.max_requests { return false }
+    s.pages[at].asked_for += 1
+    true
+}
+
+/// Something has happened on a connection. Says whether it is that of an asset.
+pub fn wake_fetch(mut s: Server, token: u64) -> bool {
+    let .Some(i) = s.fetches.find_index { fetch => fetch.id == token } else { return false }
+    s.fetches[i].awake = true
+    true
+}
+
+/// Goes on with every asset as far as it goes, and returns when to look again.
+pub fn tend_assets(mut s: Server, mut poll: std.sys.Poller, now: u64) -> u64
+    needs { OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Random }
+{
+    if s.fetches.is_empty() && s.lookups.is_empty() { return std.u64.MAX }
+    forget_assets(mut s, mut poll)
+    let next: u64 = std.u64.MAX
+    for i in 0..s.lookups.len() {
+        if s.lookups[i].pid == 0 { continue }
+        if end_of(s.lookups[i].pid).is_none() { continue }
+        reap(s.lookups[i].pid)
+        s.lookups[i].pid = 0
+        s.lookups[i].addresses = public_addresses(std.text.from_utf8_lossy(std.sys.Fs.read(s.lookups[i].file) ?? []))
+        std.sys.Fs.remove(s.lookups[i].file) ?? ()
+    }
+    let i: u64 = 0
+    while i < s.fetches.len() {
+        let went = if now - s.fetches[i].since >= s.settings.assets.timeout { Went.Denied } else { Went.Goes }
+        while went == .Goes { went = take_step(mut s, mut poll, i, now) }
+        if went == .Waits {
+            next = std.num.min(next, s.fetches[i].since + s.settings.assets.timeout)
+            if s.fetches[i].next_at > now { next = std.num.min(next, s.fetches[i].next_at) }
+            i += 1
+            continue
+        }
+        let page = s.fetches[i].page
+        if went == .Whole { supply(mut s, i) }
+        let _ = drop_fetch(mut s, mut poll, i)
+        if went == .Denied {
+            if s.job_at(page) is .Some(job) { fail_job(mut s, job, .PolicyDenied, REFUSED) }
+            forget_assets(mut s, mut poll)
+        }
+        // Others may have waited for its place.
+        i = 0
+    }
+    // Most take a few milliseconds, and there is nothing to watch but the process.
+    if s.lookups.any({ lookup => lookup.pid != 0 }) { next = std.num.min(next, now + 2_000_000) }
+    next
+}
+
+/// Ends what belongs to pages that are gone.
+pub fn forget_assets(mut s: Server, mut poll: std.sys.Poller) needs { OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.ProcSys } {
+    let i: u64 = 0
+    while i < s.fetches.len() {
+        let page = s.fetches[i].page
+        if s.pages.any({ each => each.id == page && !each.closing }) { i += 1 } else { drop_fetch(mut s, mut poll, i) }
+    }
+    let n: u64 = 0
+    while n < s.lookups.len() {
+        let page = s.lookups[n].page
+        if s.pages.any({ each => each.id == page && !each.closing }) { n += 1; continue }
+        if s.lookups[n].pid != 0 {
+            let _ = std.sys.ProcSys.kill(0 - s.lookups[n].pid, std.sys.SIGKILL)
+            reap(s.lookups[n].pid)
+            std.sys.Fs.remove(s.lookups[n].file) ?? ()
+        }
+        let _ = s.lookups.swap_remove(n) ?? { return }
+    }
+}
+
+priv fn drop_fetch(mut s: Server, mut poll: std.sys.Poller, i: u64) needs { OpenSsl, std.sys.Net, std.sys.Poll } {
+    hang_up(s.tls, mut s.fetches[i], mut poll)
+    let _ = s.fetches.swap_remove(i) ?? { return }
+}
+
+priv fn hang_up(tls: Tls, mut fetch: Fetch, mut poll: std.sys.Poller) needs { OpenSsl, std.sys.Net, std.sys.Poll } {
+    if fetch.secure != 0 { let _ = OpenSsl.release(tls.free, fetch.secure); fetch.secure = 0 }
+    if fetch.fd < 0 { return }
+    if fetch.watched != .Nothing { std.sys.Poll.deregister(mut poll, fetch.fd) ?? () }
+    close_raw(fetch.fd)
+    fetch.fd = -1
+    fetch.watched = .Nothing
+}
+
+priv fn watch(mut fetch: Fetch, mut poll: std.sys.Poller, what: Watch) -> Went needs { std.sys.Poll } {
+    fetch.awake = false
+    if fetch.watched == what { return .Waits }
+    let interest = std.sys.Interest.of(if what == .Writing { .Writable } else { .Readable })
+    let token = std.sys.Token { raw: fetch.id }
+    let done = try {
+        if fetch.watched == .Nothing { std.sys.Poll.register(mut poll, fetch.fd, token, interest)? } else { std.sys.Poll.modify(mut poll, fetch.fd, token, interest)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    fetch.watched = what
+    if done { .Waits } else { .Denied }
+}
+
+priv fn take_step(mut s: Server, mut poll: std.sys.Poller, i: u64, now: u64) -> Went
+    needs { OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Random }
+{
+    match s.fetches[i].stage {
+        .Waiting => {
+            let origin = origin_of(s.fetches[i].url)
+            let page = s.fetches[i].page
+            let busy: u64 = 0
+            for each in s.fetches { if each.page == page && each.stage != .Waiting && origin_of(each.url) == origin { busy += 1 } }
+            if busy >= MAX_CONNECTIONS { return .Waits }
+            s.fetches[i].stage = .Looking
+            .Goes
+        },
+        .Looking => {
+            if literal(s.fetches[i].url.host) is .Some(address) {
+                if !is_public(address) { return .Denied }
+                s.fetches[i].addresses = [address]
+                return connect(s.tls, mut s.fetches[i], mut poll, now)
+            }
+            let page = s.fetches[i].page
+            let name = s.fetches[i].url.host.clone()
+            // One answer for the whole conversion.
+            let known = s.lookups.find_index { each => each.page == page && each.name == name }
+            let .Some(at) = known else {
+                let .Some(lookup) = look_up(page, name) else { return .Denied }
+                s.lookups.push(lookup)
+                return .Waits
+            }
+            if s.lookups[at].pid != 0 { return .Waits }
+            if s.lookups[at].addresses.is_empty() { return .Denied }
+            s.fetches[i].addresses = s.lookups[at].addresses.clone()
+            connect(s.tls, mut s.fetches[i], mut poll, now)
+        },
+        .Connecting => {
+            if !s.fetches[i].awake {
+                if s.fetches[i].next_at == 0 || now < s.fetches[i].next_at { return .Waits }
+                return connect(s.tls, mut s.fetches[i], mut poll, now)
+            }
+            let fd = std.os.from_raw(s.fetches[i].fd)
+            let is_there = try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = std.os.into_raw(move fd)
+            if !is_there { return connect(s.tls, mut s.fetches[i], mut poll, now) }
+            greet(s.tls, mut s.fetches[i])
+        },
+        .Greeting => {
+            let _ = OpenSsl.make(s.tls.clear_error)
+            let result = OpenSsl.release(s.tls.connect, s.fetches[i].secure)
+            if result == 1 { s.fetches[i].stage = .Sending; return .Goes }
+            wait_for(s.tls, mut s.fetches[i], mut poll, result)
+        },
+        .Sending => send_some(s.tls, mut s.fetches[i], mut poll),
+        .Receiving => receive(mut s, mut poll, i),
+    }
+}
+
+/// Starts to look a name up. It comes from an approved origin, so no document has chosen it.
+priv fn look_up(page: u64, name: str) -> Option<Lookup> needs { std.sys.Process, std.sys.Env, std.sys.Random } {
+    if name.starts_with("-") { return .None }
+    let file = "/tmp/.reports-name-${new_trace("")[3..19]}"
+    let command = std.sys.command("/bin/sh")
+    for argument in ["-c", "umask 077; exec getent ahosts \"$$1\" >\"$$0\"", file.clone(), name.clone()] { std.sys.arg(mut command, argument) }
+    command.env = .Some(plain_environment(["PATH"]))
+    let pid = spawn_group(command, .Null) ?? return .None
+    .Some(Lookup { page, name: name.clone(), pid, file: move file })
+}
+
+/// Connects to the next address that is left.
+priv fn connect(tls: Tls, mut fetch: Fetch, mut poll: std.sys.Poller, now: u64) -> Went needs { OpenSsl, std.sys.Net, std.sys.Poll } {
+    hang_up(tls, mut fetch, mut poll)
+    while fetch.tried < fetch.addresses.len() {
+        let address = std.sys.SocketAddr.from_ip(fetch.addresses[fetch.tried], port_of(fetch.url))
+        fetch.tried += 1
+        fetch.next_at = if fetch.tried < fetch.addresses.len() { now + NEXT_ADDRESS } else { 0 }
+        let started = try std.sys.Net.connect_start(address)
+        match move started {
+            .Err(_) => {},
+            .Ok(.Connected { fd }) => {
+                fetch.fd = std.os.into_raw(move fd)
+                return greet(tls, mut fetch)
+            },
+            .Ok(.InProgress { fd }) => {
+                fetch.fd = std.os.into_raw(move fd)
+                fetch.stage = .Connecting
+                return watch(mut fetch, mut poll, .Writing)
+            },
+        }
+    }
+    .Denied
+}
+
+/// The connection stands. Writes the request, and prepares TLS where the address asks for it.
+priv fn greet(tls: Tls, mut fetch: Fetch) -> Went needs { OpenSsl } {
+    fetch.next_at = 0
+    let place = match fetch.url.port { .Some(port) => "${fetch.url.host}:$port", .None => fetch.url.host.clone() }
+    let query = match fetch.url.query { .Some(text) => "?$text", .None => "" }
+    let line: [u8] = "${fetch.url.path}$query"
+    // The parser has escaped all others. If it had not, somebody could write headers here.
+    for c in line { if c <= 32 || c >= 127 { return .Denied } }
+    fetch.tx.clear()
+    fetch.sent = 0
+    fetch.tx.push_str("${fetch.method} ${fetch.url.path}$query HTTP/1.1\r\nHost: $place\r\nAccept-Encoding: identity\r\n\r\n")
+    fetch.stage = .Sending
+    if fetch.url.scheme != "https" { return .Goes }
+    fetch.secure = tls.open(fetch.fd, fetch.url.host, literal(fetch.url.host).is_some())
+    if fetch.secure == 0 { return .Denied }
+    fetch.stage = .Greeting
+    .Goes
+}
+
+/// What OpenSSL waits for after a call that has not done its work, if it waits.
+priv fn wait_for(tls: Tls, mut fetch: Fetch, mut poll: std.sys.Poller, result: i32) -> Went needs { OpenSsl, std.sys.Poll } {
+    match OpenSsl.ask(tls.get_error, fetch.secure, result) {
+        2 => watch(mut fetch, mut poll, .Reading),
+        3 => watch(mut fetch, mut poll, .Writing),
+        // The certificate, for one, is not that of an authority the system trusts, or not for this name.
+        _ => .Denied,
+    }
+}
+
+priv fn send_some(tls: Tls, mut fetch: Fetch, mut poll: std.sys.Poller) -> Went needs { OpenSsl, std.sys.Net, std.sys.Poll } {
+    while fetch.sent < fetch.tx.len() {
+        if fetch.secure != 0 {
+            let _ = OpenSsl.make(tls.clear_error)
+            let result = OpenSsl.write(tls.write, fetch.secure, fetch.tx.view_of()[fetch.sent..])
+            if result <= 0 { return wait_for(tls, mut fetch, mut poll, result) }
+            fetch.sent += result.to_u64()
+            continue
+        }
+        let fd = std.os.from_raw(fetch.fd)
+        let sent = try std.sys.Net.send_from(fd, fetch.tx, fetch.sent)
+        let _ = std.os.into_raw(move fd)
+        match sent {
+            .Ok(n) => fetch.sent += n,
+            .Err(error) => return if error.kind is .WouldBlock { watch(mut fetch, mut poll, .Writing) } else { .Denied },
+        }
+    }
+    fetch.stage = .Receiving
+    .Goes
+}
+
+/// Reads what has arrived, and looks whether that is all.
+priv fn receive(mut s: Server, mut poll: std.sys.Poller, i: u64) -> Went needs { OpenSsl, std.sys.Net, std.sys.Poll } {
+    let ended = false
+    let before = s.fetches[i].rx.len()
+    if s.fetches[i].secure != 0 {
+        let part: [u8; 16384] = [0; 16384]
+        let _ = OpenSsl.make(s.tls.clear_error)
+        let result = OpenSsl.read(s.tls.read, s.fetches[i].secure, mut part)
+        if result > 0 { s.fetches[i].rx.push_bytes(part[0..result.to_u64()]) }
+        // 6 is an end that the other side has announced. Any other end could be the work of somebody in between.
+        else if OpenSsl.ask(s.tls.get_error, s.fetches[i].secure, result) == 6 { ended = true }
+        else { return wait_for(s.tls, mut s.fetches[i], mut poll, result) }
+    } else {
+        let fd = std.os.from_raw(s.fetches[i].fd)
+        let got = try std.sys.Net.recv_upto(fd, mut s.fetches[i].rx, 65_536)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => ended = n == 0,
+            .Err(error) => return if error.kind is .WouldBlock { watch(mut s.fetches[i], mut poll, .Reading) } else { .Denied },
+        }
+    }
+    while s.fetches[i].answer.is_none() {
+        match read_answer(s.fetches[i].rx, std.num.max(before, 3) - 3) {
+            .More => return if ended { .Denied } else { .Goes },
+            .Bad => return .Denied,
+            .Interim { end } => {
+                s.fetches[i].rx.consume(end)
+                // The next one may be in there already.
+                before = 0
+            },
+            .Found { answer } => {
+                if is_redirect(answer.status) { return redirect(mut s, mut poll, i, answer.location) }
+                if answer.status < 200 || answer.status > 299 { return .Denied }
+                s.fetches[i].chunk = answer.start
+                s.fetches[i].answer = .Some(move answer)
+            },
+        }
+    }
+    let went = measure(mut s.fetches[i], s.settings.assets.max_bytes, ended)
+    // All assets of a document together have a limit, too.
+    let .Some(at) = s.pages.find_index { page => page.id == s.fetches[i].page } else { return .Denied }
+    let length = s.fetches[i].length
+    if length > s.fetches[i].counted { s.pages[at].asset_bytes += length - s.fetches[i].counted; s.fetches[i].counted = length }
+    if s.pages[at].asset_bytes > s.settings.assets.max_total { return .Denied }
+    went
+}
+
+/// Whether the body is all there. `length` is what there is of it.
+priv fn measure(mut fetch: Fetch, most: u64, ended: bool) -> Went {
+    let .Some(answer) = fetch.answer else { return .Denied }
+    let start = answer.start
+    let framing = answer.framing
+    if fetch.method == "HEAD" || answer.status == 204 { return .Whole }
+    let there = fetch.rx.len() - start
+    match framing {
+        .Length(length) => {
+            if length > most { return .Denied }
+            fetch.length = std.num.min(there, length)
+            if there >= length { return .Whole }
+        },
+        .Closed => {
+            if there > most { return .Denied }
+            fetch.length = there
+            if ended { return .Whole }
+        },
+        .Chunked => {
+            match walk_chunks(fetch.rx, mut fetch.chunk, mut fetch.length, most) {
+                .Whole { .. } => return .Whole,
+                .More => {},
+                _ => return .Denied,
+            }
+            // Many tiny chunks take far more than they hold.
+            if there > 2 * most + 65_536 { return .Denied }
+        },
+    }
+    if ended { .Denied } else { .Goes }
+}
+
+priv fn is_redirect(status: u64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// Goes where the answer says, if a document could have asked for that itself.
+priv fn redirect(mut s: Server, mut poll: std.sys.Poller, i: u64, location: str) -> Went needs { OpenSsl, std.sys.Net, std.sys.Poll } {
+    if location.is_empty() || s.fetches[i].redirects >= MAX_REDIRECTS { return .Denied }
+    let target = std.url.Url.resolve(s.fetches[i].url, location) ?? return .Denied
+    let .Some(url) = approve(s.settings.assets, target.text) else { return .Denied }
+    let .Some(at) = s.pages.find_index { page => page.id == s.fetches[i].page } else { return .Denied }
+    if !spend_request(mut s, at) { return .Denied }
+    hang_up(s.tls, mut s.fetches[i], mut poll)
+    s.fetches[i].redirects += 1
+    s.fetches[i].url = move url
+    s.fetches[i].stage = .Waiting
+    s.fetches[i].addresses = []
+    s.fetches[i].tried = 0
+    s.fetches[i].rx.clear()
+    .Goes
+}
+
+/// Hands an asset to Chrome. Of its headers only the type crosses over.
+priv fn supply(mut s: Server, i: u64) needs { std.sys.Clock } {
+    let .Some(answer) = s.fetches[i].answer else { return }
+    let page = s.fetches[i].page
+    let .Some(at) = s.pages.find_index { each => each.id == page } else { return }
+    let joined: Vec<u8> = []
+    let from = answer.start
+    let to = from + s.fetches[i].length
+    if answer.framing == .Chunked {
+        if join_chunks(s.fetches[i].rx, from, s.settings.assets.max_bytes) is .Whole { body, end: _ } { joined = move body }
+        from = 0
+        to = 0
+    }
+    // Chrome may print without an asset that comes this late.
+    if s.fetches[i].awaited && std.sys.Clock.now() - s.fetches[i].since >= PRINT_PATIENCE { s.pages[at].has_late = true }
+    begin_command(mut s.browser, "Fetch.fulfillRequest", s.pages[at].session, page, if s.fetches[i].awaited { .Awaited } else { .Supplied })
+    text_parameter(mut s.browser.outbox, "requestId", s.fetches[i].request)
+    raw_parameter(mut s.browser.outbox, "responseCode", "200")
+    let headers = "Content-Type: ${answer.kind}\0Cache-Control: no-store\0Access-Control-Allow-Origin: *"
+    base64_parameter(mut s.browser.outbox, "binaryResponseHeaders", headers)
+    if answer.framing == .Chunked { base64_parameter(mut s.browser.outbox, "body", joined) }
+    else { base64_parameter(mut s.browser.outbox, "body", s.fetches[i].rx.view_of()[from..to]) }
+    finish_command(mut s.browser)
+}
+
+// Responses
+
+pub enum Reading {
+    More
+    Bad
+    /// Only a sign that the server is at it.
+    Interim { end: u64 }
+    Found { answer: Answer }
+}
+
+/// The head of a response. Whatever could be understood in two ways is bad.
+priv fn read_answer(bytes: [u8], from: u64) -> Reading {
+    let end = std.bytes.find(bytes, std.num.min(from, bytes.len()), bytes.len(), b"\r\n\r\n")
+    if end == bytes.len() { return if bytes.len() > MAX_HEAD { .Bad } else { .More } }
+    if end > MAX_HEAD { return .Bad }
+    for at in 0..end {
+        let c = bytes[at]
+        if c == '\r' { if bytes[at + 1] != '\n' { return .Bad } }
+        else if c == '\n' { if at == 0 || bytes[at - 1] != '\r' { return .Bad } }
+        else if (c < 32 && c != '\t') || c == 127 { return .Bad }
+    }
+    let lines = std.text.from_utf8_lossy(bytes[0..end]).split("\r\n")
+    let first: [u8] = lines[0]
+    if !(lines[0].starts_with("HTTP/1.1 ") || lines[0].starts_with("HTTP/1.0 ")) || first.len() < 12 || (first.len() > 12 && first[12] != ' ') { return .Bad }
+    let status: u64 = 0
+    for c in first[9..12] { if !std.text.is_ascii_digit(c) { return .Bad }; status = status * 10 + (c - '0').to_u64() }
+    if status < 100 || status == 101 { return .Bad }
+    if status < 200 { return .Interim { end: end + 4 } }
+    let answer = Answer { status, start: end + 4, kind: "application/octet-stream", location: "", framing: .Closed }
+    let has_kind = false
+    for n in 1..lines.len() {
+        let line: [u8] = lines[n]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        // A header that goes on in the next line is as old as it is dangerous.
+        if colon == 0 || colon == line.len() || line[0] == ' ' || line[0] == '\t' || line[colon - 1] == ' ' || line[colon - 1] == '\t' { return .Bad }
+        let name = std.text.ascii_lower_str(lines[n][0..colon].clone())
+        let value = lines[n][colon + 1..].trim().clone()
+        match name {
+            "content-length" => {
+                let length: Option<u64> = if value.len() == 0 || value.len() > 15 { .None } else { digits_of(value) }
+                let .Some(number) = length else { return .Bad }
+                match answer.framing {
+                    .Closed => answer.framing = .Length(number),
+                    .Length(other) => if other != number { return .Bad },
+                    .Chunked => return .Bad,
+                }
+            },
+            "transfer-encoding" => {
+                if !(answer.framing is .Closed) || !std.text.eq_ignore_ascii_case(value, "chunked") { return .Bad }
+                answer.framing = .Chunked
+            },
+            // It was asked for as it is.
+            "content-encoding" => if !value.is_empty() && !std.text.eq_ignore_ascii_case(value, "identity") { return .Bad },
+            "content-type" => if !has_kind { has_kind = true; if is_ascii(value) { answer.kind = move value } },
+            "location" => {
+                if !answer.location.is_empty() || !is_ascii(value) { return .Bad }
+                answer.location = move value
+            },
+            _ => {},
+        }
+    }
+    .Found { answer: move answer }
+}
+
+priv fn is_ascii(text: [u8]) -> bool {
+    for c in text { if c >= 128 { return false } }
+    true
+}
+
+priv fn digits_of(text: [u8]) -> Option<u64> {
+    let number: u64 = 0
+    for c in text { if !std.text.is_ascii_digit(c) { return .None }; number = number * 10 + (c - '0').to_u64() }
+    .Some(number)
+}
+
+// TLS
+
+/// The functions of libssl by their addresses, and the one context of all connections, which holds the authorities that the
+/// system trusts. Nothing of it is loaded unless an origin with `https` is approved.
+@derive(Copy)
+pub struct Tls { context: u64 = 0, create: u64 = 0, free: u64 = 0, set_fd: u64 = 0, set_host: u64 = 0, parameters: u64 = 0, set_ip: u64 = 0, control: u64 = 0, connect: u64 = 0, read: u64 = 0, write: u64 = 0, get_error: u64 = 0, clear_error: u64 = 0 }
+
+pub fn load_tls() -> Option<Tls> needs { OpenSsl } {
+    let now: i32 = 2
+    let library = if std.os.target() is .Linux { OpenSsl.dlopen(c"libssl.so.3", now) } else { OpenSsl.dlopen(c"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", now) }
+    if library == 0 { return .None }
+    let method = OpenSsl.dlsym(library, c"TLS_client_method")
+    let new_context = OpenSsl.dlsym(library, c"SSL_CTX_new")
+    let set_paths = OpenSsl.dlsym(library, c"SSL_CTX_set_default_verify_paths")
+    let set_verify = OpenSsl.dlsym(library, c"SSL_CTX_set_verify")
+    let control_context = OpenSsl.dlsym(library, c"SSL_CTX_ctrl")
+    let tls = Tls {
+        create: OpenSsl.dlsym(library, c"SSL_new")
+        free: OpenSsl.dlsym(library, c"SSL_free")
+        set_fd: OpenSsl.dlsym(library, c"SSL_set_fd")
+        set_host: OpenSsl.dlsym(library, c"SSL_set1_host")
+        parameters: OpenSsl.dlsym(library, c"SSL_get0_param")
+        set_ip: OpenSsl.dlsym(library, c"X509_VERIFY_PARAM_set1_ip_asc")
+        control: OpenSsl.dlsym(library, c"SSL_ctrl")
+        connect: OpenSsl.dlsym(library, c"SSL_connect")
+        read: OpenSsl.dlsym(library, c"SSL_read")
+        write: OpenSsl.dlsym(library, c"SSL_write")
+        get_error: OpenSsl.dlsym(library, c"SSL_get_error")
+        clear_error: OpenSsl.dlsym(library, c"ERR_clear_error")
+    }
+    for address in [method, new_context, set_paths, set_verify, control_context, tls.create, tls.free, tls.set_fd, tls.set_host, tls.parameters, tls.set_ip, tls.control, tls.connect, tls.read, tls.write, tls.get_error, tls.clear_error] {
+        if address == 0 { return .None }
+    }
+    tls.context = OpenSsl.open(new_context, OpenSsl.make(method))
+    // The system's authorities, or those of SSL_CERT_FILE and SSL_CERT_DIR.
+    if tls.context == 0 || OpenSsl.release(set_paths, tls.context) != 1 { return .None }
+    // SSL_VERIFY_PEER: a handshake with a certificate that is not good fails.
+    let _ = OpenSsl.set_verify(set_verify, tls.context, 1, 0)
+    // SSL_CTRL_SET_MIN_PROTO_VERSION, TLS 1.2
+    if OpenSsl.control(control_context, tls.context, 123, 0x0303, c"") != 1 { return .None }
+    .Some(tls)
+}
+
+/// A client on the connection `fd` that accepts no certificate but one for `host`, or 0.
+priv fn Tls.open(tls: Tls, fd: i32, host: str, is_number: bool) -> u64 needs { OpenSsl } {
+    if tls.context == 0 { return 0 }
+    let bare = host.replace("[", "").replace("]", "")
+    let secure = OpenSsl.open(tls.create, tls.context)
+    if secure == 0 { return 0 }
+    let is_set = provide { Arena } {
+        try {
+            let name = std.ffi.CStr.from_str(bare)?
+            OpenSsl.ask(tls.set_fd, secure, fd) == 1
+                && if is_number { OpenSsl.name(tls.set_ip, OpenSsl.open(tls.parameters, secure), name) == 1 }
+                // SSL_CTRL_SET_TLSEXT_HOSTNAME, so that a server with many names knows which certificate to show
+                else { OpenSsl.name(tls.set_host, secure, name) == 1 && OpenSsl.control(tls.control, secure, 55, 0, name) == 1 }
+        } catch { std.Malformed { .. } => false }
+    }
+    if is_set { return secure }
+    let _ = OpenSsl.release(tls.free, secure)
+    0
+}
+
+// Tests
+
+test "an origin is a scheme, a host and a port" {
+    for (text, origin) in [
+        ("https://assets.example.test", "https://assets.example.test:443"), ("https://ASSETS.example.test/", "https://assets.example.test:443"),
+        ("http://1.1.1.1:8080", "http://1.1.1.1:8080"), ("http://127.1", "http://127.0.0.1:80"), ("http://[::1]:80", "http://[::1]:80"),
+        ("https://bücher.example", "https://xn--bcher-kva.example:443"),
+    ] { assert read_origin(text) == .Some(origin.clone()) }
+    for bad in [
+        "", "a.test", "https://", "https://a.test/path", "https://a.test?query", "https://a.test#x", "https://user:secret@a.test", "https://u@a.test",
+        "https://*.example.test", "file:///etc/passwd", "ftp://a.test", "https://a.test:0",
+    ] { assert read_origin(bad) == .None }
+}
+
+test "only what comes from an approved origin is fetched" {
+    let rules = AssetRules { origins: ["https://assets.example.test:443"] }
+    for good in ["https://assets.example.test/image.png?x=1", "https://ASSETS.example.test:443/image.png"] { assert approve(rules, good) is .Some(_) }
+    for bad in [
+        "http://assets.example.test/image.png", "https://assets.example.test:444/image.png", "https://assets.example.test.attacker.test/image.png",
+        "https://attacker.test@assets.example.test/image.png", "https://assets.example.test@attacker.test/", "https://sub.assets.example.test/image.png",
+        "wss://assets.example.test/socket", "https://assets.example.test./image.png", "https://attacker.test\\@assets.example.test/",
+    ] { assert approve(rules, bad) is .None }
+    assert approve(AssetRules {}, "https://assets.example.test/image.png") is .None
+}
+
+test "private and special addresses are not public" {
+    for text in [
+        "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "168.63.129.16", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+        "255.255.255.255", "192.0.2.1", "192.0.0.1", "192.88.99.1", "198.18.0.1", "198.51.100.1", "203.0.113.9", "::1", "::", "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254", "fd00::1", "fe80::1", "2002:7f00:1::", "2001:db8::1", "2001::1", "3fff::1", "64:ff9b::7f00:1", "ff02::1",
+    ] {
+        let .Some(address) = literal(text) else { assert false; return }
+        assert !is_public(address)
+        assert public_addresses("1.1.1.1  STREAM a\n$text  STREAM a\n").is_empty()
+    }
+    for text in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8"] {
+        let .Some(address) = literal(text) else { assert false; return }
+        assert is_public(address)
+    }
+}
+
+test "the addresses of a name are read, or none" {
+    assert public_addresses("1.1.1.1  STREAM a.test\n1.1.1.1  DGRAM\n2606:4700::1  STREAM\n").len() == 2
+    for bad in ["", "\n", "fe80::1%2  STREAM a", "2606:4700::1%2 STREAM a", "x STREAM a"] { assert public_addresses(bad).is_empty() }
+}
+
+test "the head of a response is read" {
+    let whole = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\nSet-Cookie: a=1\r\n\r\n1234"
+    let .Found { answer } = read_answer(whole, 0) else { assert false; return }
+    assert answer.status == 200 && answer.kind == "image/png" && answer.framing == .Length(4) && answer.start == whole.len() - 4
+    let .Found { answer: moved } = read_answer("HTTP/1.1 302\r\nlocation:  /x \r\ntransfer-encoding: Chunked\r\n\r\n", 0) else { assert false; return }
+    assert moved.status == 302 && moved.location == "/x" && moved.framing == .Chunked && moved.kind == "application/octet-stream"
+    assert read_answer("HTTP/1.1 100 Continue\r\n\r\nHTTP", 0) is .Interim { end: 25 }
+    for more in ["", "HTTP/1.1 200 OK\r\nA: b\r\n"] { assert read_answer(more, 0) is .More }
+    for bad in [
+        "SSH-2.0\r\n\r\n", "HTTP/2 200\r\n\r\n", "HTTP/1.1 20x OK\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 101 Switching\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type: a\r\n b\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Type : a\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: a\0b\r\n\r\n", "HTTP/1.1 200 OK\nA: b\r\n\r\n", "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n",
+    ] { assert read_answer(bad, 0) is .Bad }
+}
+
+priv fn test_fetch(text: str, method: str) -> Option<Fetch> {
+    let fetch = Fetch { id: 1, page: 1, request: "", method: method.clone(), awaited: true, since: 0, url: web_url("http://a.test/")?, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+    fetch.rx.push_str(text)
+    let .Found { answer } = read_answer(text, 0) else { return .None }
+    fetch.chunk = answer.start
+    fetch.answer = .Some(move answer)
+    .Some(fetch)
+}
+
+test "a body is whole, too long, or cut off" {
+    let ok = "HTTP/1.1 200 OK\r\n"
+    for (text, ended, went) in [
+        ("${ok}Content-Length: 4\r\n\r\n1234", false, Went.Whole), ("${ok}Content-Length: 4\r\n\r\n123", false, .Goes), ("${ok}Content-Length: 4\r\n\r\n123", true, .Denied),
+        ("${ok}Content-Length: 5\r\n\r\n", false, .Denied), ("$ok\r\n1234", true, .Whole), ("$ok\r\n1234", false, .Goes), ("$ok\r\n12345", false, .Denied),
+        ("${ok}Transfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n0\r\n\r\n", false, .Whole), ("${ok}Transfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n", true, .Denied),
+        ("${ok}Transfer-Encoding: chunked\r\n\r\n3\r\n123\r\n2\r\n12\r\n0\r\n\r\n", false, .Denied), ("HTTP/1.1 204 None\r\n\r\n", false, .Whole),
+    ] {
+        let .Some(fetch) = test_fetch(text, "GET") else { assert false; return }
+        assert measure(mut fetch, 4, ended) == went
+    }
+    let .Some(head) = test_fetch("${ok}Content-Length: 900\r\n\r\n", "HEAD") else { assert false; return }
+    assert measure(mut head, 4, false) == .Whole && head.length == 0
+}
+
+test "OpenSSL has all that a client needs" {
+    provide { std.Unsafe } { provide { OpenSsl } {
+        // Where OpenSSL is not installed there is nothing to test.
+        let .Some(tls) = load_tls() else { return }
+        for (host, is_number) in [("a.test", false), ("1.1.1.1", true), ("[2606:4700::1]", true)] {
+            let secure = tls.open(0, host, is_number)
+            assert secure != 0
+            let _ = OpenSsl.release(tls.free, secure)
+        }
+        assert tls.open(0, "a.test", true) == 0
+    } }
+}

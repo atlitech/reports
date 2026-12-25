@@ -22,6 +22,9 @@ pub enum Purpose {
     Printed
     Cleared
     Read
+    /// An asset that the PDF waits for, and any other.
+    Awaited
+    Supplied
 }
 
 @derive(Copy)
@@ -132,6 +135,21 @@ pub fn text_parameter(mut out: std.bytes.Bytes, name: str, value: str) {
     std.json.push_str(mut out, value)
 }
 
+pub fn base64_parameter(mut out: std.bytes.Bytes, name: str, value: [u8]) {
+    parameter_name(mut out, name)
+    out.push_byte('"')
+    // In parts of a multiple of three bytes, so that a large asset is not in memory once more.
+    let from: u64 = 0
+    let part: [u8; 4096] = [0; 4096]
+    while from < value.len() {
+        let to = std.num.min(from + 3072, value.len())
+        let length = std.enc.base64_encode_into(value[from..to], .Standard, mut part)
+        out.push_bytes(part[0..length])
+        from = to
+    }
+    out.push_byte('"')
+}
+
 /// `value` is JSON already.
 pub fn raw_parameter(mut out: std.bytes.Bytes, name: str, value: str) {
     parameter_name(mut out, name)
@@ -173,6 +191,27 @@ priv fn chrome_arguments(settings: Settings, directory: str) -> Vec<str> {
         ] { arguments.push(switch.clone()) }
     }
     arguments
+}
+
+/// Of the server's environment only these. The rest may hold secrets.
+pub fn plain_environment(names: [str]) -> Vec<str> needs { std.sys.Env } {
+    let environment: Vec<str> = []
+    for name in names { if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") } }
+    environment
+}
+
+/// Starts a process with a group of its own, which the server watches by its number from then on.
+pub fn spawn_group(command: std.sys.Command, move stderr: std.sys.Stream) -> i32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr, own_group: true, reset_sigpipe: true, detached: true })?
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(pid) => pid.to_i32(),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: still, error } = move refused
+            std.sys.IoChild.abort(move still)
+            fail error
+        },
+    }
 }
 
 /// What the names of Chrome's directories begin with, those of the Rust server included. Nothing else may be called so: what
@@ -225,22 +264,8 @@ pub fn start_browser(settings: Settings, name: str) -> Browser
     for argument in ["-c", "ulimit -S -s 8192 2>/dev/null; exec \"$$0\" \"$$@\" 3<$directory/in 4>$directory/out", settings.chrome.clone()] { std.sys.arg(mut chrome, argument) }
     for argument in chrome_arguments(settings, directory) { std.sys.arg(mut chrome, argument) }
     // Documents run in there, and the server's environment may hold secrets.
-    let environment: Vec<str> = []
-    for name in ["PATH", "LANG", "LANGUAGE", "LC_ALL", "TZ", "TMPDIR", "FONTCONFIG_PATH", "FONTCONFIG_FILE"] {
-        if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") }
-    }
-    chrome.env = .Some(move environment)
-    let child = std.sys.spawn_io(chrome, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true })?
-    // From here on the server watches it by its number and by the end of its pipe.
-    let detached = std.sys.IoChild.detach(move child)
-    let pid = match move detached {
-        .Ok(pid) => pid.to_i32(),
-        .Err(refused) => {
-            let std.sys.IoDetachError { child: still, error } = move refused
-            std.sys.IoChild.abort(move still)
-            fail error
-        },
-    }
+    chrome.env = .Some(plain_environment(["PATH", "LANG", "LANGUAGE", "LC_ALL", "TZ", "TMPDIR", "FONTCONFIG_PATH", "FONTCONFIG_FILE"]))
+    let pid = spawn_group(chrome, .Inherit)?
     let _ = forbid_dumps(pid)
     let browser = Browser.none()
     browser.pid = pid

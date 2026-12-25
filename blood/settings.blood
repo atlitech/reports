@@ -30,6 +30,7 @@ pub struct Settings {
     /// The longest a document may wait for its signal, or 0.
     max_signal_wait: u64
     offline: bool
+    assets: AssetRules
     callers: Callers
     memory: MemoryLimits
     /// Where Prometheus asks for metrics, or 0.
@@ -60,7 +61,7 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Bad
     let metrics_port = if exporter.is_empty() { 0 } else { number_setting("OTEL_EXPORTER_PROMETHEUS_PORT", 9464)? }
     if metrics_port > 65535 { fail BadSetting { name: "OTEL_EXPORTER_PROMETHEUS_PORT", value: "$metrics_port" } }
     let network = text_setting("ReportsEngine__Network__Mode", "Disabled")
-    check_network(network)?
+    let assets = read_network(network)?
     let port = number_setting("ASPNETCORE_HTTP_PORTS", 8080)?
     if port > 65535 { fail BadSetting { name: "ASPNETCORE_HTTP_PORTS", value: "$port" } }
     let conversions = number_setting("ReportsEngine__Concurrency__MaxConcurrentConversions", processors())?
@@ -99,7 +100,8 @@ pub fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Bad
         head_time: connection_setting("RequestHeadersTimeout", 30_000)?
         max_body: number_setting("Kestrel__Limits__MaxRequestBodySize", 30_000_000)?
         max_signal_wait: endless_setting("ReportsEngine__MaxSignalWait", 0)?
-        offline: network == "Disabled"
+        offline: network != "Unrestricted"
+        assets: move assets
         callers: move callers
         memory: memory_limits(container_memory(), conversions, memory)
         metrics_port: metrics_port.to_u16()
@@ -157,34 +159,26 @@ priv fn connection_setting(name: str, fallback_ms: u64) -> u64 needs { std.sys.E
     time
 }
 
-priv fn check_network(mode: str) needs { std.sys.Env } fails { BadSetting } {
+/// What documents may load. The rules are checked in every mode, so that a mistake shows before it matters.
+priv fn read_network(mode: str) -> AssetRules needs { std.sys.Env } fails { BadSetting } {
     if mode != "Disabled" && mode != "Unrestricted" && mode != "AllowList" { fail BadSetting { name: "ReportsEngine__Network__Mode", value: mode.clone() } }
-    for (name, usual) in [("MaxRequests", 100u64), ("MaxResponseBytes", 10_485_760u64), ("MaxTotalResponseBytes", 52_428_800u64)] {
-        if number_setting("ReportsEngine__Network__$name", usual)? == 0 { fail against("Network request and response byte limits must be positive.") }
-    }
-    let count: u64 = 0
+    let prefix = "ReportsEngine__Network__"
+    let rules = AssetRules {}
+    rules.max_requests = number_setting("${prefix}MaxRequests", rules.max_requests)?
+    rules.max_bytes = number_setting("${prefix}MaxResponseBytes", rules.max_bytes)?
+    rules.max_total = number_setting("${prefix}MaxTotalResponseBytes", rules.max_total)?
+    if rules.max_requests == 0 || rules.max_bytes == 0 || rules.max_total == 0 { fail against("Network request and response byte limits must be positive.") }
+    if text_setting("${prefix}RequestTimeout", "") == FOR_EVER { rules.timeout = YEAR } else { rules.timeout = time_setting("${prefix}RequestTimeout", 15_000)? }
+    if rules.timeout == 0 { fail against("Network:RequestTimeout must be greater than zero.") }
     loop {
-        let origin = text_setting("ReportsEngine__Network__AllowedOrigins__$count", "")
-        if origin.is_empty() { break }
-        if !is_origin(origin) { fail against("Network:AllowedOrigins must contain exact HTTP(S) origins without paths, credentials, queries, or wildcards.") }
-        count += 1
+        let text = text_setting("${prefix}AllowedOrigins__${rules.origins.len()}", "")
+        if text.is_empty() { break }
+        let .Some(origin) = read_origin(text) else { fail against("Network:AllowedOrigins must contain exact HTTP(S) origins without paths, credentials, queries, or wildcards.") }
+        rules.origins.push(origin)
     }
-    if mode != "AllowList" { return }
-    if count == 0 { fail against("Network:AllowedOrigins must not be empty in AllowList mode.") }
-    fail against("This server has no AllowList mode.")
-}
-
-/// Whether `text` is a scheme and a host, with a port at most.
-pub fn is_origin(text: str) -> bool {
-    let host = if text.starts_with("https://") { text[8..].clone() } else if text.starts_with("http://") { text[7..].clone() } else { return false }
-    let bytes: [u8] = host
-    for c in bytes { if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == ':' || c == '[' || c == ']') { return false } }
-    !host.is_empty()
-}
-
-test "an origin is a scheme and a host" {
-    for good in ["https://a.test", "http://a.test:8080", "http://[::1]:80"] { assert is_origin(good) }
-    for bad in ["", "a.test", "https://", "https://a.test/", "https://*.a.test", "https://u@a.test", "https://a.test?x", "ftp://a.test"] { assert !is_origin(bad) }
+    if mode != "AllowList" { rules.origins.clear(); return rules }
+    if rules.origins.is_empty() { fail against("Network:AllowedOrigins must not be empty in AllowList mode.") }
+    rules
 }
 
 /// .NET's `c` format, in nanoseconds: `00:00:10`, `00:00:00.250`, or `1.00:00:00` for a day.

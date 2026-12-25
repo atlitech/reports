@@ -140,6 +140,21 @@ pub shareable extern service OpenSsl {
     @indirect fn begin(address: u64, context: u64, options: u64, digest: u64, engine: u64, key: u64) -> i32;
     /// `EVP_DigestVerify`
     @indirect fn verify(address: u64, context: u64, signature: [u8], data: [u8]) -> i32;
+    // Those of libssl. `release` also calls others that take one thing and return a number.
+    /// `SSL_CTX_new`, `SSL_new`, and `SSL_get0_param`
+    @indirect fn open(address: u64, thing: u64) -> u64;
+    /// `SSL_set_fd` and `SSL_get_error`
+    @indirect fn ask(address: u64, thing: u64, number: i32) -> i32;
+    /// `SSL_set1_host` and `X509_VERIFY_PARAM_set1_ip_asc`
+    @indirect fn name(address: u64, thing: u64, name: std.ffi.CStr) -> i32;
+    /// `SSL_CTX_set_verify`
+    @indirect fn set_verify(address: u64, context: u64, mode: i32, callback: u64);
+    /// `SSL_ctrl` and `SSL_CTX_ctrl`
+    @indirect fn control(address: u64, thing: u64, command: i32, number: i64, name: std.ffi.CStr) -> i64;
+    /// `SSL_read`
+    @indirect fn read(address: u64, secure: u64, mut into: [u8]) -> i32;
+    /// `SSL_write`
+    @indirect fn write(address: u64, secure: u64, data: [u8]) -> i32;
 }
 
 pub fn load_crypto() -> Option<Crypto> needs { OpenSsl } {
@@ -462,19 +477,9 @@ priv fn Tokens.start(mut tokens: Tokens, url: str, now: u64) -> bool
     } else {
         for argument in ["-servername", address.host.clone(), "-verify_hostname", address.host.clone()] { std.sys.arg(mut client, argument) }
     }
-    let environment: Vec<str> = []
-    for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] { if std.sys.Env.var(name) is .Some(value) { environment.push("$name=$value") } }
-    client.env = .Some(move environment)
+    client.env = .Some(plain_environment(["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"]))
     try {
-        let child = std.sys.spawn_io(client, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
-        match std.sys.IoChild.detach(move child) {
-            .Ok(pid) => { tokens.pid = pid.to_i32() },
-            .Err(refused) => {
-                let std.sys.IoDetachError { child: still, error } = move refused
-                std.sys.IoChild.abort(move still)
-                fail error
-            },
-        }
+        tokens.pid = spawn_group(client, .Null)?
         true
     } catch {
         std.sys.IoError { path, kind } => { let _ = tokens.give_up("OpenSSL did not start: $kind $path", now); false },

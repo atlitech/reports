@@ -16,6 +16,9 @@ RUN blood pkg fetch && blood build -o /reports-server && ls -l /reports-server
 
 # Everything but the server is the Rust server's image, so that a comparison compares servers.
 FROM ${RUST_IMAGE}
+# Its labels say what Rust version it is. This is none, and the race would call it by that name.
+LABEL org.opencontainers.image.title="Reports server in Blood" org.opencontainers.image.description="An experiment, not for production." \
+    org.opencontainers.image.version="" org.opencontainers.image.revision="" org.opencontainers.image.created=""
 USER 0
 RUN rm /app/reports-server /app/Atli.Reports.Server /app/appsettings.json
 COPY --from=build /reports-server /app/reports-server

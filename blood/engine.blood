@@ -10,6 +10,8 @@ pub enum Step {
     Loading
     Settling
     Printing
+    /// It has been printed, but may lack an asset that came late. Once that is there it is printed again.
+    Reprinting
     Reading
     /// The client is slow; the next chunk waits for it.
     Paused
@@ -33,6 +35,7 @@ pub struct Job {
     /// It never finishes loading, and nothing can arrive that would change that.
     is_given_up: bool = false
     rounds: u64 = 0
+    reprints: u64 = 0
     stream: str = ""
     sent_any: bool = false
 }
@@ -60,12 +63,20 @@ pub struct Page {
     moves: Map<str, u64>
     /// The requests under way, `data:` URLs included.
     requests: Map<str, bool>
+    /// Assets under way that show in the PDF, and whether one of them may have come too late for a print.
+    assets: u64 = 0
+    has_late: bool = false
+    /// How many assets it has asked for, and their bytes.
+    asked_for: u64 = 0
+    asset_bytes: u64 = 0
 }
 
 /// How an animation may start another before that counts as one that repeats.
 const MAX_ROUNDS: u64 = 10
 /// How often a document may be replaced by another while the server looks at it.
 const MAX_NAVIGATIONS: u64 = 3
+/// How often a page is printed again because an asset came late.
+const MAX_REPRINTS: u64 = 2
 const SILENCE: u64 = 2_000_000_000
 /// How often a frame may go on to another document. One that does so whenever it has loaded never ends.
 const MAX_MOVES: u64 = 10
@@ -278,6 +289,7 @@ priv fn settle(mut s: Server, i: u64) {
 priv fn print(mut s: Server, i: u64) {
     let .Some(at) = page_at(s, s.jobs[i].page) else { return }
     s.jobs[i].step = .Printing
+    s.pages[at].has_late = false
     begin_command(mut s.browser, "Page.printToPDF", s.pages[at].session, s.pages[at].id, .Printed)
     text_parameter(mut s.browser.outbox, "transferMode", "ReturnAsStream")
     s.browser.outbox.push_byte(',')
@@ -398,7 +410,7 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
     if method.starts_with("Page.") || method.starts_with("Network.") {
         let .Some(at) = page_at(s, page) else { return }
         if follow(mut s.pages[at], method, parameters, std.sys.Clock.now())? { s.jobs[i].loaded = true }
-        if s.jobs[i].step == .Loading && s.jobs[i].document.signal.is_empty() && has_loaded(s, i) { settle(mut s, i); return }
+        if when_loaded(mut s, i) { return }
     }
     match method {
         "Runtime.bindingCalled" => {
@@ -407,8 +419,11 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
                 settle(mut s, i)
             }
         },
-        "Fetch.requestPaused" | "Page.windowOpen" | "Network.webSocketCreated" | "Network.webTransportCreated" => {
-            if s.settings.offline { fail_job(mut s, i, .PolicyDenied, "The document requested an external resource or navigation denied by the rendering network policy.") }
+        "Fetch.requestPaused" => {
+            if s.settings.offline && !judge_request(mut s, page, session, parameters)? { fail_job(mut s, i, .PolicyDenied, REFUSED) }
+        },
+        "Page.windowOpen" | "Network.webSocketCreated" | "Network.webTransportCreated" => {
+            if s.settings.offline { fail_job(mut s, i, .PolicyDenied, REFUSED) }
         },
         "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" => {
             if parameters.str_or("url", "")? != s.script_name { fail_job(mut s, i, .RenderFailed, "PDF generation failed") }
@@ -418,11 +433,22 @@ priv fn on_event(mut s: Server, page: u64, session: str, method: str, parameters
     }
 }
 
+/// Goes on with a document that has loaded, and says whether it has.
+priv fn when_loaded(mut s: Server, i: u64) -> bool {
+    // After a signal it is the document that decides what has loaded.
+    if !s.jobs[i].document.signal.is_empty() || !has_loaded(s, i) { return false }
+    match s.jobs[i].step {
+        .Loading => { settle(mut s, i); true },
+        .Reprinting => { print(mut s, i); true },
+        _ => false,
+    }
+}
+
 /// Whether everything has loaded, or never will.
 priv fn has_loaded(s: Server, i: u64) -> bool {
     if s.jobs[i].is_given_up { return true }
     let .Some(at) = page_at(s, s.jobs[i].page) else { return false }
-    s.jobs[i].loaded && s.pages[at].busy.is_empty()
+    s.jobs[i].loaded && s.pages[at].busy.is_empty() && s.pages[at].assets == 0
 }
 
 /// Keeps account of what the page loads, and says whether the document itself has loaded.
@@ -486,6 +512,12 @@ priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Cl
     // The page may have gone on to another document. That is an answer, too.
     if sent.purpose == .Cleared { if s.job_at(sent.page) is .Some(i) { read_more(mut s, i) }; return }
     if sent.purpose == .Asked { give_up(mut s, sent.page); return }
+    if sent.purpose == .Awaited || sent.purpose == .Supplied {
+        // The page has given the request up meanwhile, by removing an image for example. It got nothing.
+        if reason.contains("Invalid InterceptionId") { on_supplied(mut s, sent) }
+        else if s.job_at(sent.page) is .Some(i) { fail_job(mut s, i, .PolicyDenied, REFUSED) }
+        return
+    }
     if sent.purpose == .Window {
         // Without its window a document only takes a little longer.
         if page_at(s, sent.page) is .Some(at) { page_is_ready(mut s, at) }
@@ -511,6 +543,14 @@ priv fn on_refusal(mut s: Server, sent: Command, reason: str) needs { std.sys.Cl
         // A page that does not open: another Chrome may do better.
         .None => if page_at(s, sent.page).is_some() { s.browser.broken = true },
     }
+}
+
+/// An asset has arrived, or nobody wants it any more.
+priv fn on_supplied(mut s: Server, sent: Command) {
+    if sent.purpose != .Awaited { return }
+    let .Some(at) = page_at(s, sent.page) else { return }
+    s.pages[at].assets -= 1
+    if s.job_at(sent.page) is .Some(i) { let _ = when_loaded(mut s, i) }
 }
 
 priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio, Limiter } fails { std.json.Bad } {
@@ -580,6 +620,17 @@ priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs {
         .Printed => {
             let .Some(i) = s.job_at(id) else { return }
             s.jobs[i].stream = result.field("stream")?.as_str()?
+            // Style sheets for print can ask for what nothing has asked for before.
+            if s.jobs[i].document.signal.is_empty() && s.jobs[i].reprints < MAX_REPRINTS && (s.pages[at].has_late || s.pages[at].assets > 0) {
+                begin_command(mut s.browser, "IO.close", s.pages[at].session, id, .Ignored)
+                text_parameter(mut s.browser.outbox, "handle", s.jobs[i].stream)
+                finish_command(mut s.browser)
+                s.jobs[i].reprints += 1
+                s.jobs[i].step = .Reprinting
+                s.jobs[i].load_until = std.sys.Clock.now() + s.settings.command_timeout
+                let _ = when_loaded(mut s, i)
+                return
+            }
             // A document can ask for something while it is printed. Once the page has answered this, the server knows of
             // everything it did before, and nothing of the PDF has been sent yet.
             begin_command(mut s.browser, "Runtime.evaluate", s.pages[at].session, id, .Cleared)
@@ -587,6 +638,7 @@ priv fn on_answer(mut s: Server, sent: Command, result: std.json.Cursor) needs {
             raw_parameter(mut s.browser.outbox, "contextId", "${s.pages[at].world}")
             finish_command(mut s.browser)
         },
+        .Awaited | .Supplied => on_supplied(mut s, sent),
         .Asked => give_up(mut s, id),
         .Cleared => { if s.job_at(id) is .Some(i) { read_more(mut s, i) } },
         .Read => on_chunk(mut s, id, result)?,
@@ -657,7 +709,7 @@ pub fn on_time(mut s: Server) -> Option<u64> needs { std.sys.Clock, std.sys.Stdi
         let whole = s.jobs[i].started + s.settings.conversion_timeout
         let queue = if s.jobs[i].step == .Queued { s.jobs[i].started + s.settings.queue_timeout } else { std.u64.MAX }
         let signal = if s.jobs[i].step == .Loading && s.jobs[i].signal_until > 0 { s.jobs[i].signal_until } else { std.u64.MAX }
-        let load = if s.jobs[i].step == .Loading && s.jobs[i].load_until > 0 { s.jobs[i].load_until } else { std.u64.MAX }
+        let load = if (s.jobs[i].step == .Loading || s.jobs[i].step == .Reprinting) && s.jobs[i].load_until > 0 { s.jobs[i].load_until } else { std.u64.MAX }
         if now >= whole {
             fail_job(mut s, i, .Timeout, "The conversion did not finish within the conversion timeout of ${plain(s.settings.conversion_timeout.to_f64() / 1_000_000_000.0)}s.")
         } else if now >= queue {
