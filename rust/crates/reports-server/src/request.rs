@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(html("\u{feff}{\"h\\u0074ml\":\"a\"}"), "a");
     }
 
-    #[allow(clippy::too_many_lines, reason = "a table")]
+    #[expect(clippy::too_many_lines, reason = "a table")]
     /// Captured from the .NET server, which answers 400 with these keys and messages.
     #[test]
     fn errors_name_the_same_path_and_position_as_dotnet() {

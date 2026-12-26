@@ -308,8 +308,9 @@ impl Connection {
     }
 
     fn queue(&self, id: i32, json: Vec<u8>, awaited: bool) {
-        // Fails only once the connection has closed, which fails the pending command itself. The
-        // queue needs no bound: a conversion has at most a few commands under way.
+        // Fails only once the connection has closed, which fails the pending command itself. The queue has
+        // no bound of its own, which would let one document stop the commands of all others. A conversion
+        // has a few commands under way, and as many more as `NetworkController` allows its requests.
         let _ = self.0.outgoing.send(Outgoing { id, json, awaited });
     }
 

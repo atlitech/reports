@@ -12,12 +12,12 @@ name = "devtools-recorder"
 path = "src/recorder/main.rs"
 
 [dependencies]
-base64 = "0.23.1"
-memchr = "2.8"
+base64.workspace = true
+memchr.workspace = true
 sha1 = "0.11.0"
 
 [dev-dependencies]
-command-fds = "0.3.4"
+command-fds.workspace = true
 
 [lints]
 workspace = true

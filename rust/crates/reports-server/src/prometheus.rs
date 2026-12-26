@@ -33,7 +33,7 @@ impl TextExporter {
     }
 }
 
-#[allow(clippy::unused_async_trait_impl, reason = "the trait asks for it")]
+#[expect(clippy::unused_async_trait_impl, reason = "the trait asks for it")]
 impl PushMetricExporter for TextExporter {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = render(metrics);

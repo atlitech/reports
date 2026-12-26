@@ -443,7 +443,7 @@ impl Drop for Audit {
 pub(crate) struct Milliseconds(pub Duration);
 
 impl fmt::Display for Milliseconds {
-    #[allow(clippy::cast_precision_loss)] // Exact up to 28 years.
+    #[expect(clippy::cast_precision_loss, reason = "exact up to 28 years")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", (self.0.as_nanos() / 100) as f64 / 10_000.0)
     }

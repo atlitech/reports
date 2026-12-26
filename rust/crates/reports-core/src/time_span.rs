@@ -30,7 +30,11 @@ impl TimeSpan {
     }
 
     /// Like `TimeSpan.FromSeconds(double)`: rounds to the nearest tick, `None` when out of range.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "rounded, and checked to be in range"
+    )]
     pub fn from_secs_f64(seconds: f64) -> Option<Self> {
         let ticks = seconds * TICKS_PER_SECOND as f64;
         (ticks.is_finite() && ticks.abs() < i64::MAX as f64).then(|| Self(ticks.round() as i64))
@@ -49,7 +53,7 @@ impl TimeSpan {
         self.0 < 0 && !self.is_infinite()
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss, reason = "exact up to 28 years")]
     pub fn as_secs_f64(self) -> f64 {
         self.0 as f64 / TICKS_PER_SECOND as f64
     }

@@ -183,7 +183,7 @@ async fn a_caller_that_goes_away_cancels_the_renderer_request() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines, reason = "one row per answer")]
+#[expect(clippy::too_many_lines, reason = "one row per answer")]
 async fn renderer_errors_become_the_callers_problem() {
     const FAILED: &str = "The tenant's renderer could not convert the document.";
     const UNAVAILABLE: &str = "The tenant's renderer is unavailable.";

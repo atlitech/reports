@@ -1182,6 +1182,47 @@ async fn a_restricted_page_gets_a_proxy_and_judges_every_request() {
     setup.assert_clean().await;
 }
 
+/// Whatever a document asks for, its requests cannot fill the memory while the browser answers none.
+#[tokio::test]
+async fn requests_under_way_have_a_limit() {
+    const LIMIT: usize = 10_000;
+    let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;
+    setup.browser.on("Fetch.continueRequest", |_| Answer::Hold);
+    let (conversion, _chunks) = setup.engine.begin(
+        "<p>x</p>",
+        signal("ready", MINUTE),
+        CancellationToken::new(),
+    );
+    let conversion = tokio::spawn(conversion);
+    let page = setup.browser.received("Page.setDocumentContent").await;
+    let ask = |id: usize| {
+        setup.browser.emit(&json!({
+            "method": "Fetch.requestPaused",
+            "params": {
+                "requestId": id.to_string(),
+                "request": {"url": "data:,x", "method": "GET", "headers": {}},
+                "resourceType": "Image"
+            },
+            "sessionId": page.session
+        }));
+    };
+    (0..LIMIT).for_each(ask);
+    eventually("the browser has every answer", || {
+        setup.browser.count("Fetch.continueRequest") == LIMIT
+    })
+    .await;
+    assert!(!conversion.is_finished());
+
+    ask(LIMIT);
+    let error = conversion.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, Kind::PolicyDenied);
+    assert_eq!(
+        error.message,
+        "The document has more than 10000 requests under way at once."
+    );
+    setup.assert_clean().await;
+}
+
 #[tokio::test]
 async fn a_connection_to_the_proxy_denies_the_conversion() {
     let setup = Setup::new(|options| options.network.mode = NetworkMode::Disabled).await;

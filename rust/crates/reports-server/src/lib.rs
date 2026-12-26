@@ -13,6 +13,7 @@ mod intake;
 mod logging;
 mod openapi;
 mod options;
+mod panics;
 mod pod;
 mod problems;
 mod prometheus;
@@ -75,6 +76,7 @@ async fn run_until_stopped(arguments: Vec<String>) -> Result<(), StartupError> {
         .finish(std::io::stdout());
     let exporters = telemetry::Exporters::from_config(&config)?;
     install_subscriber(&config, console, exporters.as_ref())?;
+    panics::log();
 
     if let Some(exporters) = &exporters {
         exporters.serve_metrics(&config).await?;

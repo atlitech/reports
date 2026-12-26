@@ -223,8 +223,8 @@ impl Running {
     }
 
     /// Stops listening, and lets the requests in flight finish within the shutdown timeout. Requests left
-    /// at its end are cut off. Then the browser closes, in what is left of that time, but it always gets
-    /// [`BROWSER_TIMEOUT`].
+    /// at its end are cut off. Then the browser closes, in what is left of that time, but it always gets five
+    /// seconds.
     pub async fn shutdown(self) {
         let deadline = Instant::now() + self.shutdown_timeout;
         self.connections.close(deadline).await;

@@ -3,7 +3,7 @@ use std::{borrow::Cow, sync::Arc};
 use bytes::Bytes;
 use serde::Deserialize;
 use tokio::{
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -17,6 +17,12 @@ use crate::{
     loading::{Asset, Loading},
 };
 
+/// How many requests of one document may be under way at once, unless its settings allow it more. It bounds
+/// what waits for [`serve`] and for the connection's writer, whom a document could otherwise outpace until
+/// the memory is full. Documents stay far below: inline content is not even paused by Chrome 159, and
+/// `Network:MaxRequests` is 100 by default.
+const MAX_UNDER_WAY: usize = 10_000;
+
 /// Enforces the network policy on one page: supplies approved assets itself and fails the conversion
 /// on every other request.
 ///
@@ -29,7 +35,13 @@ pub(crate) struct NetworkController {
     task: JoinHandle<()>,
 }
 
-/// What is left to do for a request that was not denied.
+/// A request that was not denied. It keeps its place among those under way until it is finished.
+struct Pending {
+    work: Work,
+    _place: OwnedSemaphorePermit,
+}
+
+/// What is left to do for a request.
 enum Work {
     /// The request was told to continue; make sure the browser accepts that.
     Continued(Reply),
@@ -69,7 +81,10 @@ impl NetworkController {
     ) -> Self {
         let policy = Arc::new(AssetPolicy::new(options));
         let broker = Arc::new(AssetBroker::new(options.clone(), policy));
-        let (sender, work) = mpsc::unbounded_channel();
+        let limit = usize::try_from(options.max_requests)
+            .map_or(MAX_UNDER_WAY, |own| own.max(MAX_UNDER_WAY));
+        let places = Arc::new(Semaphore::new(limit));
+        let (sender, work) = mpsc::channel(limit);
         let judge = Arc::clone(&broker);
         session.subscribe(move |session, method, parameters| {
             match method {
@@ -79,9 +94,17 @@ impl NetworkController {
                     session.fail(&EngineError::PolicyDenied);
                 }
                 "Fetch.requestPaused" => {
+                    let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+                        session.fail(&EngineError::TooManyRequests(limit));
+                        return Ok(());
+                    };
                     match judge_request(session, &judge, &loading, parameters)? {
-                        // Fails once the page is being disposed, and the request with it.
-                        Some(work) => drop(sender.send(work)),
+                        // Whoever has a place finds room. This fails once the page is being disposed,
+                        // and the request with it.
+                        Some(work) => drop(sender.try_send(Pending {
+                            work,
+                            _place: place,
+                        })),
                         None => session.fail(&EngineError::PolicyDenied),
                     }
                 }
@@ -159,7 +182,7 @@ fn judge_request(
 async fn serve(
     session: Session,
     broker: Arc<AssetBroker>,
-    mut work: mpsc::UnboundedReceiver<Work>,
+    mut work: mpsc::Receiver<Pending>,
     stop: CancellationToken,
 ) {
     // Dropping the set, when the page is disposed, cancels what is under way.
@@ -194,8 +217,8 @@ fn is_over(answer: &Result<Bytes, EngineError>) -> bool {
 }
 
 /// Finishes a request; whatever goes wrong denies it. The URL is never logged: it may hold a secret.
-async fn finish(session: Session, broker: Arc<AssetBroker>, work: Work) {
-    let finished = match work {
+async fn finish(session: Session, broker: Arc<AssetBroker>, pending: Pending) {
+    let finished = match pending.work {
         Work::Continued(reply) => is_over(&reply.wait().await),
         Work::Fetch {
             request_id,

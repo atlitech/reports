@@ -18,27 +18,27 @@ azure_identity = { version = "1.0", default-features = false }
 azure_security_keyvault_secrets = { version = "1.0.1", default-features = false }
 bytes.workspace = true
 http.workspace = true
-http-body = "1"
+http-body.workspace = true
 httpdate = "1"
-http-body-util = "0.1"
-hyper = { version = "1.13", default-features = false, features = ["client", "http1"] }
-hyper-rustls = { version = "0.27.11", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
-hyper-util = { version = "0.1.22", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-rustls = { workspace = true, features = ["aws-lc-rs", "http1", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "client-proxy", "http1", "tokio"] }
 reports-core.workspace = true
 # Only the Azure SDK's transport: it is the client the SDK knows how to use.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
-rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-rustls-platform-verifier = "0.7.1"
+reqwest = { workspace = true, features = ["rustls"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
-tower-service = "0.3"
-url = "2.5"
+tower-service.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 reports-hosting = { path = ".", features = ["test-support"] }
-tempfile = "3"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

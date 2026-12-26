@@ -31,6 +31,14 @@ step() {
 
 step format cargo fmt --check || failed=1
 step lint cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings || failed=1
+# The allocators that the image can be built with, one at a time: with both, only the first is used.
+case " ${scope[*]} " in
+  *" --workspace "* | *" reports-server "*)
+    for allocator in mimalloc jemalloc; do
+      step "$allocator" cargo clippy -p reports-server --no-default-features --features "$allocator" --locked -- -D warnings || failed=1
+    done ;;
+esac
+RUSTDOCFLAGS="-D warnings" step docs cargo doc "${scope[@]}" --no-deps --document-private-items --locked || failed=1
 step packages bun install --frozen-lockfile || failed=1
 # Built first, so that what runs at the same time waits for no compiler.
 if ! step build cargo test "${scope[@]}" --locked --no-run; then exit 1; fi
