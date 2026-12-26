@@ -174,7 +174,7 @@ Without a limit of the container there is none for Chrome either. The table is f
   a conversion ends with its trace, the `traceId` of its problem. A setting under `ReportsEngine` or `ReportsServer` that
   the server did not read is a warning at the start.
 - `OTEL_METRICS_EXPORTER` may be `otlp` or `prometheus`. Anything else, `none` too, stops the start.
-- Logged errors have no stack trace. There are no `System.Runtime` or Kestrel metrics, and all spans
+- Logged errors have no stack trace. A defect that panics is event 23 of `Atli.Reports.Server`, with its place in the source. There are no `System.Runtime` or Kestrel metrics, and all spans
   share one instrumentation scope.
 - The OpenAPI document is the .NET server's own output, embedded, instead of generated from types.
 
