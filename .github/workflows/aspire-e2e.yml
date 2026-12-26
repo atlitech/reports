@@ -9,12 +9,17 @@ name: Aspire end to end
 # Building the AppHost installs the CLI bundle paired with Aspire.Hosting.AppHost into the runner's
 # temporary directory and embeds its DCP path for Aspire.Hosting.Testing.
 #
-# Required through Dependency validation when relevant: it needs Docker and builds the server image (three to four minutes),
+# Required through Dependency validation when relevant: it needs Docker,
 # so the solution's `dotnet test` in build-on-pull-request.yml leaves the project out (Atli.Reports.slnx
 # does not build it).
 
 on:
   workflow_call:
+    inputs:
+      use-rust-artifact:
+        description: Load the server already built and smoke-tested by rust.yml
+        type: boolean
+        default: false
   push:
     branches: [ "main" ]
     paths:
@@ -57,6 +62,34 @@ jobs:
           docker version --format 'Docker {{.Server.Version}}'
           google-chrome --version
 
+      - name: Download the tested image
+        if: inputs.use-rust-artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-image-amd64
+      - name: Load the tested image
+        if: inputs.use-rust-artifact
+        run: zstd -dc image.tar.zst | docker load
+
+      # A standalone run or a .NET-only PR has no image artifact. Match rust.yml's
+      # file modes so BuildKit can reuse its layers, including the compiled crates.
+      - name: Match the Rust image build context
+        if: ${{ !inputs.use-rust-artifact }}
+        run: chmod -R go-rwx rust
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: ${{ !inputs.use-rust-artifact }}
+      - name: Build the server with the Rust image cache
+        if: ${{ !inputs.use-rust-artifact }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: rust/Dockerfile
+          platforms: linux/amd64
+          tags: reports-server-rust:ci
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=rust-image-amd64
+
       - name: Build
         env:
           AspireCliInvocationMode: DnxPinned
@@ -65,11 +98,13 @@ jobs:
         run: dotnet build tests/Atli.Reports.AppHost.Tests/Atli.Reports.AppHost.Tests.csproj
 
       - name: Run the end-to-end tests
+        env:
+          ATLI_TEST_PREBUILT_SERVER: "1"
         run: >-
           dotnet test --project tests/Atli.Reports.AppHost.Tests/Atli.Reports.AppHost.Tests.csproj
           --no-build --results-directory artifacts/aspire-e2e/test-results --report-trx
 
-      # The test results, and each resource's console output (the server image build included), one
+      # The test results, and each resource's console output, one
       # file per resource in resource-logs. Also when the job times out.
       - name: Upload diagnostics
         if: failure() || cancelled()

@@ -14,12 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup dotnet
+      - &dotnet
+        name: Setup dotnet
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
@@ -48,6 +50,12 @@ jobs:
       - name: Run tests
         run: dotnet test --no-build
 
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *dotnet
       # Packs exactly what release.yml would publish, so packaging and package
       # validation failures surface on the pull request instead of on release day.
       - name: Pack
@@ -90,7 +98,8 @@ jobs:
           PYTHON
 
   tailwind-consumer:
-    needs: format-and-build-and-test
+    needs: [pack, dependency-paths]
+    if: needs.dependency-paths.outputs.tailwind == 'true'
     uses: ./.github/workflows/tailwind-consumer.yml
 
   dependency-paths:
@@ -98,6 +107,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       server: ${{ steps.paths.outputs.server }}
+      tailwind: ${{ github.event_name == 'push' && 'true' || steps.paths.outputs.tailwind }}
       aspire: ${{ steps.paths.outputs.aspire }}
       runtime: ${{ steps.paths.outputs.runtime }}
       devcontainer: ${{ steps.paths.outputs.devcontainer }}
@@ -118,9 +128,10 @@ jobs:
     if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.server == 'true'
     uses: ./.github/workflows/rust.yml
 
+  # When Rust is selected it runs the same suite against its freshly built amd64 artifact.
   aspire-dependencies:
     needs: dependency-paths
-    if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.aspire == 'true'
+    if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.aspire == 'true' && needs.dependency-paths.outputs.server == 'false'
     uses: ./.github/workflows/aspire-e2e.yml
 
   provisioner-dependencies:
@@ -164,7 +175,7 @@ jobs:
   dependency-validation:
     name: Dependency validation
     if: always()
-    needs: [format-and-build-and-test, azure-publish, tailwind-consumer, dependency-paths, server-dependencies, aspire-dependencies, provisioner-dependencies, devcontainer-dependencies, benchmark-dependencies]
+    needs: [format-and-build-and-test, pack, azure-publish, tailwind-consumer, dependency-paths, server-dependencies, aspire-dependencies, provisioner-dependencies, devcontainer-dependencies, benchmark-dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -175,8 +186,11 @@ jobs:
           python3 - <<'PYTHON'
           import json, os
           jobs = json.loads(os.environ['RESULTS'])
+          required = {'format-and-build-and-test', 'pack', 'azure-publish', 'dependency-paths'}
+          if jobs['dependency-paths']['outputs'].get('tailwind') != 'false':
+              required.add('tailwind-consumer')
           for name, job in jobs.items():
-              allowed = ('success',) if name in ('format-and-build-and-test', 'azure-publish', 'tailwind-consumer', 'dependency-paths') else ('success', 'skipped')
+              allowed = ('success',) if name in required else ('success', 'skipped')
               if job['result'] not in allowed:
                   raise SystemExit(f"{name}: {job['result']}")
           PYTHON

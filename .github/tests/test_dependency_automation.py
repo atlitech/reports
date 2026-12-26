@@ -126,6 +126,16 @@ class CustomUpdates(unittest.TestCase):
         for contents in edits.values():
             self.assertIn(digest, contents)
 
+    def test_tailwind_consumer_inputs(self):
+        for name in ['src/Atli.Reports.Engine/Engine.cs', 'tests/Atli.Reports.Tailwind.Tests/Consumer/Program.cs.template',
+                     'examples/TailwindReportServer/Report.razor', 'Directory.Build.props', 'Directory.Packages.props',
+                     'global.json', 'NuGet.Config', 'Atli.Reports.slnx', 'assets/atli-icon-128.png',
+                     '.github/workflows/tailwind-consumer.yml', '.github/scripts/test-tailwind.py']:
+            with self.subTest(name=name):
+                self.assertTrue(paths.select(['rust/Cargo.lock', name])['tailwind'])
+        self.assertFalse(paths.select(['rust/Cargo.lock', 'rust/crates/reports-server/src/main.rs',
+                                       'deploy/kubernetes/reports.yaml', 'docs/engine/server.md'])['tailwind'])
+
     def test_dependency_changes_select_runtime_checks(self):
         for name in ['Directory.Packages.props', 'global.json', '.github/dependency-pins.json',
                      'src/Atli.Reports.Blazor.Tailwind.Build/BuildTailwindCss.cs']:
