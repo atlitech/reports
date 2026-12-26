@@ -234,7 +234,10 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
 fn serve_pipe(shared: &Shared) -> io::Result<()> {
     // SAFETY: a browser started with --remote-debugging-pipe is given these two, and nothing else in this
     // process has opened or closed a descriptor before this point that could be one of them.
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "nothing safe takes over a descriptor by its number"
+    )]
     let (commands, replies) = unsafe { (OwnedFd::from_raw_fd(3), OwnedFd::from_raw_fd(4)) };
     let outbox = Outbox(Arc::new(Mutex::new(Out::Pipe(UnixStream::from(replies)))));
     let mut reader = io::BufReader::with_capacity(256 * 1024, UnixStream::from(commands));

@@ -107,7 +107,7 @@ async fn read(mut body: Body, limit: u64, rate: Option<DataRate>) -> Result<Byte
         }
         whole.extend_from_slice(&data);
         if let Some((rate, deadline)) = &mut pace {
-            #[allow(clippy::cast_precision_loss)] // A pace, not an account.
+            #[expect(clippy::cast_precision_loss, reason = "a pace, not an account")]
             let allowed = length as f64 / rate.bytes_per_second;
             let allowed = std::time::Duration::from_secs_f64(allowed.min(1e9));
             *deadline = started + allowed.max(rate.grace_period);

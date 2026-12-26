@@ -75,8 +75,10 @@ impl Default for Margins {
 }
 
 /// How to print a document. The defaults are those of the .NET `PdfOptions`.
-// Each flag is an independent option of the wire format.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an option of its own in the wire format"
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PdfOptions {
     pub orientation: PageOrientation,

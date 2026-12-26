@@ -111,16 +111,19 @@ A source that is not an HTTP request, such as a queue, calls `start` with a defa
 
 ## Conventions
 
-- Edition 2024, Rust 1.100, stable only. `unsafe` is denied; an exception needs a scoped `allow` and a
+- Edition 2024, Rust 1.100, stable only. `unsafe` is denied; an exception needs a scoped `expect` and a
   `SAFETY` comment, and only where the operating system leaves no other way.
-- `./check.sh` passes: format, Clippy with the workspace's pedantic lints, and all tests. A local `allow` needs a
-  reason.
+- `./check.sh` passes: format, Clippy with the workspace's pedantic lints, the documentation's links, and all
+  tests. An exception to a lint is an `expect` with a reason.
+- What two crates depend on has its version in the workspace's `Cargo.toml`; each names the features it uses.
 - No `unwrap` or `expect` outside tests, except where failure is impossible and the message says why.
 - Dependencies: well-known, maintained crates, with only the features used. TLS is `rustls`. Check the
   current version and API on docs.rs instead of recalling them.
 - Telemetry goes through `tracing` with the .NET span, attribute, and event names. The server turns it
   into logs and OTLP.
-- Documents, credentials, and URLs never reach a log.
+- Documents, credentials, and URLs never reach a log. So a panic is logged with its place, and with its message
+  only if that is a fixed text (`panics.rs`).
+- A queue has a limit, or a comment that says what else bounds it.
 - Comments say what the code cannot.
 - Tests sit with the code. What depends on time runs on tokio's paused clock where it can.
 

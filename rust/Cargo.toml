@@ -14,15 +14,35 @@ reports-core = { path = "crates/reports-core" }
 reports-engine = { path = "crates/reports-engine" }
 reports-hosting = { path = "crates/reports-hosting" }
 reports-gateway = { path = "crates/reports-gateway" }
+base64 = "0.23.1"
 bytes = "1.12"
+command-fds = "0.3.4"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 http = "1"
+http-body = "1.1"
+http-body-util = "0.1"
+hyper = { version = "1.13", default-features = false }
+hyper-rustls = { version = "0.27.11", default-features = false }
+hyper-util = { version = "0.1.22", default-features = false }
+jsonwebtoken = { version = "12.0", default-features = false }
+memchr = "2.8"
+opentelemetry = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
+reqwest = { version = "0.13.5", default-features = false }
+rustix = { version = "1.1", default-features = false }
+rustls = { version = "0.23.49", default-features = false }
+rustls-platform-verifier = "0.7.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3.27"
 thiserror = "2"
 tokio = "1.55"
 tokio-util = "0.7"
+tokio-websockets = { version = "0.13.4", default-features = false }
+tower-service = "0.3"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false }
+url = "2.5"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -31,6 +51,9 @@ unreachable_pub = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+# An exception says why, and is reported once nothing needs it.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
@@ -43,7 +66,7 @@ codegen-units = 1
 panic = "unwind"
 strip = "symbols"
 
-# For bench/quick.py: nearly as fast as release, and built again in seconds after a change.
+# For bench/quick.ts: nearly as fast as release, and built again in seconds after a change.
 [profile.quick]
 inherits = "release"
 lto = "off"

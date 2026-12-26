@@ -457,7 +457,10 @@ impl<S: Transport> Socket<S> {
                     return Poll::Pending;
                 };
                 let (since, taken) = *self.blocked.get_or_insert_with(|| (Instant::now(), 0));
-                #[allow(clippy::cast_precision_loss)] // Exact far beyond any response's size.
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "exact far beyond any response's size"
+                )]
                 let seconds = (taken + length) as f64 / rate.bytes_per_second;
                 let allowed = Duration::try_from_secs_f64(seconds)
                     .map_or(FOREVER, |time| time.clamp(rate.grace_period, FOREVER));
