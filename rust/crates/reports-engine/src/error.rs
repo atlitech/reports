@@ -51,6 +51,8 @@ pub(crate) enum EngineError {
         "The document requested an external resource or navigation denied by the rendering network policy."
     )]
     PolicyDenied,
+    #[error("The document has more than {0} requests under way at once.")]
+    TooManyRequests(usize),
     #[error("{0}")]
     Busy(String),
     /// The operation's owner gave up on it.
@@ -106,7 +108,9 @@ impl EngineError {
             Self::CommandTimeout { .. } | Self::LoadTimeout(_) => {
                 "Atli.Reports.Engine.Chromium.Protocol.DevToolsTimeoutException"
             }
-            Self::PolicyDenied => "Atli.Reports.Engine.Chromium.Network.NetworkPolicyException",
+            Self::PolicyDenied | Self::TooManyRequests(_) => {
+                "Atli.Reports.Engine.Chromium.Network.NetworkPolicyException"
+            }
             Self::Busy(_) => "Atli.Reports.Engine.Conversion.ConversionBusyException",
             Self::Canceled => "System.OperationCanceledException",
             Self::SinkClosed => "System.IO.IOException",
@@ -119,7 +123,7 @@ impl EngineError {
         use ConversionErrorKind as Kind;
         let kind = match self {
             Self::Canceled | Self::SinkClosed => return canceled(),
-            Self::PolicyDenied => {
+            Self::PolicyDenied | Self::TooManyRequests(_) => {
                 return ConversionError::new(Kind::PolicyDenied, self.to_string());
             }
             Self::Busy(message) => return ConversionError::new(Kind::Busy, message.clone()),
