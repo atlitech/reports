@@ -102,7 +102,7 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
   servers:
-    name: Servers (${{ matrix.machine.arch }})
+    name: Server (${{ matrix.machine.arch }}, ${{ matrix.version }})
     needs: plan
     runs-on: ${{ matrix.machine.runner }}
     timeout-minutes: 30
@@ -110,49 +110,40 @@ jobs:
       fail-fast: false
       matrix:
         machine: ${{ fromJSON(needs.plan.outputs.machines) }}
+        version: [base, candidate]
+    env:
+      REVISION: ${{ needs.plan.outputs[matrix.version] }}
+      VERSION: ${{ matrix.version }}
     steps:
       - *history
-      - name: Unpack the two versions
-        env:
-          BASE: ${{ needs.plan.outputs.base }}
-          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+      - name: Unpack the revision
         run: |
-          mkdir "$RUNNER_TEMP/base" "$RUNNER_TEMP/candidate"
-          git archive "$BASE" | tar -x -C "$RUNNER_TEMP/base"
-          git archive "$CANDIDATE" | tar -x -C "$RUNNER_TEMP/candidate"
+          mkdir "$RUNNER_TEMP/server"
+          # Match rust.yml's checkout modes on both sides. BuildKit keys COPY layers by mode.
+          git -c tar.umask=0077 archive "$REVISION" | tar -x -C "$RUNNER_TEMP/server"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # The base stays the same for a whole round, so all of its layers come from the cache. The candidate finds
-      # Chrome, the system's packages, and the compiled crates among them, and compiles only the server. Its own
-      # layers are not stored: each run would add hundreds of megabytes that no other run can use, and the
-      # repository's cache is full, so they would push others out.
-      - name: Build the base
+      # The previous round can have different dependencies and Chrome. Read both its
+      # cache and the current main build's, without writing another copy of the candidate.
+      - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: ${{ runner.temp }}/base
-          file: ${{ runner.temp }}/base/rust/Dockerfile
-          tags: rustexp-compare:base
-          labels: org.opencontainers.image.revision=${{ needs.plan.outputs.base }}
+          context: ${{ runner.temp }}/server
+          file: ${{ runner.temp }}/server/rust/Dockerfile
+          tags: rustexp-compare:${{ matrix.version }}
+          labels: org.opencontainers.image.revision=${{ env.REVISION }}
           load: true
           provenance: false
-          cache-from: type=gha,scope=rust-performance-${{ matrix.machine.arch }}
-          cache-to: ${{ github.event_name != 'pull_request' && matrix.machine.arch == 'arm64' && 'type=gha,mode=max,scope=rust-performance-arm64' || '' }}
-      - name: Build the candidate
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ runner.temp }}/candidate
-          file: ${{ runner.temp }}/candidate/rust/Dockerfile
-          tags: rustexp-compare:candidate
-          labels: org.opencontainers.image.revision=${{ needs.plan.outputs.candidate }}
-          load: true
-          provenance: false
-          cache-from: type=gha,scope=rust-performance-${{ matrix.machine.arch }}
-      # Every other job loads these, so all of them measure the same binaries.
+          cache-from: |
+            type=gha,scope=rust-performance-${{ matrix.machine.arch }}
+            type=gha,scope=rust-image-${{ matrix.machine.arch }}
+          cache-to: ${{ matrix.version == 'base' && github.event_name != 'pull_request' && matrix.machine.arch == 'arm64' && 'type=gha,mode=max,scope=rust-performance-arm64' || '' }}
+      # Distinct filenames let the measurement jobs unpack both images together.
       - name: Save
-        run: docker save rustexp-compare:base rustexp-compare:candidate | zstd -T0 -3 -o servers.tar.zst
+        run: docker save "rustexp-compare:$VERSION" | zstd -T0 -3 -o "$VERSION.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-performance-images-${{ matrix.machine.arch }}-servers
-          path: servers.tar.zst
+          name: rust-performance-images-${{ matrix.machine.arch }}-${{ matrix.version }}
+          path: ${{ matrix.version }}.tar.zst
           compression-level: 0
           retention-days: 3
 

@@ -47,10 +47,8 @@ jobs:
 
       - name: Test packed consumer build and publish
         if: ${{ !inputs.release-smoke && matrix.os != 'ubuntu-latest' }}
-        run: >-
-          dotnet test --project tests/Atli.Reports.Tailwind.Tests/Atli.Reports.Tailwind.Tests.csproj
-          --treenode-filter "/*/*/*/*[Category!=Browser]"
+        run: ${{ matrix.os == 'windows-latest' && 'python' || 'python3' }} .github/scripts/test-tailwind.py --treenode-filter "/*/*/*/*[Category!=Browser]"
 
       - name: Test packed consumer and rendered styles
         if: ${{ !inputs.release-smoke && matrix.os == 'ubuntu-latest' }}
-        run: dotnet test --project tests/Atli.Reports.Tailwind.Tests/Atli.Reports.Tailwind.Tests.csproj
+        run: python3 .github/scripts/test-tailwind.py

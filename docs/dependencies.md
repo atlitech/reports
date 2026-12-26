@@ -31,9 +31,15 @@ validate available updates without editing files or opening PRs. Closing a custo
 exact diff; a newer update can produce another PR. Actions failures and Dependabot alerts should
 be included in the maintainers' GitHub notification subscriptions.
 
-`Dependency validation` waits for the ordinary build/tests/pack and all three Tailwind consumer
-platforms. Runtime/dependency/workflow changes also require Aspire end-to-end tests and native
-amd64/arm64 server and provisioner smoke tests. Devcontainer changes build the container;
+`Dependency validation` always requires the .NET build, tests, package validation and Azure publish.
+Packing runs alongside the tests. All three Tailwind consumer platforms run on every push to
+`main` and on pull requests affecting .NET projects, tests, package inputs or CI. Each platform
+discovers its tests before dividing them across four isolated processes.
+
+When both Rust and Aspire checks run on a pull request, Aspire loads the amd64 image that passed
+the Rust smoke tests. Other Aspire runs build the checkout with the same Docker layer cache.
+The path selector also schedules native amd64/arm64 server and provisioner smoke tests for relevant
+changes. Devcontainer changes build the container and
 benchmark-image changes validate Compose and pull the pinned image. Docs-only changes skip the
 expensive runtime jobs while still completing the required gate.
 

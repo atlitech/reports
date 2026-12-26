@@ -137,14 +137,17 @@ jobs:
           rustup toolchain install
           echo "RUST_VERSION=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_ENV"
       # Written on main, where every pull request can read it; a pull request's own would not outlive it.
+      # Cache entries are immutable. A new check (e.g. an allocator) can add dependencies
+      # without changing Cargo.lock. Restore the closest cache and save under the new key.
       - name: Restore the compiled dependencies
+        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             rust/target
-          key: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/*/Cargo.toml', 'rust/check.sh') }}
           restore-keys: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-
       # The script installs the packages that its type check needs, as the lock file says.
       - name: Format, lint, and test
@@ -155,14 +158,14 @@ jobs:
           REPORTS_TEST_PIPE: "1"
         run: cargo test -p reports-engine --locked chrome
       - name: Save the compiled dependencies
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             rust/target
-          key: rust-check-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   image:
     if: github.event_name != 'schedule'
@@ -208,6 +211,14 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+  # On push, aspire-e2e.yml has its own triggers.
+  aspire:
+    if: github.event_name == 'pull_request'
+    needs: image
+    uses: ./.github/workflows/aspire-e2e.yml
+    with:
+      use-rust-artifact: true
+
   conformance:
     needs: image
     runs-on: ${{ matrix.machine.runner }}
@@ -232,7 +243,7 @@ jobs:
         env:
           TRANSPORT: ${{ matrix.transport }}
         run: >
-          bun rust/conformance/run.ts --server rust --image reports-server-rust:ci
+          bun rust/conformance/run.ts -j 12 --server rust --image reports-server-rust:ci
           -e "ReportsEngine__Browser__Transport=$TRANSPORT"
 
   # The library that .NET applications use, from this repository's sources.

@@ -80,6 +80,16 @@ public sealed class ReportsAppHost : IAsyncInitializer, IAsyncDisposable
 
     builder.Services.AddLogging(logging => logging.AddProvider(_logs));
 
+    // CI has already built this checkout's image. Never pull a substitute if the handoff fails.
+    if (Environment.GetEnvironmentVariable("ATLI_TEST_PREBUILT_SERVER") == "1")
+    {
+      var server = builder.CreateResourceBuilder<ContainerResource>(ReportsServer);
+      var annotations = server.Resource.Annotations;
+      annotations.Remove(annotations.OfType<DockerfileBuildAnnotation>().Single());
+      annotations.OfType<ContainerImageAnnotation>().Single().Registry = null;
+      server.WithImage("reports-server-rust", "ci").WithImagePullPolicy(ImagePullPolicy.Never);
+    }
+
     // The in-process examples start the browser installed on this machine. Ubuntu 24.04, as on
     // GitHub's ubuntu-latest runners, blocks the user namespaces Chrome's sandbox needs; the tests'
     // pages are trusted, so the examples run the browser without its sandbox, as the engine's own
