@@ -1,23 +1,32 @@
 name: Clean up closed PR caches
 
-# Run the default branch's workflow even for forks. Never check out or run PR code.
+# Sweep from the default branch, including caches from forks and Dependabot.
+# A delayed upload after a PR closes will be picked up on the next pass.
 on:
-  pull_request_target:
-    types: [closed]
+  schedule:
+    - cron: "37 4 * * *"
 
 permissions:
   actions: write
+  pull-requests: read
 
 jobs:
   cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Delete only this pull request's merge-ref caches
+      - name: Delete only merge-ref caches belonging to closed PRs
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
         run: |
-          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
-          gh cache delete --repo "$GITHUB_REPOSITORY" --all --succeed-on-no-caches \
-            --ref "refs/pull/$PR_NUMBER/merge"
+          repo="repos/$GITHUB_REPOSITORY"
+          # Finish pagination before any deletes can shift the next page.
+          refs="$(gh api --paginate "$repo/actions/caches?per_page=100" --jq '.actions_caches[].ref' | sort -u)"
+          while IFS= read -r ref; do
+            [[ "$ref" =~ ^refs/pull/([1-9][0-9]*)/merge$ ]] || continue
+            state="$(gh api "$repo/pulls/${BASH_REMATCH[1]}" --jq '.state')"
+            if [[ "$state" == closed ]]; then
+              gh cache delete --repo "$GITHUB_REPOSITORY" --all --succeed-on-no-caches --ref "$ref"
+            fi
+          done <<< "$refs"

@@ -45,9 +45,9 @@ while the image builds and verifies the digest of this run's amd64 artifact befo
 Local validation still takes a Docker image name. Rust engine tests use separate runners for
 WebSocket and pipe on each architecture. Only the WebSocket jobs save the shared build cache.
 
-A new commit supersedes earlier validation runs on the same PR. On close, the default branch's
-cache cleanup workflow deletes only caches scoped to that PR's merge ref. It runs without
-checking out the PR or executing any of its code.
+A new commit supersedes earlier validation runs on the same PR. Each day the default branch's
+cache cleanup workflow checks the status of PRs with merge-ref caches and deletes only those
+for closed PRs. It runs without checking out the PR or executing any of its code.
 
 Merging approved browser or base-image digest changes triggers `Refresh released images`.
 It rebuilds released application source with those pins, rejecting changes to base-image names
