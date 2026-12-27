@@ -5,14 +5,20 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 PROJECT = 'tests/Atli.Reports.Tailwind.Tests/Atli.Reports.Tailwind.Tests.csproj'
+OUTPUT = 'artifacts/tailwind-tests'
 GROUPS = 4
 
 
 def main():
-    subprocess.run(['dotnet', 'build', PROJECT], check=True)
-    command = ['dotnet', 'test', '--project', PROJECT, '--no-build']
+    args = sys.argv[1:]
+    if '--no-build' in args:
+        args.remove('--no-build')
+    else:
+        subprocess.run(['dotnet', 'build', PROJECT, '--output', OUTPUT, '-p:UseAppHost=false'], check=True)
+    # Run the portable module directly so discovery and each group skip MSBuild.
+    command = ['dotnet', 'test', '--root-directory', OUTPUT, '--test-modules', 'Atli.Reports.Tailwind.Tests.dll']
     # Apply the platform's browser filter during discovery. Include new tests automatically.
-    discovery = subprocess.check_output([*command, '--list-tests', 'json', *sys.argv[1:]])
+    discovery = subprocess.check_output([*command, '--list-tests', 'json', *args])
     container, = json.loads(discovery)['testContainers']
     tests = [test['uid'] for test in container['tests']]
     if not tests or len(set(tests)) != len(tests):
