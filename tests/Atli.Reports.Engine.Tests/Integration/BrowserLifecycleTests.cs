@@ -10,7 +10,9 @@ namespace Atli.Reports.Engine.Tests.Integration;
 /// <summary>
 /// The long-lived browser: crash recovery, recycling, and clean shutdown. Each test owns its engine.
 /// </summary>
-[NotInParallel("chrome")]
+// These tests look up processes by their own profile or PID, so they can run alongside
+// the conversion tests. Keep the launch and crash scenarios serial within this class.
+[NotInParallel("chrome-lifecycle")]
 public class BrowserLifecycleTests
 {
   private static CancellationToken TestToken => TestContext.Current!.Execution.CancellationToken;

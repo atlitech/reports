@@ -5,7 +5,13 @@ using Atli.Reports.Blazor.Tailwind.Contracts;
 
 namespace Atli.Reports.Tailwind.Analysis.Tests;
 
-[NotInParallel]
+// Each test owns its source tree. Bound concurrent MSBuild and Roslyn processes on CI.
+public sealed class FixtureBuildLimit : TUnit.Core.Interfaces.IParallelLimit
+{
+  public int Limit => 2;
+}
+
+[ParallelLimiter<FixtureBuildLimit>]
 public class ExtractionTests
 {
   private static readonly string[] ExpectedDependencies =

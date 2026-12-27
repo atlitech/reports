@@ -53,7 +53,9 @@ trap cleanup EXIT
 for tool in docker kubectl curl python3 openssl "$kind_bin"; do
   command -v "$tool" >/dev/null || fail "Missing required tool: $tool"
 done
-docker image inspect "$image" >/dev/null
+if [[ "${2:-}" != --from-actions ]]; then
+  docker image inspect "$image" >/dev/null
+fi
 seccomp_profile="$repo/deploy/seccomp/chromium.json"
 [ -f "$seccomp_profile" ] || fail "Missing $seccomp_profile."
 if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
@@ -65,6 +67,11 @@ fi
 cluster_owned=true
 "$kind_bin" create cluster --name "$cluster" --kubeconfig "$work/kubeconfig" \
   --image "$node_image" --wait 120s
+if [[ "${2:-}" == --from-actions ]]; then
+  bash "$repo/.github/scripts/load-ci-image.sh" "$work"
+  unset GH_TOKEN
+  docker image inspect "$image" >/dev/null
+fi
 "$kind_bin" load docker-image "$image" --name "$cluster"
 # The manifest's Localhost seccomp profile, where the kubelet looks for it on every node.
 for node in $("$kind_bin" get nodes --name "$cluster"); do

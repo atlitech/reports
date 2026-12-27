@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use tracing::{
@@ -52,6 +52,13 @@ impl Recorded {
 impl Collector {
     /// Starts collecting until the guard is dropped.
     pub(crate) fn install() -> (Self, DefaultGuard) {
+        // With only one registered dispatcher, tracing caches the interest of the thread
+        // that first uses a callsite. A test without a collector can then silence that
+        // event for a concurrent test. Register its no-op subscriber too, without
+        // changing the global default or sharing the events between tests.
+        static UNOBSERVED: LazyLock<tracing::Dispatch> =
+            LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+        LazyLock::force(&UNOBSERVED);
         let collector = Self::default();
         let guard = tracing::subscriber::set_default(Registry::default().with(collector.clone()));
         (collector, guard)
@@ -178,4 +185,16 @@ impl Visit for Fields<'_> {
     fn record_str(&mut self, field: &Field, value: &str) {
         self.record_debug(field, &format_args!("{value}"));
     }
+}
+
+#[test]
+fn a_callsite_first_used_on_another_thread_still_records_local_events() {
+    fn emit() {
+        tracing::info!(event_id = 310, "recovered");
+    }
+
+    let (collector, _guard) = Collector::install();
+    std::thread::spawn(emit).join().unwrap();
+    emit();
+    assert_eq!(collector.logs(310).len(), 1);
 }

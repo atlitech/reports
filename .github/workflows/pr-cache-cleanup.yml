@@ -1,0 +1,23 @@
+name: Clean up closed PR caches
+
+# Run the default branch's workflow even for forks. Never check out or run PR code.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete only this pull request's merge-ref caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+          gh cache delete --repo "$GITHUB_REPOSITORY" --all --succeed-on-no-caches \
+            --ref "refs/pull/$PR_NUMBER/merge"
