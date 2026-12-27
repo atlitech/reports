@@ -126,6 +126,20 @@ class CustomUpdates(unittest.TestCase):
         for contents in edits.values():
             self.assertIn(digest, contents)
 
+    def test_lightweight_changes_are_allowlisted(self):
+        light = [*paths.MAINTENANCE, 'docs/engine/server.md', 'README.md']
+        self.assertFalse(any(paths.select(light).values()))
+        self.assertTrue(paths.select(light, main=True)['application'])
+        self.assertTrue(paths.select(light, main=True)['tailwind'])
+        for name in ['src/Atli.Reports.Engine/README.md', '.github/scripts/dependency-paths.py',
+                     '.github/workflows/build-on-pull-request.yml', 'unknown', 'docs/example.cs']:
+            with self.subTest(name=name):
+                self.assertTrue(paths.select([name])['application'])
+                self.assertEqual(paths.select([name]), paths.select([*light, name]))
+        mixed = paths.select([*light, 'rust/Cargo.lock'])
+        self.assertTrue(mixed['server'] and mixed['aspire'] and mixed['application'])
+        self.assertFalse(mixed['tailwind'] or mixed['runtime'])
+
     def test_tailwind_consumer_inputs(self):
         for name in ['src/Atli.Reports.Engine/Engine.cs', 'tests/Atli.Reports.Tailwind.Tests/Consumer/Program.cs.template',
                      'examples/TailwindReportServer/Report.razor', 'Directory.Build.props', 'Directory.Packages.props',

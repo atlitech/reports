@@ -31,17 +31,23 @@ validate available updates without editing files or opening PRs. Closing a custo
 exact diff; a newer update can produce another PR. Actions failures and Dependabot alerts should
 be included in the maintainers' GitHub notification subscriptions.
 
-`Dependency validation` always requires the .NET build, tests, package validation and Azure publish.
-Packing runs alongside the tests. All three Tailwind consumer platforms run on every push to
-`main` and on pull requests affecting .NET projects, tests, package inputs or CI. Each platform
-discovers its tests before dividing them across four isolated processes.
+Every PR reports both required checks. Formatting, workflow linting and the Python tests always
+run. PRs limited to the root README, Markdown under `docs/`, or the maintenance files listed in
+`.github/scripts/dependency-paths.py` skip application builds. Changes to shared CI logic and
+package READMEs still get normal checks. Renames count both paths. On pushes to `main` the .NET
+build, tests, packaging, Azure publish and three Tailwind consumer platforms always run.
+`Dependency validation` rejects a failed job or any selected job that was skipped.
 
-When both Rust and Aspire checks run on a pull request, Aspire loads the amd64 image that passed
-the Rust smoke tests. Other Aspire runs build the checkout with the same Docker layer cache.
-The path selector also schedules native amd64/arm64 server and provisioner smoke tests for relevant
-changes. Devcontainer changes build the container and
-benchmark-image changes validate Compose and pull the pinned image. Docs-only changes skip the
-expensive runtime jobs while still completing the required gate.
+The path selector schedules server, Aspire, provisioner, devcontainer and benchmark checks for
+their inputs. On a PR with Rust checks, Aspire loads the tested amd64 image. Each architecture
+starts conformance as soon as its image is ready. Kubernetes creates a disposable kind cluster
+while the image builds and verifies the digest of this run's amd64 artifact before loading it.
+Local validation still takes a Docker image name. Rust engine tests use separate runners for
+WebSocket and pipe on each architecture. Only the WebSocket jobs save the shared build cache.
+
+A new commit supersedes earlier validation runs on the same PR. On close, the default branch's
+cache cleanup workflow deletes only caches scoped to that PR's merge ref. It runs without
+checking out the PR or executing any of its code.
 
 Merging approved browser or base-image digest changes triggers `Refresh released images`.
 It rebuilds released application source with those pins, rejecting changes to base-image names

@@ -9,8 +9,14 @@ on:
 permissions:
   contents: read
 
+# Let a new PR commit supersede the entire run, including called workflows.
+concurrency:
+  group: validation-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   format-and-build-and-test:
+    needs: dependency-paths
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -32,6 +38,14 @@ jobs:
       - name: Validate formatting
         run: dotnet csharpier check .
 
+      - name: Lint workflows
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/actionlint.tar.gz" --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+
       - name: Test dependency automation
         run: python3 -m unittest discover -s .github/tests -p 'test_*.py' -v
 
@@ -39,18 +53,23 @@ jobs:
         run: python3 -m unittest discover -s benchmarks/azure-sandboxes -p 'test_*.py' -v
 
       - name: Build
+        if: needs.dependency-paths.outputs.application == 'true'
         run: dotnet build
 
       # The solution leaves the end-to-end tests out of its build, so `dotnet test` below does not run
       # them (they need Docker; aspire-e2e.yml runs them). Compiling them here keeps them building.
       - name: Build the end-to-end tests
+        if: needs.dependency-paths.outputs.application == 'true'
         run: dotnet build tests/Atli.Reports.AppHost.Tests/Atli.Reports.AppHost.Tests.csproj
 
       # Tests what the Build step built, without building the solution again.
       - name: Run tests
+        if: needs.dependency-paths.outputs.application == 'true'
         run: dotnet test --no-build
 
   pack:
+    needs: dependency-paths
+    if: needs.dependency-paths.outputs.application == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -69,6 +88,8 @@ jobs:
           if-no-files-found: error
 
   azure-publish:
+    needs: dependency-paths
+    if: needs.dependency-paths.outputs.application == 'true'
     name: Publish hosted Azure infrastructure
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -106,8 +127,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      application: ${{ steps.paths.outputs.application }}
       server: ${{ steps.paths.outputs.server }}
-      tailwind: ${{ github.event_name == 'push' && 'true' || steps.paths.outputs.tailwind }}
+      tailwind: ${{ steps.paths.outputs.tailwind }}
       aspire: ${{ steps.paths.outputs.aspire }}
       runtime: ${{ steps.paths.outputs.runtime }}
       devcontainer: ${{ steps.paths.outputs.devcontainer }}
@@ -121,11 +143,17 @@ jobs:
         id: paths
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python3 .github/scripts/dependency-paths.py "$BASE" >> "$GITHUB_OUTPUT"
+        run: |
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--main); fi
+          python3 .github/scripts/dependency-paths.py "$BASE" "${args[@]}" >> "$GITHUB_OUTPUT"
 
   server-dependencies:
     needs: dependency-paths
     if: github.event_name == 'pull_request' && needs.dependency-paths.outputs.server == 'true'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/rust.yml
 
   # When Rust is selected it runs the same suite against its freshly built amd64 artifact.
@@ -186,9 +214,25 @@ jobs:
           python3 - <<'PYTHON'
           import json, os
           jobs = json.loads(os.environ['RESULTS'])
-          required = {'format-and-build-and-test', 'pack', 'azure-publish', 'dependency-paths'}
-          if jobs['dependency-paths']['outputs'].get('tailwind') != 'false':
+          required = {'format-and-build-and-test', 'dependency-paths'}
+          paths = jobs['dependency-paths']['outputs']
+          for key in ('application', 'tailwind', 'server', 'aspire', 'runtime', 'devcontainer', 'benchmark'):
+              if paths.get(key) not in ('true', 'false'):
+                  raise SystemExit(f"Missing or invalid path selection for {key}")
+          if paths['application'] == 'true':
+              required.update(('pack', 'azure-publish'))
+          if paths['tailwind'] == 'true':
               required.add('tailwind-consumer')
+          for key in ('runtime', 'devcontainer', 'benchmark'):
+              if paths[key] == 'true':
+                  required.add(('provisioner' if key == 'runtime' else key) + '-dependencies')
+          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
+              if paths['server'] == 'true':
+                  required.add('server-dependencies')
+              elif paths['aspire'] == 'true':
+                  required.add('aspire-dependencies')
+          if required.difference(jobs):
+              raise SystemExit(f"Missing required jobs: {required.difference(jobs)}")
           for name, job in jobs.items():
               allowed = ('success',) if name in required else ('success', 'skipped')
               if job['result'] not in allowed:

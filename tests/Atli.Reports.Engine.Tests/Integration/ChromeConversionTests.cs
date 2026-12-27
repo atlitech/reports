@@ -33,9 +33,8 @@ public sealed class SharedChromeEngine : IAsyncInitializer, IAsyncDisposable
 /// Converts real HTML in the Chrome (or Chromium) installed on the machine, through one shared engine.
 /// </summary>
 /// <remarks>
-/// Browser tests run one at a time (<c>[NotInParallel("chrome")]</c>): several of them start their own
-/// browsers, and parallel browser start-ups on a two-core CI runner are slow enough to blur the
-/// outcomes under test.
+/// Conversion, network and tracing tests share one serial group to bound concurrent Chrome
+/// launches on small CI runners. Browser lifecycle tests use their own group.
 /// </remarks>
 [NotInParallel("chrome")]
 [ClassDataSource<SharedChromeEngine>(Shared = SharedType.PerTestSession)]
