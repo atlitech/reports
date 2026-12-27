@@ -38,6 +38,12 @@ package READMEs still get normal checks. Renames count both paths. On pushes to 
 build, tests, packaging, Azure publish and three Tailwind consumer platforms always run.
 `Dependency validation` rejects a failed job or any selected job that was skipped.
 
+For Tailwind validation, Linux builds a portable .NET test module alongside the package job.
+Windows, macOS and Linux download both artifacts from the same run. Each platform discovers
+its tests from the module and runs four isolated groups. Consumer applications still build
+and publish on each platform, with browser checks on Linux. Release smoke tests build their
+own harness as part of the release workflow.
+
 The path selector schedules server, Aspire, provisioner, devcontainer and benchmark checks for
 their inputs. On a PR with Rust checks, Aspire loads the tested amd64 image. Each architecture
 starts conformance as soon as its image is ready. Kubernetes creates a disposable kind cluster
