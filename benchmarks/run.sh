@@ -76,7 +76,7 @@ note=""
 name=""
 out="$script_dir/results"
 atli_image="${ATLI_IMAGE:-atli-reports-server:bench}"
-gotenberg_image="${GOTENBERG_IMAGE:-gotenberg/gotenberg:9.11.1-chromium@sha256:1e9d71eb14af0c6911dba2d1ba5e3032108535b09d07c4f8cd90477f34a91125}"
+gotenberg_image="${GOTENBERG_IMAGE:-gotenberg/gotenberg:9.17.1-chromium@sha256:54e36a26cf5414aeb12cc3335d2d771dc2a39234609104b26c4e4ae623ebdccc}"
 
 need_value() {
   if [ $# -lt 2 ] || [ -z "$2" ]; then

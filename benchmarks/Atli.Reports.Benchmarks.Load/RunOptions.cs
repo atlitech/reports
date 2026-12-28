@@ -28,7 +28,7 @@ internal sealed record RunOptions
   public string Memory { get; init; } = "2g";
   public string AtliImage { get; init; } = "atli-reports-server:bench";
   public string GotenbergImage { get; init; } =
-    "gotenberg/gotenberg:9.11.1-chromium@sha256:1e9d71eb14af0c6911dba2d1ba5e3032108535b09d07c4f8cd90477f34a91125";
+    "gotenberg/gotenberg:9.17.1-chromium@sha256:54e36a26cf5414aeb12cc3335d2d771dc2a39234609104b26c4e4ae623ebdccc";
   public string AtliJitImage { get; init; } = "rustexp-bench:atli-jit";
   public string RustImage { get; init; } = "rustexp-server:rust";
   public int AtliPort { get; init; } = 18080;
