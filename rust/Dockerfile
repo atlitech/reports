@@ -16,7 +16,7 @@
 
 # The workspace without its sources: every manifest, and an empty stand-in for each crate. It only
 # changes when a dependency or a crate does, whatever happens to the code.
-FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS manifests
+FROM rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS manifests
 WORKDIR /src
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/crates/ crates/
@@ -28,7 +28,7 @@ RUN set -eu; \
 
 # Stage 1: build. Debian 13's glibc (2.41) is older than the runtime image's (Ubuntu 26.04), which
 # is the direction in which glibc is compatible.
-FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
+FROM rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 ARG ALLOCATOR=system
 WORKDIR /src
 # Compile the dependencies alone, so a source change reuses them, like the .NET image's restored
