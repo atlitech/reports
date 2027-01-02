@@ -33,7 +33,7 @@ hyper-util = { workspace = true, features = ["service", "tokio"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
 memchr.workspace = true
-mimalloc = { version = "0.1.52", optional = true }
+mimalloc = { version = "3.7.3", optional = true }
 opentelemetry = { workspace = true, default-features = true }
 opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "logs", "metrics", "reqwest-blocking-client", "tls-aws-lc", "tls-roots", "trace"] }
