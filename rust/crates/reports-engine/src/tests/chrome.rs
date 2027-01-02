@@ -721,7 +721,7 @@ async fn a_script_in_a_still_page_fails_it_and_reaches_nothing() {
         page.hold_still(page.window().unwrap()).await.unwrap();
         let loaded = async {
             page.set_content(html.clone()).await?;
-            page.settle(true, Life::None).await
+            page.settle(true, Life::None, false).await
         };
         let loaded = loaded.await;
         // Both are the answer to a broken rule; which is first depends on the document.

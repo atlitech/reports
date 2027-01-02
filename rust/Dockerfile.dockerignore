@@ -3,5 +3,6 @@
 !rust/Cargo.toml
 !rust/Cargo.lock
 !rust/crates/
+!rust/fonts/
 **/tests/
 **/*.md

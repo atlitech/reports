@@ -172,7 +172,7 @@ async fn the_signal_is_enabled_before_the_content_is_set() {
     assert_eq!(steps[4].params["runImmediately"], true);
     // What moves is taken to its end, but nothing is drawn or loaded that the document did not wait for.
     let settle = steps[6].params["expression"].as_str().unwrap();
-    assert!(settle.contains("(0, false)\n"), "{settle}");
+    assert!(settle.contains("(0, false, "), "{settle}");
     setup.assert_clean().await;
 }
 
@@ -647,7 +647,7 @@ async fn whatever_an_animation_starts_when_it_ends_is_ended_too_but_not_for_ever
         // The last one is asked after printing.
         assert_eq!(scripts.len(), asked + 1);
         for script in &scripts[..asked] {
-            assert!(script.contains("(2, true)\n"), "{script}");
+            assert!(script.contains("(2, true, "), "{script}");
         }
         setup.browser.release("Runtime.evaluate");
         setup.assert_clean().await;

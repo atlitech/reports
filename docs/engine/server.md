@@ -429,6 +429,58 @@ docker run --rm -p 127.0.0.1:8080:8080 --env-file .reports-secrets/server.env \
   user namespaces the sandbox creates. Without it the browser cannot start, and readiness stays
   `503` with the reason in `/health/details`. See [Chromium's sandbox](../security.md#chromiums-sandbox).
 
+### Scripts and fonts
+
+People type their own names, so a document can contain any script, whatever fonts its template names. The image
+prints these. A template needs nothing for it.
+
+| Script | Languages, for example | Font |
+| --- | --- | --- |
+| Latin, Cyrillic, Greek, Hebrew | English, Vietnamese, Russian, Greek, Hebrew | Liberation |
+| Chinese characters, kana, hangul | Chinese (simplified and traditional), Japanese, Korean | Noto Sans CJK |
+| Arabic | Arabic, Persian, Urdu | Noto Sans Arabic |
+| Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam, Sinhala | Hindi, Marathi, Nepali, Bengali, Punjabi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam, Sinhala | Noto Sans, one for each |
+| Thai, Lao, Khmer, Burmese | Thai, Lao, Khmer, Burmese | Noto Sans, one for each |
+| Armenian, Georgian, Ethiopic | Armenian, Georgian, Amharic, Tigrinya | Noto Sans, one for each |
+| Thaana | Dhivehi | Noto Sans Thaana |
+| Emoji | | Noto Color Emoji |
+
+Any other script prints as empty boxes, for example Tibetan, Syriac, Cherokee, or Mongolian in its traditional script.
+
+- **A document's own fonts come first.** The others print only the characters that those lack.
+- **Set `lang`.** Chinese, Japanese, and Korean write some characters differently, and the language decides which form
+  prints: `zh-Hans`, `zh-Hant`, `zh-HK`, `ja`, or `ko`, with or without a region. Without one of these it is
+  simplified Chinese. It can differ within a document: `<td lang="ja">`.
+- **Bold is the font's own bold.** Chrome by itself would thicken the regular font. It still does in headers and
+  footers, in text that a style sheet generates, in form fields, and where only a style sheet for print makes the text bold.
+- **There are no serifs and no italics** for the scripts that Liberation lacks. Italic text is slanted.
+- **Licences:** the fonts are under the SIL Open Font License, whose text is in `/usr/share/doc/fonts-*/copyright`.
+
+**To add a script to the image**, when Ubuntu's `fonts-noto-core` has a font called `Noto Sans` and the
+[name of the script in Unicode](https://www.unicode.org/Public/UCD/latest/ucd/PropertyValueAliases.txt):
+
+1. Add that name to the list in the stage `fonts` of the [Dockerfile](../../rust/Dockerfile), and to `scripts` in
+   [`fonts.js`](../../rust/crates/reports-engine/src/fonts.js), which gives the script its bold.
+2. Add a made-up name to `NAMES` in [`smoke-test-fonts.py`](../../.github/scripts/smoke-test-fonts.py). It reads from
+   a PDF of the image which fonts and glyphs print the name, and fails for boxes.
+3. Add it to the table above.
+4. Build the image and run `.github/scripts/smoke-test-rust-image.sh <image>`. If the new font also has emoji or signs
+   that print today, leave them out as [`05-reports-fallback.conf`](../../rust/fonts/05-reports-fallback.conf) does for
+   Noto Sans CJK, or they change.
+
+**To add a font for your own documents**, build an image on this one. This works for any font, also for one of a script above:
+
+```dockerfile
+FROM ghcr.io/atlitech/reports-server:<version>
+USER root
+COPY MyFont-Regular.ttf MyFont-Bold.ttf /usr/share/fonts/truetype/my-font/
+# Chrome writes its list of fonts. Without it, every start takes longer.
+RUN chmod -R a+rX /usr/share/fonts/truetype/my-font \
+    && HOME=/tmp/home /opt/chrome-headless-shell/chrome-headless-shell --no-sandbox --dump-dom about:blank > /dev/null \
+    && rm -rf /tmp/home
+USER 1654
+```
+
 ### The Chrome version
 
 The [server's Dockerfile](../../rust/Dockerfile) pins the browser version in its `ARG CHROME_VERSION` line, and the
