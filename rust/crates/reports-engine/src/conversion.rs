@@ -9,7 +9,7 @@ use tracing::{Instrument, Span};
 
 use crate::{
     browser::{BrowserLease, BrowserManager},
-    document::{Life, life},
+    document::{Life, has_other_scripts, life},
     error::{EngineError, canceled, conversion_timeout, signal_timeout},
     health::ConversionTracker,
     limiter::{Admission, Limiter, Permit},
@@ -299,6 +299,7 @@ impl HtmlToPdf {
         }
         progress.stage = CONTENT_STAGE;
         let life = life(&html, &options);
+        let other_scripts = has_other_scripts(&html);
         if let Some(window) = page.window()
             && life == Life::None
         {
@@ -321,7 +322,7 @@ impl HtmlToPdf {
             // It waits for frames, which takes time and hardly any CPU: enough of it to open a page in.
             lease.prepare_next();
         }
-        wait(page, signal, life)
+        wait(page, signal, life, other_scripts)
             .instrument(progress.span.clone())
             .await?;
 
@@ -418,17 +419,22 @@ impl<'a> Signal<'a> {
 
 /// Waits for the signal if there is one, else until the document has loaded. In either case, what moves in
 /// it is taken to its end: a signal says that the content is there, not which frame of a fade to print.
-async fn wait(page: &IsolatedPage, signal: Option<Signal<'_>>, life: Life) -> Result<(), Failure> {
+async fn wait(
+    page: &IsolatedPage,
+    signal: Option<Signal<'_>>,
+    life: Life,
+    other_scripts: bool,
+) -> Result<(), Failure> {
     let Some(Signal {
         name,
         limit,
         is_cut,
     }) = signal
     else {
-        return Ok(page.settle(true, life).await?);
+        return Ok(page.settle(true, life, other_scripts).await?);
     };
     if page.wait_for_signal(limit).await? {
-        return Ok(page.settle(false, life).await?);
+        return Ok(page.settle(false, life, other_scripts).await?);
     }
     tracing::warn!(
         target: CONVERTER,

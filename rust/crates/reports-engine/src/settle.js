@@ -1,4 +1,4 @@
-(async (frames, loads) => {
+(async (frames, loads, nameFonts) => {
   while (frames-- > 0) await new Promise(resolve => requestAnimationFrame(resolve));
   if (loads) {
     while ([...document.images].some(image => !image.complete)) await new Promise(resolve => setTimeout(resolve, 10));
@@ -21,5 +21,7 @@
     svg.setCurrentTime(end);
     ended++;
   }
+  // What a script still adds after the end of an animation is there in the last round.
+  if (!ended) nameFonts();
   return ended > 0;
 })

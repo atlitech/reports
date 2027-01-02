@@ -81,6 +81,34 @@ RUN set -eu; \
     for file in *; do [ "$file" = en-US.pak ] || ln -sf en-US.pak "$file"; done; \
     find /chrome -exec touch --no-dereference --date=@0 {} +
 
+# Fonts for the scripts that Liberation does not have, which docs/engine/server.md lists. Two of Ubuntu's packages have
+# them, with 210 files of 140 MB. This takes one family for each script, regular and bold: no serifs, because Chrome does
+# not ask for them when a document's own font lacks a character.
+# The packages are not installed, so that an image built on this one can still install them whole. As above, every build
+# gives the same layer.
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS fonts
+COPY rust/fonts/05-reports-fallback.conf /tmp/
+RUN set -eu; \
+    apt-get update; \
+    cd /tmp; \
+    apt-get download fonts-noto-cjk fonts-noto-core; \
+    for package in *.deb; do dpkg-deb --extract "$package" packages; done; \
+    mkdir -p /fonts/etc/fonts/conf.d /fonts/usr/share/fonts/truetype/reports /fonts/usr/share/doc; \
+    cp 05-reports-fallback.conf /fonts/etc/fonts/conf.d/; \
+    cp packages/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+      packages/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc /fonts/usr/share/fonts/truetype/reports/; \
+    for script in Arabic Armenian Bengali Devanagari Ethiopic Georgian Gujarati Gurmukhi Kannada Khmer Lao Malayalam \
+      Myanmar Oriya Sinhala Tamil Telugu Thaana Thai; do \
+      cp "packages/usr/share/fonts/truetype/noto/NotoSans$script-Regular.ttf" \
+        "packages/usr/share/fonts/truetype/noto/NotoSans$script-Bold.ttf" /fonts/usr/share/fonts/truetype/reports/; \
+    done; \
+    for package in fonts-noto-cjk fonts-noto-core; do \
+      mkdir "/fonts/usr/share/doc/$package"; \
+      cp "packages/usr/share/doc/$package/copyright" "/fonts/usr/share/doc/$package/"; \
+    done; \
+    chmod -R u=rwX,go=rX /fonts; \
+    find /fonts -exec touch --no-dereference --date=2027-01-01T00:00:00Z {} +
+
 # Stage 3: runtime.
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 # tini runs as PID 1: it forwards SIGTERM to the server (whose shutdown closes the browser cleanly)
@@ -133,6 +161,7 @@ RUN set -eu; \
     rm -r /tmp/no-mesa /tmp/no-mesa.deb /var/lib/apt/lists/*; \
     useradd --uid 1654 --user-group --no-create-home --no-log-init app
 COPY --from=browser /chrome /
+COPY --from=fonts /fonts /
 # Fail the image build when the browser or a library it bundles needs a shared library that is not
 # installed; otherwise it only shows when the browser first starts, as failed conversions.
 RUN set -eu; \
@@ -148,6 +177,14 @@ RUN set -eu; \
       fi; \
     done; \
     exit "$status"
+# Chrome has a fontconfig of its own, which cannot read the cache that Ubuntu's fc-cache writes, and a container's file
+# system is read-only: without a cache every start would read all fonts again, for a tenth of a second. So Chrome writes it here.
+RUN set -eu; \
+    rm -f /var/cache/fontconfig/*.cache-*; \
+    HOME=/tmp/home /opt/chrome-headless-shell/chrome-headless-shell --no-sandbox --disable-gpu --disable-dev-shm-usage \
+      --user-data-dir=/tmp/home/profile --dump-dom about:blank > /dev/null 2> /tmp/chrome.log || { cat /tmp/chrome.log >&2; exit 1; }; \
+    ls /var/cache/fontconfig/*.cache-* > /dev/null; \
+    rm -rf /tmp/home /tmp/chrome.log
 # One allocation arena is enough for a server with little to allocate; glibc keeps up to 2 MB in each. Chrome does not
 # get this variable.
 ENV ASPNETCORE_HTTP_PORTS=8080 \

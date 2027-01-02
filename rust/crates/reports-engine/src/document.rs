@@ -77,6 +77,21 @@ pub(crate) fn life(html: &str, options: &PdfOptions) -> Life {
     .unwrap_or(Life::None)
 }
 
+/// Whether the document may have text in a script that Liberation, the image's first font, does not have. Says yes too
+/// often: Vietnamese has letters that start like Georgian ones, and any numeric character reference may be one.
+pub(crate) fn has_other_scripts(html: &str) -> bool {
+    // Lead bytes of UTF-8: Armenian; Arabic to Thaana; the rest of Unicode but for U+2000 to U+2FFF, which are
+    // punctuation and symbols; and Chinese beyond U+FFFF, but no emoji, which start with the same byte.
+    let text = html.as_bytes();
+    !html.is_ascii()
+        && text.iter().enumerate().any(|(at, byte)| match byte {
+            0xd4..=0xd6 | 0xd8..=0xe1 | 0xe3..=0xef => true,
+            0xf0 => text[at + 1] >= 0xa0,
+            _ => false,
+        })
+        || memchr::memmem::find(text, b"&#").is_some()
+}
+
 /// Three passes, each from one rare byte to the next: a document can have tens of megabytes. HTML and CSS
 /// fold only ASCII letters.
 fn life_of(text: &[u8]) -> Life {
@@ -137,6 +152,41 @@ mod tests {
 
     fn check(html: &str) -> bool {
         life(html, &PdfOptions::default()) == Life::None
+    }
+
+    #[test]
+    fn scripts_that_liberation_lacks_are_noticed() {
+        for text in [
+            "Անի",
+            "ليلى",
+            "އަހުމަދު",
+            "प्रिया",
+            "สมชาย",
+            "ნინო",
+            "ሰላም",
+            "សុខា",
+            "山田",
+            "さくら",
+            "김민수",
+            "𠮷野",
+            "&#24352;",
+            "&#x5F20;",
+        ] {
+            assert!(has_other_scripts(&format!("<b>{text}</b>")), "{text}");
+        }
+        for text in [
+            "",
+            "Anna",
+            "Óskarsdóttir",
+            "Иван",
+            "Μαρία",
+            "“€ 5” – …",
+            "→ ☎",
+            "😀",
+            "&amp; # &eacute;",
+        ] {
+            assert!(!has_other_scripts(&format!("<b>{text}</b>")), "{text}");
+        }
     }
 
     #[test]

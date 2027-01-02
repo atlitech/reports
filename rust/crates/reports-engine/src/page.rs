@@ -39,6 +39,17 @@ const SETTLE_SCRIPT: &str = include_str!("settle.js");
 /// The same for a document in which nothing moves.
 const FONTS_SCRIPT: &str = "document.fonts.ready.then(() => false)";
 
+/// A function that names fonts for text in the scripts that Liberation does not have, after those that the document
+/// names, where Chrome would choose badly by itself. When the document's fonts lack a character, Chrome
+///
+/// - does not ask for a weight: it takes a regular font and thickens it. A font with a name gets its own bold.
+/// - remembers the answer for a character, whatever the language of the next text with it. So in a document in two of
+///   Chinese, Japanese, and Korean, the first would decide for both.
+///
+/// Everything else stays as it is. The image has these fonts (the stage `fonts` of the Dockerfile). Where one is
+/// missing, nothing changes.
+const NAME_FONTS_SCRIPT: &str = include_str!("fonts.js");
+
 /// The name of the engine's own JavaScript world in every frame. It shares the document with the page, but
 /// no global: whatever a page does to `Promise` or `getAnimations`, the engine's are intact.
 pub(crate) const WORLD: &str = "atli-reports";
@@ -240,15 +251,26 @@ impl IsolatedPage {
 
     /// Waits until the page is finished: nothing in it loads any more, and nothing in it moves that comes to
     /// an end by itself. After a signal it is the document that decides what has loaded, so `loads` is false.
-    /// Only for scripts something has to be drawn.
+    /// Only for scripts something has to be drawn. `other_scripts` is what [`crate::document::has_other_scripts`] says, and
+    /// counts only for a document without life: in others, text can come from anywhere.
     ///
     /// Fails if that takes longer than one command may.
-    pub(crate) async fn settle(&self, loads: bool, life: Life) -> Result<(), EngineError> {
-        let settled = self.settle_in_rounds(loads, life);
+    pub(crate) async fn settle(
+        &self,
+        loads: bool,
+        life: Life,
+        other_scripts: bool,
+    ) -> Result<(), EngineError> {
+        let settled = self.settle_in_rounds(loads, life, other_scripts);
         self.in_time(settled).await
     }
 
-    async fn settle_in_rounds(&self, loads: bool, life: Life) -> Result<(), EngineError> {
+    async fn settle_in_rounds(
+        &self,
+        loads: bool,
+        life: Life,
+        other_scripts: bool,
+    ) -> Result<(), EngineError> {
         let mut world = Some(self.setup.world);
         let drawn = if life == Life::Scripts {
             DRAWN_FRAMES
@@ -263,10 +285,12 @@ impl IsolatedPage {
             }
             // What still loads after it was given up never arrives.
             let loads = loads && !self.setup.loading.is_given_up();
-            let script = if life == Life::None {
-                FONTS_SCRIPT.to_owned()
-            } else {
-                format!("{SETTLE_SCRIPT}({frames}, {loads})")
+            let script = match life {
+                Life::None if other_scripts => {
+                    format!("document.fonts.ready.then({NAME_FONTS_SCRIPT}).then(() => false)")
+                }
+                Life::None => FONTS_SCRIPT.to_owned(),
+                _ => format!("{SETTLE_SCRIPT}({frames}, {loads}, {NAME_FONTS_SCRIPT})"),
             };
             let ended = match self
                 .settle_frame(self.session.target_id(), world, &script)
@@ -321,7 +345,7 @@ impl IsolatedPage {
         let mut ended = false;
         for frame in self.setup.loading.children() {
             // They are drawn with the page.
-            let script = format!("{SETTLE_SCRIPT}(0, {loads})");
+            let script = format!("{SETTLE_SCRIPT}(0, {loads}, {NAME_FONTS_SCRIPT})");
             match self.settle_frame(&frame, None, &script).await {
                 // It is gone, or loads another document.
                 Err(EngineError::Protocol { .. }) => {}

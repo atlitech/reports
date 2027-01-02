@@ -30,6 +30,10 @@ suite pins the .NET server's behaviour; the tests it fails on the Rust server ar
   printing can tell.
 - **C** WebGL canvases are printed. With the .NET server they are mostly empty, unless the page keeps the drawing buffer
   (`preserveDrawingBuffer`).
+- Names print in most of the world's scripts, since 0.28.0: [the list](../docs/engine/server.md#scripts-and-fonts). The .NET
+  server's image has fonts for Latin, Cyrillic, Greek, Hebrew, and emoji, and prints empty boxes for everything else.
+  For bold text in the other scripts, and for a document in two of Chinese, Japanese, and Korean, the engine adds fonts to the
+  `style` of the elements with that text, right before it prints. A script that watches `style` sees that.
 - **C** What moves is printed at its end: CSS animations and transitions, those of scripts (`element.animate`), and those in
   SVG, also in frames and open shadow trees. Handlers such as `onanimationend` run first, and what they start is ended as
   well, up to ten times in a row. What repeats for ever, is paused, or follows the scroll position stays as it is. This

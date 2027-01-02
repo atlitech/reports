@@ -3,6 +3,7 @@
 # and then, in a container with 1 CPU, 1 GB of memory, a small /tmp, and DevTools over a pipe, that
 #   - only port 8080 can be reached from outside, and Chrome listens nowhere: no DevTools port;
 #   - no process gives the server's environment to the user that Chrome runs as;
+#   - names in every supported script print, and not as boxes (smoke-test-fonts.py);
 #   - WebGL draws, which is what the image's missing graphics drivers would be for;
 #   - a PDF that does not fit in /tmp is an error for its caller alone, and so is a /tmp that is full.
 #
@@ -100,6 +101,8 @@ leaks="$(docker exec "$container" sh -c '
 docker exec "$container" sh -c 'tr "\000" "\n" < /proc/$$/environ | grep -q "^ATLI_SMOKE_SECRET="' ||
   fail "The check for the server's environment does not work."
 echo "No process gives away the server's environment"
+
+python3 "$repo/.github/scripts/smoke-test-fonts.py" "$base_url"
 
 # Signals only once a pixel has the color that WebGL cleared to.
 cat > "$work/webgl.json" <<'EOF'
