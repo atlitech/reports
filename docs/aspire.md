@@ -203,7 +203,7 @@ builder.AddReportsClient(
 
 ## Image version
 
-The `Atli.Reports.Aspire.Hosting` 0.26.2 package runs `ghcr.io/atlitech/reports-server:0.26.2`.
+The `Atli.Reports.Aspire.Hosting` 0.27.0 package runs `ghcr.io/atlitech/reports-server:0.27.0`.
 Updating the package selects the corresponding server release. The release workflow publishes the
 image before publishing the packages. Browser and base-image refreshes can update the release tag.
 To keep an exact build, pin its published `<version>-chrome<chrome>-image<hash>` tag or its digest.
@@ -213,7 +213,7 @@ Use the standard container methods to override the image.
 
 ```csharp
 // Pin the server release.
-builder.AddReportsServer("reports").WithImageTag("0.26.2");
+builder.AddReportsServer("reports").WithImageTag("0.27.0");
 
 // An exact image, by digest (without the "sha256:" prefix).
 builder.AddReportsServer("reports").WithImageSHA256("<digest>");

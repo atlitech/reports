@@ -12,8 +12,8 @@ curl http://localhost:8080/convert --output hello.pdf \
 
 ## State
 
-**A preview, not yet proven in production.** A GitHub release publishes it as `ghcr.io/atlitech/reports-server`, from
-0.27.0 on. What it has not done yet: serve real traffic, run on a managed cluster or in Azure Container Apps Sandboxes, and
+**The server of every release since 0.27.0.** A GitHub release publishes it as `ghcr.io/atlitech/reports-server`. What it
+had not done when 0.27.0 came out: serve real traffic, run on a managed cluster or in Azure Container Apps Sandboxes, and
 run for days. [deploy/README.md](../deploy/README.md) has what was measured, how it is published, and the way back.
 
 It replaced a .NET server, which the image was up to 0.26.2 and whose port it started as. The .NET *engine* stays, for
