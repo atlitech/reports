@@ -80,15 +80,18 @@ pub(crate) fn life(html: &str, options: &PdfOptions) -> Life {
 /// Whether the document may have text in a script that Liberation, the image's first font, does not have. Says yes too
 /// often: Vietnamese has letters that start like Georgian ones, and any numeric character reference may be one.
 pub(crate) fn has_other_scripts(html: &str) -> bool {
-    // Lead bytes of UTF-8: Armenian; Arabic to Thaana; the rest of Unicode but for U+2000 to U+2FFF, which are
-    // punctuation and symbols; and Chinese beyond U+FFFF, but no emoji, which start with the same byte.
     let text = html.as_bytes();
-    !html.is_ascii()
-        && text.iter().enumerate().any(|(at, byte)| match byte {
-            0xd4..=0xd6 | 0xd8..=0xe1 | 0xe3..=0xef => true,
-            0xf0 => text[at + 1] >= 0xa0,
-            _ => false,
+    // Lead bytes of UTF-8: Armenian; Arabic to Thaana; and the rest of Unicode but for U+2000 to U+2FFF, which are
+    // punctuation and symbols. Whole blocks, without a look at the result in between, take a fraction of the instructions.
+    let in_block = |block: &[u8]| {
+        block.iter().fold(false, |found, byte| {
+            found | matches!(byte, 0xd4..=0xd6 | 0xd8..=0xe1 | 0xe3..=0xef)
         })
+    };
+    !html.is_ascii()
+        && (text.chunks(256).any(in_block)
+            // Chinese beyond U+FFFF. Emoji start with the same byte.
+            || memchr::memchr_iter(0xf0, text).any(|at| text[at + 1] >= 0xa0))
         || memchr::memmem::find(text, b"&#").is_some()
 }
 
