@@ -40,10 +40,10 @@
     <PackageVersion Include="Aspire.Hosting.Testing" Version="17.0.0" />
   </ItemGroup>
   <ItemGroup Label="OpenTelemetry (the examples' service defaults)">
-    <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />
-    <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
-    <PackageVersion Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
-    <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.21.0" />
+    <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.22.0" />
   </ItemGroup>
   <ItemGroup Label="Hosted renderers (Atli.Reports.Hosting, the server's gateway mode, and the provisioner)">
     <PackageVersion Include="Azure.Core" Version="1.65.0" />
